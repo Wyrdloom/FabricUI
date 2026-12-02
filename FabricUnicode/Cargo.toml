@@ -1,6 +1,6 @@
 [package]
 name = "fabric_unicode"
-version.workspace = true
+version = "0.1.56"
 # MIT or Apache 2.0 for the code; its tables are made from the Unicode Character Database
 # (LICENSE-UNICODE).
 license = "(MIT OR Apache-2.0) AND Unicode-3.0"

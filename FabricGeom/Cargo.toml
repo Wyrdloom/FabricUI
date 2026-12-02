@@ -1,6 +1,6 @@
 [package]
 name = "fabric_geom"
-version.workspace = true
+version = "0.1.56"
 license.workspace = true
 edition = "2024"
 description = "Fabric UI's points, rectangles and colours."
