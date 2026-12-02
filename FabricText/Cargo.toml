@@ -1,0 +1,30 @@
+[package]
+name = "fabric_text"
+version.workspace = true
+# MIT or Apache 2.0 for the code; the bundled Noto Sans is under the SIL Open Font License
+# (fonts/OFL-1.1.txt).
+license = "(MIT OR Apache-2.0) AND OFL-1.1"
+edition = "2024"
+description = "Fabric UI's text: fonts with fallback, layout into lines of shaped glyphs, and the glyph atlas."
+repository = "https://github.com/Wyrdloom/FabricUI"
+
+[lib]
+name = "fabric_text"
+path = "src/lib.rs"
+
+[features]
+# Right-to-left and mixed text, in visual order.
+bidi = ["dep:fabric_bidi", "fabric_unicode/bidi"]
+# Arabic letter forms, and splitting text into runs by script.
+arabic = ["fabric_shape/arabic", "fabric_unicode/scripts"]
+# Colour emoji (CBDT, sbix and COLR fonts).
+color = ["fabric_font/color"]
+# The system's fonts fill in characters the loaded fonts don't have.
+system-fonts = []
+
+[dependencies]
+fabric_bidi = { workspace = true, optional = true }
+fabric_geom.workspace = true
+fabric_font.workspace = true
+fabric_shape.workspace = true
+fabric_unicode.workspace = true

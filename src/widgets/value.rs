@@ -217,8 +217,8 @@ impl Ui<'_> {
                 *value = v;
                 r.changed = true;
             }
-        } else if r.is_pointer_down || r.pressed {
-            if let Some(p) = self.ctx.input.pointer {
+        } else if (r.is_pointer_down || r.pressed)
+            && let Some(p) = self.ctx.input.pointer {
                 let t = ((p.x - field.min.x) / field.width().max(1.0)).clamp(0.0, 1.0);
                 let v = snap(lo + (hi - lo) * t, step);
                 if v != *value {
@@ -226,7 +226,6 @@ impl Ui<'_> {
                     r.changed = true;
                 }
             }
-        }
         *self.ctx.state::<DragState>(drag_id) = ds;
         if r.hovered && r.enabled {
             self.set_cursor_icon(CursorIcon::ResizeHorizontal);

@@ -1,0 +1,11 @@
+[package]
+name = "fabric_geom"
+version.workspace = true
+license.workspace = true
+edition = "2024"
+description = "Fabric UI's points, rectangles and colours."
+repository = "https://github.com/Wyrdloom/FabricUI"
+
+[lib]
+name = "fabric_geom"
+path = "src/lib.rs"

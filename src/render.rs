@@ -234,7 +234,7 @@ impl UiRenderer {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: &a.texture, mip_level: 0, origin: wgpu::Origin3d { x: u.region[0], y: u.region[1], z: 0 }, aspect: wgpu::TextureAspect::All },
                     &u.data,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
                     wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 );
             }
@@ -249,7 +249,7 @@ impl UiRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -281,15 +281,15 @@ impl UiRenderer {
         if w == 0 || h == 0 {
             return;
         }
-        let mut data = Vec::with_capacity((w * h) as usize);
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
         for y in r[1]..r[3] {
-            let s = (y * size + r[0]) as usize;
-            data.extend_from_slice(&pixels[s..s + w as usize]);
+            let s = ((y * size + r[0]) * 4) as usize;
+            data.extend_from_slice(&pixels[s..s + w as usize * 4]);
         }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: r[0], y: r[1], z: 0 }, aspect: wgpu::TextureAspect::All },
             &data,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
     }

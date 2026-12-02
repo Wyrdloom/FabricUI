@@ -1,0 +1,24 @@
+[package]
+name = "fabric_shape"
+version.workspace = true
+# MIT or Apache 2.0 for the code; the fonts its tests read (tests/fonts) are Noto subsets under the
+# SIL Open Font License.
+license = "(MIT OR Apache-2.0) AND OFL-1.1"
+edition = "2024"
+description = "Fabric UI's text shaper: OpenType GSUB and GPOS (ligatures, kerning, marks, emoji sequences), and (with `arabic`) Arabic letter forms."
+repository = "https://github.com/Wyrdloom/FabricUI"
+
+[lib]
+name = "fabric_shape"
+path = "src/lib.rs"
+
+[features]
+# Arabic and Syriac letters take their joined forms (isolated, initial, medial, final).
+arabic = ["fabric_unicode/scripts"]
+
+[dependencies]
+fabric_font.workspace = true
+fabric_unicode.workspace = true
+
+[dev-dependencies]
+fabric_font = { workspace = true, features = ["color"] }

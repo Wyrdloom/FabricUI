@@ -32,6 +32,9 @@ pub mod kind {
     /// A solid four-cornered shape (`Painter::corners`): its corners in `rect` (the first two)
     /// and `uv` (the last two), round in order.
     pub const CORNERS: u32 = 7;
+    /// A colour glyph (an emoji): the atlas's colours (uv in atlas pixels), with the colour's
+    /// alpha.
+    pub const COLOR_GLYPH: u32 = 8;
 }
 
 /// One quad for the renderer. Positions are in UI points.
@@ -90,12 +93,11 @@ impl Layer {
         }
         let i = self.quads.len() as u32;
         self.quads.push(q);
-        if let Some(c) = self.cmds.last_mut() {
-            if c.clip == clip && c.texture == texture && c.quads.end == i {
+        if let Some(c) = self.cmds.last_mut()
+            && c.clip == clip && c.texture == texture && c.quads.end == i {
                 c.quads.end = i + 1;
                 return;
             }
-        }
         self.cmds.push(DrawCmd { clip, texture, quads: i..i + 1 });
     }
 }
@@ -169,8 +171,8 @@ impl Painter {
             self.quad(layer, clip, TextureId::FONT, Quad {
                 rect: [r.min.x, r.min.y, r.max.x, r.max.y],
                 uv: [g.atlas[0] as f32, g.atlas[1] as f32, g.atlas[2] as f32, g.atlas[3] as f32],
-                color: color.0,
-                kind: kind::GLYPH,
+                color: if g.color { [1.0, 1.0, 1.0, color.0[3]] } else { color.0 },
+                kind: if g.color { kind::COLOR_GLYPH } else { kind::GLYPH },
                 ..Default::default()
             });
         }

@@ -229,3 +229,78 @@ impl Ui<'_> {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::geom::vec2;
+    use crate::testing::Driver;
+
+    #[test]
+    fn a_button_says_it_was_clicked_once_released() {
+        let mut d = Driver::new();
+        let r = d.idle(|ui| ui.button("Save"));
+        assert!(r.rect.width() > 20.0 && !r.clicked());
+        assert!(d.click(r.rect.center(), |ui| ui.button("Save")).clicked());
+        assert!(!d.idle(|ui| ui.button("Save")).clicked(), "only once");
+        // A click beside it isn't one
+        assert!(!d.click(r.rect.max + vec2(50.0, 50.0), |ui| ui.button("Save")).clicked());
+    }
+
+    #[test]
+    fn a_disabled_button_cant_be_clicked() {
+        let mut d = Driver::new();
+        let r = d.idle(|ui| ui.add_enabled(false, |ui| ui.button("Save")));
+        assert!(!r.enabled);
+        assert!(!d.click(r.rect.center(), |ui| ui.add_enabled(false, |ui| ui.button("Save"))).clicked());
+    }
+
+    #[test]
+    fn checkboxes_and_switches_flip_when_clicked() {
+        let mut d = Driver::new();
+        let (mut checked, mut on) = (false, true);
+        let (a, b) = d.idle(|ui| (ui.checkbox(&mut checked, "Enabled"), ui.toggle(&mut on, "Shadows")));
+        let r = d.click(a.rect.center(), |ui| {
+            let r = ui.checkbox(&mut checked, "Enabled");
+            ui.toggle(&mut on, "Shadows");
+            r
+        });
+        assert!(checked && r.changed());
+        d.click(b.rect.center(), |ui| {
+            ui.checkbox(&mut checked, "Enabled");
+            ui.toggle(&mut on, "Shadows")
+        });
+        assert!(checked && !on);
+    }
+
+    #[test]
+    fn radios_and_segments_choose_the_one_clicked() {
+        let mut d = Driver::new();
+        let mut size = 0usize;
+        let second = d.idle(|ui| {
+            ui.radio_value(&mut size, 0, "Small");
+            ui.radio_value(&mut size, 1, "Large")
+        });
+        let r = d.click(second.rect.center(), |ui| {
+            ui.radio_value(&mut size, 0, "Small");
+            ui.radio_value(&mut size, 1, "Large")
+        });
+        assert!(size == 1 && r.changed());
+        let mut tool = 0usize;
+        let row = d.idle(|ui| ui.segmented(&mut tool, &["Size", "Move", "Rotate"]));
+        let r = d.click(vec2(row.rect.max.x - 5.0, row.rect.center().y), |ui| ui.segmented(&mut tool, &["Size", "Move", "Rotate"]));
+        assert!(tool == 2 && r.changed());
+    }
+
+    #[test]
+    fn labels_take_their_texts_room_and_wrap_to_the_width() {
+        let mut d = Driver::new();
+        let long = "Proportional text from a real font, wrapped to the panel's width";
+        let one = d.idle(|ui| ui.label(long));
+        let wrapped = d.idle(|ui| ui.vertical_sized(120.0, |ui| ui.wrapped_label(long)));
+        assert!(one.rect.width() > 120.0);
+        assert!(wrapped.rect.width() <= 121.0 && wrapped.rect.height() > one.rect.height() * 2.0);
+        let heading = d.idle(|ui| ui.heading("Lights"));
+        let small = d.idle(|ui| ui.small("Lights"));
+        assert!(heading.rect.height() > small.rect.height());
+    }
+}

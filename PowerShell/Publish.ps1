@@ -85,7 +85,11 @@ if (-not $All -and -not $changes.Count) {
 }
 # First, so the tests use the updated dependencies (security fixes such as the ones Dependabot reports).
 if (-not $SkipCargoUpdate) { Invoke-Check "Update Fabric UI's Rust dependencies" { cargo update } }
-if (-not $SkipTests) { Invoke-Check "Run Fabric UI's tests" { cargo test --workspace } }
+if (-not $SkipTests) {
+    # Both ways: some text paths are only built without the optional features, others only with them
+    Invoke-Check "Run Fabric UI's tests with its default features" { cargo test --workspace }
+    Invoke-Check "Run Fabric UI's tests with every feature" { cargo test --workspace --all-features }
+}
 # Last, once everything has passed, so a Publish that fails leaves the version alone.
 if (-not $SkipIncrementVersion) {
     Write-Host "== Increment Fabric UI's $Version version" -ForegroundColor Cyan

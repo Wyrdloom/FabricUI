@@ -40,7 +40,7 @@ fn sample(ui: &mut fabric_ui::Ui, s: &mut (bool, bool, usize, f32, f32, String, 
             }
         }
     });
-    ui.wrapped_label("Proportional text from a real font, wrapped to the panel's width. Ünïcödé too.");
+    ui.wrapped_label("Proportional text from a real font, wrapped to the panel's width. Ünïcödé, سلام عليكم, 漢字かな and 😀 too.");
 }
 
 fn main() {

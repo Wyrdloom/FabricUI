@@ -596,12 +596,11 @@ fn custom_theme(ctx: &mut Context) {
 fn meter(ui: &mut Ui, value: &mut f32, text: &str) -> Response {
     let width = ui.available_width();
     let mut r = ui.allocate_response(vec2(width, 28.0), Sense::DRAG);
-    if r.is_pointer_down {
-        if let Some(p) = ui.pointer() {
+    if r.is_pointer_down
+        && let Some(p) = ui.pointer() {
             *value = ((p.x - r.rect.min.x) / r.rect.width()).clamp(0.0, 1.0);
             r.changed = true;
         }
-    }
     if r.hovered {
         ui.set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -757,11 +756,10 @@ impl Player {
                 self.moving = None;
             }
         }
-        if let Some(end) = self.waiting {
-            if f + 1 >= end {
+        if let Some(end) = self.waiting
+            && f + 1 >= end {
                 self.waiting = None;
             }
-        }
         if let Some((chars, next)) = &mut self.typing {
             // A key about every 70 ms
             if f >= *next {
@@ -1240,11 +1238,10 @@ fn write_code(out: &Path) {
             let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
             let text: Vec<&str> = lines.iter().map(|l| if l.len() >= indent { &l[indent..] } else { l.trim() }).collect();
             std::fs::write(out.join("code").join(format!("{name}.rs")), text.join("\n") + "\n").unwrap();
-        } else if let Some((_, lines)) = &mut current {
-            if !line.contains("// docs:hide") {
+        } else if let Some((_, lines)) = &mut current
+            && !line.contains("// docs:hide") {
                 lines.push(unwrap_targets(line));
             }
-        }
     }
     std::fs::write(out.join("code").join("hello.rs"), include_str!("hello.rs")).unwrap();
 }

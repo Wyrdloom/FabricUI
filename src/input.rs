@@ -78,3 +78,27 @@ impl UiInput {
         self.events.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::vec2;
+
+    #[test]
+    fn a_frames_end_clears_what_happened_and_keeps_what_is_held() {
+        let mut i = UiInput {
+            pointer: Some(vec2(4.0, 5.0)),
+            primary: ButtonState { down: true, pressed: true, released: false },
+            secondary: ButtonState { down: false, pressed: false, released: true },
+            wheel: vec2(0.0, 40.0),
+            modifiers: Modifiers { shift: true, command: false, alt: false },
+            events: vec![InputEvent::Key(Key::Enter), InputEvent::Text("a".into())],
+            time: 1.0,
+        };
+        i.end_frame();
+        assert_eq!(i.primary, ButtonState { down: true, pressed: false, released: false });
+        assert_eq!(i.secondary, ButtonState::default());
+        assert_eq!((i.wheel, i.events.len()), (Vec2::ZERO, 0));
+        assert_eq!((i.pointer, i.modifiers.shift), (Some(vec2(4.0, 5.0)), true));
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "fabric_bidi"
+version.workspace = true
+# MIT or Apache 2.0 for the code; its conformance test reads Unicode's test data (tests/), under
+# the Unicode License v3 (LICENSE-UNICODE).
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
+edition = "2024"
+description = "Fabric UI's Unicode Bidirectional Algorithm (UAX #9), for right-to-left and mixed text."
+repository = "https://github.com/Wyrdloom/FabricUI"
+
+[lib]
+name = "fabric_bidi"
+path = "src/lib.rs"
+
+[dependencies]
+fabric_unicode = { workspace = true, features = ["bidi"] }
+
+[dev-dependencies]
+# Inflates Unicode's conformance test data.
+fabric_png.workspace = true

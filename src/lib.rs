@@ -22,13 +22,17 @@
 //!   scroll offsets, open sections).
 //! - [`Ui`] places widgets (vertical, horizontal, wrapped, columns) and hit-tests them.
 //! - [`UiRenderer`] draws a frame's [`FrameOutput`] in one render pass.
-//! - Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default.
+//! - Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default. Text is
+//!   shaped, and characters Noto Sans lacks come from other fonts (see [`Fonts`], and the
+//!   features for right-to-left text, Arabic, colour emoji and the system's fonts).
 
 mod context;
 mod geom;
 mod input;
 mod paint;
 mod render;
+#[cfg(test)]
+mod testing;
 mod text;
 mod theme;
 mod ui;
@@ -41,6 +45,6 @@ pub use geom::{Color, Rect, Vec2, hsv_to_rgb, rgb_to_hsv, vec2};
 pub use input::{ButtonState, InputEvent, Key, Modifiers, UiInput};
 pub use paint::{DrawCmd, LayerId, Painter, Quad, TextureId};
 pub use render::UiRenderer;
-pub use text::{AtlasUpdate, DEFAULT_FONT, FontId, Fonts, Galley};
+pub use text::{Atlas, AtlasUpdate, DEFAULT_FONT, FontId, Fonts, Galley, PlacedGlyph, Row};
 pub use theme::{ButtonStyle, Theme, WidgetVisuals};
 pub use ui::{Direction, Response, Sense, Ui};

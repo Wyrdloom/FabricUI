@@ -1,0 +1,20 @@
+[package]
+name = "fabric_font"
+version.workspace = true
+# MIT or Apache 2.0 for the code; the fonts its tests read (tests/fonts) are Noto subsets under the
+# SIL Open Font License.
+license = "(MIT OR Apache-2.0) AND OFL-1.1"
+edition = "2024"
+description = "Fabric UI's font reader and glyph rasterizer: TrueType and CFF outlines, character maps, metrics, kerning, and (with `color`) colour glyphs."
+repository = "https://github.com/Wyrdloom/FabricUI"
+
+[lib]
+name = "fabric_font"
+path = "src/lib.rs"
+
+[features]
+# Colour glyphs (emoji): CBDT and sbix images, which need the PNG decoder, and COLR layers.
+color = ["dep:fabric_png"]
+
+[dependencies]
+fabric_png = { workspace = true, optional = true }

@@ -1,9 +1,32 @@
 [package]
 name = "fabric_ui"
-version = "0.1.54"
+version.workspace = true
+license.workspace = true
 edition = "2024"
 description = "Immediate-mode GUI widget library for desktop tools, rendered with wgpu."
 repository = "https://github.com/Wyrdloom/FabricUI"
+
+[workspace]
+# Fabric UI and the crates it's made of, each in its own folder, as Fabric Engine's are.
+members = [".", "FabricPng", "FabricUnicode", "FabricFont", "FabricShape", "FabricBidi", "FabricText", "FabricGeom"]
+resolver = "3"
+
+# Every crate here shares this version (IncrementVersion.ps1 changes it, and the versions below,
+# together), and depends on the others at it: a path here, a version once published.
+[workspace.package]
+version = "0.1.55"
+# MIT or Apache 2.0, at the user's choice, as is usual for Rust crates. Crates holding others'
+# work say so in their own.
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+fabric_bidi = { path = "FabricBidi", version = "0.1.55" }
+fabric_font = { path = "FabricFont", version = "0.1.55" }
+fabric_geom = { path = "FabricGeom", version = "0.1.55" }
+fabric_png = { path = "FabricPng", version = "0.1.55" }
+fabric_shape = { path = "FabricShape", version = "0.1.55" }
+fabric_text = { path = "FabricText", version = "0.1.55" }
+fabric_unicode = { path = "FabricUnicode", version = "0.1.55" }
 
 [lib]
 name = "fabric_ui"
@@ -13,10 +36,21 @@ path = "src/lib.rs"
 default = ["winit"]
 # Fills `UiInput` from winit window events.
 winit = ["dep:winit"]
+# Right-to-left and mixed text (Hebrew, Arabic), in visual order.
+bidi = ["fabric_text/bidi"]
+# Arabic letters in their joined forms.
+arabic = ["fabric_text/arabic"]
+# Emoji in colour (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji).
+color-emoji = ["fabric_text/color"]
+# The system's fonts fill in characters the loaded fonts don't have (CJK, symbols, emoji).
+system-fonts = ["fabric_text/system-fonts"]
+# Text in any language: all of the above.
+intl = ["bidi", "arabic", "color-emoji", "system-fonts"]
 
 [dependencies]
 bytemuck = { version = "1.13", features = ["derive"] }
-fontdue = "0.9"
+fabric_geom.workspace = true
+fabric_text.workspace = true
 wgpu = "29.0"
 winit = { version = "0.30", optional = true }
 

@@ -309,15 +309,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "core_maths"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
-dependencies = [
- "libm",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,15 +389,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric_bidi"
+version = "0.1.55"
+dependencies = [
+ "fabric_png",
+ "fabric_unicode",
+]
+
+[[package]]
+name = "fabric_font"
+version = "0.1.55"
+dependencies = [
+ "fabric_png",
+]
+
+[[package]]
+name = "fabric_geom"
+version = "0.1.55"
+
+[[package]]
+name = "fabric_png"
+version = "0.1.55"
+
+[[package]]
+name = "fabric_shape"
+version = "0.1.55"
+dependencies = [
+ "fabric_font",
+ "fabric_unicode",
+]
+
+[[package]]
+name = "fabric_text"
+version = "0.1.55"
+dependencies = [
+ "fabric_bidi",
+ "fabric_font",
+ "fabric_geom",
+ "fabric_shape",
+ "fabric_unicode",
+]
+
+[[package]]
 name = "fabric_ui"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "bytemuck",
- "fontdue",
+ "fabric_geom",
+ "fabric_text",
  "pollster",
  "wgpu",
  "winit",
 ]
+
+[[package]]
+name = "fabric_unicode"
+version = "0.1.55"
 
 [[package]]
 name = "find-msvc-tools"
@@ -425,16 +463,6 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
-
-[[package]]
-name = "fontdue"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
-dependencies = [
- "hashbrown 0.15.5",
- "ttf-parser",
-]
 
 [[package]]
 name = "foreign-types"
@@ -594,8 +622,6 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -1248,9 +1274,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -1781,9 +1807,6 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
-dependencies = [
- "core_maths",
-]
 
 [[package]]
 name = "unicode-ident"

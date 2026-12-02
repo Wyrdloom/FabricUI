@@ -96,3 +96,56 @@ impl Ui<'_> {
         self.ctx.painter.text(LayerId::Tooltip, Rect::EVERYTHING, r.min + vec2(pad, pad), &g, theme.text);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::geom::vec2;
+    use crate::testing::Driver;
+
+    const OPTIONS: [&str; 3] = ["Low", "Medium", "High"];
+
+    #[test]
+    fn a_dropdown_opens_and_sets_the_option_picked() {
+        let mut d = Driver::new();
+        let mut quality = 0usize;
+        let field = d.idle(|ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        d.click(field.rect.center(), |ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        assert!(d.ctx.memory.open_popup.is_some());
+        // The options are listed below it, a row each: the third
+        let row = d.ctx.theme.row_height + d.ctx.theme.item_spacing.y;
+        let at = vec2(field.rect.center().x, field.rect.max.y + 2.0 + d.ctx.theme.group_padding + row * 2.5);
+        let r = d.click(at, |ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        assert_eq!(quality, 2);
+        assert!(r.changed());
+        assert!(d.ctx.memory.open_popup.is_none(), "picking closes it");
+    }
+
+    #[test]
+    fn a_click_outside_closes_the_dropdown_and_changes_nothing() {
+        let mut d = Driver::new();
+        let mut quality = 1usize;
+        let field = d.idle(|ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        d.click(field.rect.center(), |ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        d.click(vec2(295.0, 295.0), |ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        assert!(d.ctx.memory.open_popup.is_none());
+        assert_eq!(quality, 1);
+    }
+
+    #[test]
+    fn a_tooltip_shows_only_once_the_pointer_has_rested() {
+        let mut d = Driver::new();
+        let draw = |ui: &mut crate::Ui| {
+            let r = ui.button("Save");
+            ui.tooltip(&r, "Saves the project");
+            r
+        };
+        let r = d.idle(draw);
+        d.hover(r.rect.center(), draw);
+        let (_, early) = d.frame(Default::default(), draw);
+        // Time passes with the pointer still
+        d.time += d.ctx.theme.tooltip_delay;
+        let (_, rested) = d.frame(Default::default(), draw);
+        assert!(rested.quads.len() > early.quads.len(), "the tooltip is drawn");
+        assert!(rested.needs_repaint);
+    }
+}

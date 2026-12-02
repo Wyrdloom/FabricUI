@@ -99,14 +99,13 @@ impl WinitInput {
                 if let Some(k) = key {
                     i.events.push(InputEvent::Key(k));
                 }
-                if !i.modifiers.command {
-                    if let Some(t) = &event.text {
+                if !i.modifiers.command
+                    && let Some(t) = &event.text {
                         let t: String = t.chars().filter(|c| !c.is_control()).collect();
                         if !t.is_empty() {
                             i.events.push(InputEvent::Text(t));
                         }
                     }
-                }
             }
             _ => return false,
         }
@@ -132,5 +131,71 @@ impl WinitInput {
         let out = self.input.clone();
         self.input.end_frame();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::DeviceId;
+    use winit::keyboard::ModifiersState;
+
+    fn device() -> DeviceId {
+        // SAFETY: only compared, never handed to the platform.
+        #[allow(unused_unsafe)]
+        unsafe {
+            DeviceId::dummy()
+        }
+    }
+
+    #[test]
+    fn the_pointer_is_in_points_from_the_uis_origin() {
+        let mut w = WinitInput::new(2.0);
+        w.origin = crate::geom::vec2(10.0, 0.0);
+        assert!(w.on_event(&WindowEvent::CursorMoved { device_id: device(), position: PhysicalPosition::new(100.0, 40.0) }));
+        assert_eq!(w.take(1.0).pointer, Some(crate::geom::vec2(40.0, 20.0)));
+        w.on_event(&WindowEvent::CursorLeft { device_id: device() });
+        assert_eq!(w.take(1.1).pointer, None);
+    }
+
+    #[test]
+    fn a_press_and_release_last_one_frame_each() {
+        let mut w = WinitInput::new(1.0);
+        w.on_event(&WindowEvent::MouseInput { device_id: device(), state: ElementState::Pressed, button: MouseButton::Left });
+        let pressed = w.take(1.0).primary;
+        assert!(pressed.pressed && pressed.down);
+        let held = w.take(1.1).primary;
+        assert!(held.down && !held.pressed, "still down, no longer just pressed");
+        w.on_event(&WindowEvent::MouseInput { device_id: device(), state: ElementState::Released, button: MouseButton::Left });
+        let released = w.take(1.2).primary;
+        assert!(released.released && !released.down);
+        assert!(!w.on_event(&WindowEvent::MouseInput { device_id: device(), state: ElementState::Pressed, button: MouseButton::Middle }));
+    }
+
+    #[test]
+    fn the_wheel_and_modifiers() {
+        let mut w = WinitInput::new(1.0);
+        w.on_event(&WindowEvent::MouseWheel { device_id: device(), delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: winit::event::TouchPhase::Moved });
+        assert_eq!(w.take(1.0).wheel, crate::geom::vec2(0.0, 40.0));
+        w.on_event(&WindowEvent::ModifiersChanged((ModifiersState::SHIFT | ModifiersState::CONTROL).into()));
+        let m = w.take(1.1).modifiers;
+        assert!(m.shift);
+        assert_eq!(m.command, !cfg!(target_os = "macos"), "Ctrl is the command key except on macOS");
+        // AltGr (Ctrl+Alt) types a character, not a shortcut
+        w.on_event(&WindowEvent::ModifiersChanged((ModifiersState::ALT | ModifiersState::CONTROL).into()));
+        assert!(!w.take(1.2).modifiers.command || cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn being_used_is_any_event_since_the_last_frame_or_a_button_held() {
+        let mut w = WinitInput::new(1.0);
+        assert!(!w.touched());
+        w.on_event(&WindowEvent::MouseInput { device_id: device(), state: ElementState::Pressed, button: MouseButton::Left });
+        assert!(w.touched());
+        w.take(1.0);
+        assert!(w.touched(), "the button is still held");
+        w.paste("x".into());
+        assert_eq!(w.take(1.1).events, vec![InputEvent::Paste("x".into())]);
     }
 }

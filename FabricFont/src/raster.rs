@@ -1,0 +1,243 @@
+//! Rasterizing outlines into coverage masks: each pixel's exact covered area, summed from the
+//! signed area each edge leaves in it (the accumulation method font-rs made known).
+
+use crate::outline::{Outline, Segment};
+
+/// A glyph's coverage: `width × height` bytes, 0 to 255, row by row from the top. `left` and
+/// `top` place it: its top-left pixel is `left` right of the pen and `top` above the baseline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mask {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+struct Accumulator {
+    w: usize,
+    h: usize,
+    a: Vec<f32>,
+}
+
+impl Accumulator {
+    fn line(&mut self, p0: (f32, f32), p1: (f32, f32)) {
+        if (p0.1 - p1.1).abs() <= f32::EPSILON {
+            return;
+        }
+        let (dir, p0, p1) = if p0.1 < p1.1 { (1.0, p0, p1) } else { (-1.0, p1, p0) };
+        let dxdy = (p1.0 - p0.0) / (p1.1 - p0.1);
+        let mut x = p0.0;
+        if p0.1 < 0.0 {
+            x -= p0.1 * dxdy;
+        }
+        let y_start = p0.1.max(0.0) as usize;
+        let y_end = (self.h as f32).min(p1.1.ceil()) as usize;
+        for y in y_start..y_end {
+            let row = y * self.w;
+            let dy = ((y + 1) as f32).min(p1.1) - (y as f32).max(p0.1);
+            let x_next = x + dxdy * dy;
+            let d = dy * dir;
+            let (x0, x1) = if x < x_next { (x, x_next) } else { (x_next, x) };
+            let x0_floor = x0.floor().max(0.0);
+            let x0i = x0_floor as usize;
+            let x1_ceil = x1.ceil();
+            let x1i = (x1_ceil as usize).min(self.w);
+            if x1i <= x0i + 1 {
+                let xmf = 0.5 * (x + x_next) - x0_floor;
+                self.add(row + x0i, d - d * xmf);
+                self.add(row + x0i + 1, d * xmf);
+            } else {
+                let s = (x1 - x0).recip();
+                let x0f = x0 - x0_floor;
+                let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
+                let x1f = x1 - x1_ceil + 1.0;
+                let am = 0.5 * s * x1f * x1f;
+                self.add(row + x0i, d * a0);
+                if x1i == x0i + 2 {
+                    self.add(row + x0i + 1, d * (1.0 - a0 - am));
+                } else {
+                    let a1 = s * (1.5 - x0f);
+                    self.add(row + x0i + 1, d * (a1 - a0));
+                    for xi in x0i + 2..x1i - 1 {
+                        self.add(row + xi, d * s);
+                    }
+                    let a2 = a1 + (x1i - x0i - 3) as f32 * s;
+                    self.add(row + x1i - 1, d * (1.0 - a2 - am));
+                }
+                self.add(row + x1i, d * am);
+            }
+            x = x_next;
+        }
+    }
+
+    fn add(&mut self, i: usize, v: f32) {
+        if let Some(a) = self.a.get_mut(i) {
+            *a += v;
+        }
+    }
+
+    fn quad(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) {
+        let dev = ((p0.0 - 2.0 * p1.0 + p2.0).powi(2) + (p0.1 - 2.0 * p1.1 + p2.1).powi(2)).sqrt();
+        let n = 1 + (dev * 3.0).sqrt().floor() as usize;
+        let mut prev = p0;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let p = (u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0, u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1);
+            self.line(prev, p);
+            prev = p;
+        }
+    }
+
+    fn cubic(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)) {
+        let dev = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| ((a.0 - 2.0 * b.0 + c.0).powi(2) + (a.1 - 2.0 * b.1 + c.1).powi(2)).sqrt();
+        let d = dev(p0, p1, p2).max(dev(p1, p2, p3));
+        let n = 1 + (d * 4.0).sqrt().floor() as usize;
+        let mut prev = p0;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let (a, b, c, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            let p = (a * p0.0 + b * p1.0 + c * p2.0 + e * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + e * p3.1);
+            self.line(prev, p);
+            prev = p;
+        }
+    }
+}
+
+/// The most pixels a glyph is rasterized with (as 2048 x 2048), whatever its font or size asks.
+pub const MAX_PIXELS: u64 = 1 << 22;
+
+/// Rasterizes `outline` at `scale` pixels per font unit, its origin moved right by `x_shift`
+/// pixels (a fraction, for text placed between pixels).
+/// Where `outline`'s mask would go, as `rasterize` makes it: its left and top (as a `Mask`'s), width
+/// and height. None when it would be empty, or past `MAX_PIXELS`.
+pub fn mask_bounds(outline: &Outline, scale: f32, x_shift: f32) -> Option<(i32, i32, u32, u32)> {
+    let b = outline.bounds()?;
+    // Worked out wide, so a scale or outline that isn't sensible draws nothing rather than
+    // overflowing
+    let edges = [(b[0] as f64 * scale as f64 + x_shift as f64).floor(), (b[2] as f64 * scale as f64 + x_shift as f64).ceil(), (b[3] as f64 * scale as f64).ceil(), (b[1] as f64 * scale as f64).floor()];
+    if edges.iter().any(|e| !e.is_finite() || e.abs() > 1e6) {
+        return None;
+    }
+    let (w, h) = ((edges[1] - edges[0]).max(0.0) + 1.0, (edges[2] - edges[3]).max(0.0));
+    if w <= 1.0 || h == 0.0 || w * h > MAX_PIXELS as f64 {
+        return None;
+    }
+    Some((edges[0] as i32, edges[2] as i32, w as u32, h as u32))
+}
+
+pub fn rasterize(outline: &Outline, scale: f32, x_shift: f32) -> Mask {
+    let Some((left, top, w, h)) = mask_bounds(outline, scale, x_shift) else { return Mask::default() };
+    let (w, h) = (w as usize, h as usize);
+    let mut acc = Accumulator { w, h, a: vec![0.0; w * h + w + 2] };
+    // Font units (y up) to pixels from the mask's top-left (y down)
+    let p = |x: f32, y: f32| (x * scale + x_shift - left as f32, top as f32 - y * scale);
+    let (mut start, mut cur) = ((0.0, 0.0), (0.0, 0.0));
+    for s in &outline.segments {
+        match *s {
+            Segment::MoveTo(x, y) => {
+                if cur != start {
+                    acc.line(cur, start);
+                }
+                start = p(x, y);
+                cur = start;
+            }
+            Segment::LineTo(x, y) => {
+                let n = p(x, y);
+                acc.line(cur, n);
+                cur = n;
+            }
+            Segment::QuadTo(a, b, x, y) => {
+                let n = p(x, y);
+                acc.quad(cur, p(a, b), n);
+                cur = n;
+            }
+            Segment::CubicTo(a, b, c, d, x, y) => {
+                let n = p(x, y);
+                acc.cubic(cur, p(a, b), p(c, d), n);
+                cur = n;
+            }
+            Segment::Close => {
+                if cur != start {
+                    acc.line(cur, start);
+                }
+                cur = start;
+            }
+        }
+    }
+    if cur != start {
+        acc.line(cur, start);
+    }
+    let mut data = Vec::with_capacity(w * h);
+    let mut sum = 0.0;
+    for v in &acc.a[..w * h] {
+        sum += v;
+        data.push((sum.abs().min(1.0) * 255.0 + 0.5) as u8);
+    }
+    Mask { left, top, width: w as u32, height: h as u32, data }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Outline {
+        Outline { segments: vec![Segment::MoveTo(x0, y0), Segment::LineTo(x1, y0), Segment::LineTo(x1, y1), Segment::LineTo(x0, y1), Segment::Close] }
+    }
+
+    #[test]
+    fn a_square_on_whole_pixels_fills_them_exactly() {
+        let m = rasterize(&square(0.0, 0.0, 4.0, 2.0), 1.0, 0.0);
+        assert_eq!((m.left, m.top, m.height), (0, 2, 2));
+        for row in m.data.chunks(m.width as usize) {
+            assert_eq!(&row[..4], &[255, 255, 255, 255]);
+            assert!(row[4..].iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn half_covered_pixels_are_half_dark_whichever_way_the_contour_turns() {
+        let cw = rasterize(&square(0.0, 0.0, 2.0, 1.0), 1.0, 0.5);
+        assert_eq!(&cw.data[..3], &[128, 255, 128]);
+        let ccw = Outline { segments: vec![Segment::MoveTo(0.0, 0.0), Segment::LineTo(0.0, 1.0), Segment::LineTo(2.0, 1.0), Segment::LineTo(2.0, 0.0), Segment::Close] };
+        assert_eq!(rasterize(&ccw, 1.0, 0.5).data, cw.data);
+    }
+
+    #[test]
+    fn a_hole_is_left_empty() {
+        let mut o = square(0.0, 0.0, 6.0, 6.0);
+        // Wound the other way: a hole
+        o.segments.extend([Segment::MoveTo(2.0, 2.0), Segment::LineTo(2.0, 4.0), Segment::LineTo(4.0, 4.0), Segment::LineTo(4.0, 2.0), Segment::Close]);
+        let m = rasterize(&o, 1.0, 0.0);
+        let at = |x: usize, y: usize| m.data[y * m.width as usize + x];
+        assert_eq!((at(0, 0), at(2, 2), at(3, 3), at(5, 5)), (255, 0, 0, 255));
+    }
+
+    #[test]
+    fn a_curve_covers_about_its_area() {
+        // A quarter circle of radius 10 from quadratic curves covers about 78.5 pixels
+        let k = 10.0 * (std::f32::consts::FRAC_PI_8).tan();
+        let o = Outline {
+            segments: vec![
+                Segment::MoveTo(0.0, 0.0),
+                Segment::LineTo(10.0, 0.0),
+                Segment::QuadTo(10.0, k, 7.0711, 7.0711),
+                Segment::QuadTo(k, 10.0, 0.0, 10.0),
+                Segment::Close,
+            ],
+        };
+        let area: f32 = rasterize(&o, 1.0, 0.0).data.iter().map(|&v| v as f32 / 255.0).sum();
+        assert!((area - 78.5).abs() < 1.0, "{area}");
+    }
+
+    #[test]
+    fn a_size_too_large_or_not_a_number_draws_nothing() {
+        let o = square(0.0, 0.0, 1000.0, 1000.0);
+        assert_eq!(rasterize(&o, 3.0, 0.0), Mask::default(), "3000 x 3000 is past the limit");
+        assert_eq!(rasterize(&o, f32::INFINITY, 0.0), Mask::default());
+        assert_eq!(rasterize(&o, f32::NAN, 0.0), Mask::default());
+        assert!(rasterize(&o, 2.0, 0.0).width > 0, "2000 x 2000 is drawn");
+    }
+}

@@ -89,7 +89,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     var c = in.color;
     switch in.kind {
         case 1u: { // glyph
-            c.a *= textureSample(tex, samp, in.uv / u.atlas).r;
+            c.a *= textureSample(tex, samp, in.uv / u.atlas).a;
+        }
+        case 8u: { // colour glyph
+            let t = textureSample(tex, samp, in.uv / u.atlas);
+            c = vec4<f32>(t.rgb, t.a * c.a);
         }
         case 2u: { // saturation / value square for hue c.r
             c = vec4<f32>(hsv(in.color.r, in.t.x, 1.0 - in.t.y), box_alpha(in));

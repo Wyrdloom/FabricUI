@@ -211,3 +211,66 @@ impl Context {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::vec2;
+    use crate::testing::Driver;
+
+    #[test]
+    fn ids_are_the_same_from_the_same_source_and_differ_otherwise() {
+        assert_eq!(Id::new("a"), Id::new("a"));
+        assert_ne!(Id::new("a"), Id::new("b"));
+        assert_ne!(Id::new("a").with(1), Id::new("a").with(2));
+        assert_eq!(Id::new("a").with(1), Id::new("a").with(1));
+    }
+
+    #[test]
+    fn widget_state_is_kept_between_frames_until_its_type_changes() {
+        let mut ctx = Context::new();
+        let id = Id::new("state");
+        *ctx.state::<u32>(id) = 7;
+        assert_eq!(*ctx.state::<u32>(id), 7);
+        assert_eq!(*ctx.state::<String>(id), "", "another type starts afresh");
+    }
+
+    #[test]
+    fn focus_is_taken_and_given_up_and_a_click_on_nothing_clears_it() {
+        let mut d = Driver::new();
+        let mut text = String::new();
+        let field = d.idle(|ui| ui.text_edit(&mut text, "Name"));
+        d.click(field.rect.center(), |ui| ui.text_edit(&mut text, "Name"));
+        assert!(d.ctx.has_focus(field.id));
+        let (_, out) = d.frame(Default::default(), |ui| ui.text_edit(&mut text, "Name"));
+        assert!(out.wants_keyboard, "keys are the field's");
+        d.click(vec2(290.0, 290.0), |ui| ui.text_edit(&mut text, "Name"));
+        assert!(!d.ctx.has_focus(field.id));
+        d.ctx.request_focus(field.id);
+        assert!(d.ctx.has_focus(field.id));
+        d.ctx.surrender_focus(field.id);
+        assert!(!d.ctx.has_focus(field.id));
+    }
+
+    #[test]
+    fn a_frame_says_when_the_pointer_is_over_a_widget_and_to_draw_again() {
+        let mut d = Driver::new();
+        let r = d.idle(|ui| ui.button("Save"));
+        let (_, away) = d.frame(Default::default(), |ui| ui.button("Save"));
+        assert!(!away.needs_repaint);
+        d.hover(r.rect.center(), |ui| ui.button("Save"));
+        let (_, over) = d.frame(Default::default(), |ui| ui.button("Save"));
+        assert!(over.needs_repaint, "a tooltip may be waiting");
+        assert_eq!(over.cursor, CursorIcon::PointingHand, "a button shows it can be clicked");
+        assert!(!over.quads.is_empty() && !over.cmds.is_empty());
+    }
+
+    #[test]
+    fn pixels_per_point_has_a_floor() {
+        let mut ctx = Context::new();
+        ctx.set_pixels_per_point(2.0);
+        assert_eq!(ctx.pixels_per_point(), 2.0);
+        ctx.set_pixels_per_point(0.0);
+        assert!(ctx.pixels_per_point() >= 0.1);
+    }
+}

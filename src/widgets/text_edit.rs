@@ -16,6 +16,30 @@ struct EditState {
     blink_start: f64,
 }
 
+/// The cluster boundaries around character `i`: where the cluster holding it (or ending before
+/// it) starts, and where the next one starts. A caret steps, and Backspace and Delete remove,
+/// a whole cluster: an emoji with its skin tone, a letter with its accent.
+fn prev_boundary(text: &str, i: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let i = i.min(chars.len());
+    if i == 0 {
+        return 0;
+    }
+    crate::text::cluster_starts(&chars)[i - 1]
+}
+
+fn next_boundary(text: &str, i: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let starts = crate::text::cluster_starts(&chars);
+    (i + 1..chars.len()).find(|&j| starts[j] == j).unwrap_or(chars.len()).max(i.min(chars.len()))
+}
+
+/// Character `i`, moved back to the start of the cluster it's inside.
+fn snap(text: &str, i: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    crate::text::cluster_starts(&chars).get(i).copied().unwrap_or(i)
+}
+
 fn byte_at(s: &str, char_index: usize) -> usize {
     s.char_indices().nth(char_index).map(|(b, _)| b).unwrap_or(s.len())
 }
@@ -73,7 +97,7 @@ fn apply_events(text: &mut String, st: &mut EditState, events: &[InputEvent], sh
                             st.cursor = a;
                             st.anchor = a;
                         } else {
-                            move_to(st, st.cursor.saturating_sub(1));
+                            move_to(st, prev_boundary(text, st.cursor));
                         }
                     }
                     Key::Right => {
@@ -82,23 +106,25 @@ fn apply_events(text: &mut String, st: &mut EditState, events: &[InputEvent], sh
                             st.cursor = b;
                             st.anchor = b;
                         } else {
-                            move_to(st, st.cursor + 1);
+                            move_to(st, next_boundary(text, st.cursor));
                         }
                     }
                     Key::Home | Key::Up => move_to(st, 0),
                     Key::End | Key::Down => move_to(st, n),
                     Key::Backspace => {
                         if !delete_sel(text, st) && st.cursor > 0 {
-                            let (ba, bb) = (byte_at(text, st.cursor - 1), byte_at(text, st.cursor));
+                            let from = prev_boundary(text, st.cursor);
+                            let (ba, bb) = (byte_at(text, from), byte_at(text, st.cursor));
                             text.replace_range(ba..bb, "");
-                            st.cursor -= 1;
+                            st.cursor = from;
                             st.anchor = st.cursor;
                         }
                         changed = true;
                     }
                     Key::Delete => {
                         if !delete_sel(text, st) && st.cursor < n {
-                            let (ba, bb) = (byte_at(text, st.cursor), byte_at(text, st.cursor + 1));
+                            let to = next_boundary(text, st.cursor);
+                            let (ba, bb) = (byte_at(text, st.cursor), byte_at(text, to));
                             text.replace_range(ba..bb, "");
                         }
                         changed = true;
@@ -168,16 +194,15 @@ impl Ui<'_> {
         // Clicking places the caret (the click that gives focus selects everything instead);
         // dragging extends the selection
         let just_focused = focused && !st.had_focus;
-        if (r.is_pointer_down || r.pressed) && !just_focused {
-            if let Some(p) = self.ctx.input.pointer {
+        if (r.is_pointer_down || r.pressed) && !just_focused
+            && let Some(p) = self.ctx.input.pointer {
                 let c = galley.char_at(vec2(p.x - inner.min.x + st.scroll, p.y - text_origin_y));
-                st.cursor = c;
+                st.cursor = snap(text, c);
                 if r.pressed && !self.ctx.input.modifiers.shift {
                     st.anchor = c;
                 }
                 st.blink_start = now;
             }
-        }
         let mut text_changed = false;
         if focused {
             let events = std::mem::take(&mut self.ctx.input.events);
@@ -229,17 +254,10 @@ impl Ui<'_> {
         let saved = self.clip;
         self.clip = self.clip.intersect(&inner.expand(1.0));
         if focused_now && st.cursor != st.anchor {
+            // One rectangle per span on screen: right-to-left text can split a selection
             let (a, b) = (st.cursor.min(st.anchor), st.cursor.max(st.anchor));
-            for row in &galley.rows {
-                let rs = row.char_start;
-                let re = rs + row.x.len() - 1;
-                let (s, e) = (a.max(rs), b.min(re));
-                if s < e || (s == e && a < rs && b > re) {
-                    let x0 = row.x[s - rs];
-                    let x1 = row.x[e - rs];
-                    let sr = Rect::from_min_size(vec2(origin.x + x0, origin.y + row.y), vec2(x1 - x0, galley.line_height));
-                    self.paint_rect(sr, theme.selection, 2.0);
-                }
+            for sr in galley.selection_rects(a, b) {
+                self.paint_rect(sr.translate(origin), theme.selection, 2.0);
             }
         }
         if text.is_empty() && !hint.is_empty() {
@@ -312,6 +330,25 @@ mod tests {
         keys(&mut t, &mut st, &[InputEvent::Key(Key::A)], false, true);
         let cut = keys(&mut t, &mut st, &[InputEvent::Key(Key::X)], false, true);
         assert_eq!((cut.as_deref(), t.as_str()), (Some("aXdef"), ""));
+    }
+
+    #[test]
+    fn carets_and_deletion_take_a_whole_emoji_or_accented_letter() {
+        // A thumbs up with a skin tone, a flag, and e with a combining accent
+        let mut t = String::from("👍🏽🇺🇸e\u{0301}");
+        let mut st = EditState { cursor: 6, anchor: 6, ..Default::default() };
+        keys(&mut t, &mut st, &[InputEvent::Key(Key::Backspace)], false, false);
+        assert_eq!((t.as_str(), st.cursor), ("👍🏽🇺🇸", 4), "the accented letter goes whole");
+        keys(&mut t, &mut st, &[InputEvent::Key(Key::Left)], false, false);
+        assert_eq!(st.cursor, 2, "past the whole flag");
+        keys(&mut t, &mut st, &[InputEvent::Key(Key::Backspace)], false, false);
+        assert_eq!((t.as_str(), st.cursor), ("🇺🇸", 0), "the thumb and its skin tone go together");
+        keys(&mut t, &mut st, &[InputEvent::Key(Key::Delete)], false, false);
+        assert_eq!(t, "");
+        // A click inside a cluster lands at its start
+        assert_eq!(snap("e\u{0301}x", 1), 0);
+        assert_eq!(next_boundary("ab", 1), 2);
+        assert_eq!(prev_boundary("ab", 9), 1, "a caret past the end steps back from the end");
     }
 
     #[test]

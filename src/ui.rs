@@ -487,11 +487,10 @@ impl<'a> Ui<'a> {
             r.drag_released = input.secondary.released;
         } else if mem.active == Some(id) {
             r.is_pointer_down = input.primary.down;
-            if let (Some(p), Some(prev), false) = (pointer, self.ctx.prev_pointer, started) {
-                if sense.drag {
+            if let (Some(p), Some(prev), false) = (pointer, self.ctx.prev_pointer, started)
+                && sense.drag {
                     r.drag_delta = p - prev;
                 }
-            }
             if input.primary.released {
                 r.drag_released = true;
                 if r.hovered {

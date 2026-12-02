@@ -103,3 +103,29 @@ impl Ui<'_> {
         r
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::geom::vec2;
+    use crate::testing::Driver;
+
+    #[test]
+    fn the_swatch_opens_a_picker_whose_square_sets_the_colour() {
+        let mut d = Driver::new();
+        let mut rgba = [1.0, 0.0, 0.0, 1.0];
+        let swatch = d.idle(|ui| ui.color_edit(&mut rgba, "Colour"));
+        assert!(d.ctx.memory.open_popup.is_none());
+        d.click(swatch.rect.center(), |ui| ui.color_edit(&mut rgba, "Colour"));
+        assert!(d.ctx.memory.open_popup.is_some(), "the picker is open");
+        // The square is the picker's first 120 points, inside its padding: near its bottom left
+        // is black
+        let picker = d.ctx.memory.popup_rects.first().copied().unwrap();
+        // (It changes as the button goes down, as a drag does)
+        d.click(vec2(picker.min.x + 10.0, picker.min.y + 115.0), |ui| ui.color_edit(&mut rgba, "Colour"));
+        assert!(rgba[0] < 0.2 && rgba[1] < 0.2 && rgba[2] < 0.2, "dark: {rgba:?}");
+        assert_eq!(rgba[3], 1.0, "its alpha kept");
+        // A click elsewhere closes it
+        d.click(vec2(290.0, 290.0), |ui| ui.color_edit(&mut rgba, "Colour"));
+        assert!(d.ctx.memory.open_popup.is_none());
+    }
+}

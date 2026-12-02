@@ -1,0 +1,11 @@
+[package]
+name = "fabric_png"
+version.workspace = true
+license.workspace = true
+edition = "2024"
+description = "Fabric UI's PNG decoder (with its own DEFLATE), for colour emoji fonts."
+repository = "https://github.com/Wyrdloom/FabricUI"
+
+[lib]
+name = "fabric_png"
+path = "src/lib.rs"

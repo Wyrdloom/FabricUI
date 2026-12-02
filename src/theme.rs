@@ -119,3 +119,37 @@ impl Default for Theme {
         Theme::dark()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG's contrast ratio between two opaque colours.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| {
+            let ch = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * ch(c.0[0]) + 0.7152 * ch(c.0[1]) + 0.0722 * ch(c.0[2])
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_on_every_background_it_is_drawn_on() {
+        let t = Theme::dark();
+        for bg in [t.panel_bg, t.group_bg, t.header_bg, t.field_bg, t.popup_bg, t.tooltip_bg] {
+            assert!(contrast(t.text, bg) >= 4.5, "text: {}", contrast(t.text, bg));
+            assert!(contrast(t.weak_text, bg) >= 4.5, "weak text: {}", contrast(t.weak_text, bg));
+        }
+        for style in [t.button, t.button_on, t.danger] {
+            for v in [style.idle, style.hovered, style.active] {
+                assert!(contrast(v.text, v.bg) >= 4.5, "button: {}", contrast(v.text, v.bg));
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_theme_is_the_dark_one() {
+        assert_eq!(Theme::default(), Theme::dark());
+    }
+}
