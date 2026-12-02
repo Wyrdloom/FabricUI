@@ -1,0 +1,26 @@
+[
+  {
+    "name": "Fabric UI",
+    "icon": "window_image|bordered",
+    "url": "/bc6f87d7-33ba-4613-b771-f3f6304d7fa9",
+    "children": null
+  },
+  {
+    "name": "Using It",
+    "icon": "plug",
+    "url": "/027a7cbf-6692-405b-8ce3-9caa56360f3d",
+    "children": null
+  },
+  {
+    "name": "Development",
+    "icon": "code",
+    "url": "/bc32721a-b7c5-4cd5-9213-903b2d29730b",
+    "children": null
+  },
+  {
+    "name": "TODO Tasks",
+    "icon": "list-check",
+    "url": "/7b70c890-728d-40cd-a8cd-f413f3aefec5",
+    "children": null
+  }
+]

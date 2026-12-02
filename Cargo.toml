@@ -1,0 +1,25 @@
+[package]
+name = "fabric_ui"
+version = "0.1.53"
+edition = "2024"
+description = "Immediate-mode GUI widget library for desktop tools, rendered with wgpu."
+repository = "https://github.com/Wyrdloom/FabricUI"
+
+[lib]
+name = "fabric_ui"
+path = "src/lib.rs"
+
+[features]
+default = ["winit"]
+# Fills `UiInput` from winit window events.
+winit = ["dep:winit"]
+
+[dependencies]
+bytemuck = { version = "1.13", features = ["derive"] }
+fontdue = "0.9"
+wgpu = "29.0"
+winit = { version = "0.30", optional = true }
+
+[dev-dependencies]
+pollster = "0.4"
+winit = "0.30"
