@@ -7,6 +7,8 @@ license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
 description = "Fabric UI's font reader and glyph rasterizer: TrueType and CFF outlines, character maps, metrics, kerning, and (with `color`) colour glyphs."
 repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["font", "truetype", "opentype", "cff", "rasterizer"]
+categories = ["text-processing", "graphics"]
 
 [lib]
 name = "fabric_font"
@@ -18,3 +20,7 @@ color = ["dep:fabric_png"]
 
 [dependencies]
 fabric_png = { workspace = true, optional = true }
+
+# docs.rs documents every feature
+[package.metadata.docs.rs]
+all-features = true

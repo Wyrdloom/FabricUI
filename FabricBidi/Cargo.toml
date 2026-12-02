@@ -7,6 +7,8 @@ license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 edition = "2024"
 description = "Fabric UI's Unicode Bidirectional Algorithm (UAX #9), for right-to-left and mixed text."
 repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["bidi", "unicode", "uax9", "rtl", "text"]
+categories = ["text-processing", "internationalization"]
 
 [lib]
 name = "fabric_bidi"

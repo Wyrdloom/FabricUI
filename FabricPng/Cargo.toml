@@ -5,6 +5,8 @@ license.workspace = true
 edition = "2024"
 description = "Fabric UI's PNG decoder (with its own DEFLATE), for colour emoji fonts."
 repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["png", "deflate", "decoder", "image"]
+categories = ["multimedia::images", "compression"]
 
 [lib]
 name = "fabric_png"

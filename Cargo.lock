@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_bidi"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "fabric_png",
  "fabric_unicode",
@@ -398,22 +398,22 @@ dependencies = [
 
 [[package]]
 name = "fabric_font"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "fabric_png",
 ]
 
 [[package]]
 name = "fabric_geom"
-version = "0.1.55"
+version = "0.1.56"
 
 [[package]]
 name = "fabric_png"
-version = "0.1.55"
+version = "0.1.56"
 
 [[package]]
 name = "fabric_shape"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "fabric_font",
  "fabric_unicode",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_text"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "fabric_bidi",
  "fabric_font",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "bytemuck",
  "fabric_geom",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_unicode"
-version = "0.1.55"
+version = "0.1.56"
 
 [[package]]
 name = "find-msvc-tools"

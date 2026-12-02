@@ -5,6 +5,10 @@ license.workspace = true
 edition = "2024"
 description = "Immediate-mode GUI widget library for desktop tools, rendered with wgpu."
 repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["gui", "immediate-mode", "wgpu", "widgets", "ui"]
+categories = ["gui", "rendering"]
+# Task Proxy pages and scripts for working on Fabric UI, not part of the crate
+exclude = [".taskproxy/", "PowerShell/"]
 
 [workspace]
 # Fabric UI and the crates it's made of, each in its own folder, as Fabric Engine's are.
@@ -14,19 +18,19 @@ resolver = "3"
 # Every crate here shares this version (IncrementVersion.ps1 changes it, and the versions below,
 # together), and depends on the others at it: a path here, a version once published.
 [workspace.package]
-version = "0.1.55"
+version = "0.1.56"
 # MIT or Apache 2.0, at the user's choice, as is usual for Rust crates. Crates holding others'
 # work say so in their own.
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-fabric_bidi = { path = "FabricBidi", version = "0.1.55" }
-fabric_font = { path = "FabricFont", version = "0.1.55" }
-fabric_geom = { path = "FabricGeom", version = "0.1.55" }
-fabric_png = { path = "FabricPng", version = "0.1.55" }
-fabric_shape = { path = "FabricShape", version = "0.1.55" }
-fabric_text = { path = "FabricText", version = "0.1.55" }
-fabric_unicode = { path = "FabricUnicode", version = "0.1.55" }
+fabric_bidi = { path = "FabricBidi", version = "0.1.56" }
+fabric_font = { path = "FabricFont", version = "0.1.56" }
+fabric_geom = { path = "FabricGeom", version = "0.1.56" }
+fabric_png = { path = "FabricPng", version = "0.1.56" }
+fabric_shape = { path = "FabricShape", version = "0.1.56" }
+fabric_text = { path = "FabricText", version = "0.1.56" }
+fabric_unicode = { path = "FabricUnicode", version = "0.1.56" }
 
 [lib]
 name = "fabric_ui"
@@ -57,3 +61,7 @@ winit = { version = "0.30", optional = true }
 [dev-dependencies]
 pollster = "0.4"
 winit = "0.30"
+
+# docs.rs documents every feature
+[package.metadata.docs.rs]
+all-features = true

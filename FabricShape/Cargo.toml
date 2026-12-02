@@ -7,6 +7,8 @@ license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
 description = "Fabric UI's text shaper: OpenType GSUB and GPOS (ligatures, kerning, marks, emoji sequences), and (with `arabic`) Arabic letter forms."
 repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["shaping", "opentype", "gsub", "gpos", "text"]
+categories = ["text-processing", "internationalization"]
 
 [lib]
 name = "fabric_shape"
@@ -22,3 +24,7 @@ fabric_unicode.workspace = true
 
 [dev-dependencies]
 fabric_font = { workspace = true, features = ["color"] }
+
+# docs.rs documents every feature
+[package.metadata.docs.rs]
+all-features = true

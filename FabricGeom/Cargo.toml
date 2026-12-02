@@ -5,6 +5,8 @@ license.workspace = true
 edition = "2024"
 description = "Fabric UI's points, rectangles and colours."
 repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["geometry", "rect", "color", "gui"]
+categories = ["graphics"]
 
 [lib]
 name = "fabric_geom"

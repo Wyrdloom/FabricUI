@@ -68,15 +68,17 @@ Fabric UI is made of crates in this repository, each in its own folder:
 
 ```toml
 [dependencies]
-fabric_ui = { git = "https://github.com/Wyrdloom/FabricUI" }
+fabric_ui = "0.1"
+# Or with the features an app needs, such as text in any language:
+# fabric_ui = { version = "0.1", features = ["intl"] }
 ```
 
-To work on Fabric UI and a project that uses it together, patch the git source with a local
-checkout in the project's own `.cargo/config.toml` (leave it out of git: CI fetches the git
-source). Paths are relative to the project's repository:
+To work on Fabric UI and a project that uses it together, patch it with a local checkout in the
+project's own `.cargo/config.toml` (leave it out of git: CI uses the published crates). The crates
+it's made of come from the checkout too. Paths are relative to the project's repository:
 
 ```toml
-[patch."https://github.com/Wyrdloom/FabricUI"]
+[patch.crates-io]
 fabric_ui = { path = "../FabricUI" }
 ```
 

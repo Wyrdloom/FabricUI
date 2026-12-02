@@ -18,6 +18,12 @@
     "children": null
   },
   {
+    "name": "Publish",
+    "icon": "package",
+    "url": "/e2aefd23-4d45-4e70-8458-35455dd314a4",
+    "children": null
+  },
+  {
     "name": "Website Docs",
     "icon": "globe",
     "url": "/539b7437-d9bb-49c1-a0fb-2ae41965eb68",

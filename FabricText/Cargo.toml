@@ -7,6 +7,8 @@ license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
 description = "Fabric UI's text: fonts with fallback, layout into lines of shaped glyphs, and the glyph atlas."
 repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["text", "layout", "font", "glyph-atlas", "gui"]
+categories = ["text-processing", "gui"]
 
 [lib]
 name = "fabric_text"
@@ -28,3 +30,7 @@ fabric_geom.workspace = true
 fabric_font.workspace = true
 fabric_shape.workspace = true
 fabric_unicode.workspace = true
+
+# docs.rs documents every feature
+[package.metadata.docs.rs]
+all-features = true
