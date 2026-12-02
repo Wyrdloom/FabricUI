@@ -46,6 +46,10 @@ fabric_ui = { path = "../FabricUI" }
 ## Examples
 
 ```sh
+cargo run --example hello
 cargo run --example demo
 cargo run --example snapshot
 ```
+
+`hello` is the smallest complete app. `docs` makes the pictures, videos and code of Fabric UI's
+documentation on wyrdloom.com (`PowerShell/CaptureDocs.ps1` runs it and puts them in the website).

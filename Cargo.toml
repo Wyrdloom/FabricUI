@@ -1,6 +1,6 @@
 [package]
 name = "fabric_ui"
-version = "0.1.53"
+version = "0.1.54"
 edition = "2024"
 description = "Immediate-mode GUI widget library for desktop tools, rendered with wgpu."
 repository = "https://github.com/Wyrdloom/FabricUI"

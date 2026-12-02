@@ -18,6 +18,12 @@
     "children": null
   },
   {
+    "name": "Website Docs",
+    "icon": "globe",
+    "url": "/539b7437-d9bb-49c1-a0fb-2ae41965eb68",
+    "children": null
+  },
+  {
     "name": "TODO Tasks",
     "icon": "list-check",
     "url": "/7b70c890-728d-40cd-a8cd-f413f3aefec5",
