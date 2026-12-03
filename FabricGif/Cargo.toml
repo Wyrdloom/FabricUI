@@ -1,0 +1,13 @@
+[package]
+name = "fabric_gif"
+version = "0.1.56"
+license.workspace = true
+edition = "2024"
+description = "Fabric UI's GIF decoder, with its own LZW and every frame of an animation, with no dependencies."
+repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["gif", "lzw", "decoder", "image", "animation"]
+categories = ["multimedia::images"]
+
+[lib]
+name = "fabric_gif"
+path = "src/lib.rs"

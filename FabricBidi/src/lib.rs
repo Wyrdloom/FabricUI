@@ -42,10 +42,11 @@ fn first_strong(classes: &[BidiClass]) -> Option<u8> {
 }
 
 /// Resolves the levels of `text`, one paragraph (it shouldn't hold paragraph separators).
-/// `base` forces the paragraph's level; None takes it from its first strong character.
+/// `base` forces the paragraph's level, 0 for left to right or 1 for right to left (only its
+/// last bit counts); None takes it from its first strong character.
 pub fn paragraph(text: &[char], base: Option<u8>) -> Paragraph {
     let original: Vec<BidiClass> = text.iter().map(|&c| bidi_class(c)).collect();
-    let level = base.unwrap_or_else(|| first_strong(&original).unwrap_or(0));
+    let level = base.map(|b| b & 1).unwrap_or_else(|| first_strong(&original).unwrap_or(0));
     let n = text.len();
     let mut classes = original.clone();
     let mut levels = vec![level; n];
@@ -439,7 +440,7 @@ pub fn visual_order(levels: &[u8], range: std::ops::Range<usize>) -> Vec<usize> 
     let mut order: Vec<usize> = range.clone().collect();
     let line = &levels[range.clone()];
     let Some(&highest) = line.iter().max() else { return order };
-    let lowest_odd = line.iter().copied().filter(|l| l % 2 == 1).min().unwrap_or(highest + 1);
+    let lowest_odd = line.iter().copied().filter(|l| l % 2 == 1).min().unwrap_or(highest.saturating_add(1));
     let mut level = highest;
     while level >= lowest_odd && level > 0 {
         let mut k = 0;
@@ -541,6 +542,17 @@ mod line_tests {
         // Visually, the space stays at the line's end, on the right
         let order = visual_order(&first_line, 0..6);
         assert_eq!(order.last(), Some(&5));
+    }
+
+    #[test]
+    fn a_forced_level_is_left_to_right_or_right_to_left() {
+        let text: Vec<char> = "\u{0633}1 a".chars().collect();
+        for (base, level) in [(254, 0), (255, 1), (2, 0), (1, 1)] {
+            let p = paragraph(&text, Some(base));
+            assert_eq!((p.level, p.levels.clone()), (level, paragraph(&text, Some(level)).levels), "base {base}");
+        }
+        // Levels as high as a u8 goes are put in order without overflowing
+        assert_eq!((visual_order(&[255, 255, 254], 0..3), visual_order(&[254, 254], 0..2)), (vec![1, 0, 2], vec![0, 1]));
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Groups, panels, collapsing sections, tree rows, scroll areas and tabs.
 
+use crate::access::{AccessAction, Role};
 use crate::context::{CursorIcon, Id};
+use crate::look::SegmentLook;
+use crate::paint::{Quad, kind};
 use crate::geom::{Rect, Vec2, vec2};
 use crate::ui::{Direction, Response, Sense, Ui};
 use std::hash::Hash;
@@ -12,10 +15,23 @@ pub struct CollapsingResponse<R> {
     pub open: bool,
 }
 
+/// A collapsing section's or tree item's open state, kept by its id.
 #[derive(Default, Clone, Copy)]
-struct OpenState {
-    known: bool,
-    open: bool,
+pub(crate) struct OpenState {
+    /// The user opened or shut it (or `restore_open_sections` did): until then it follows how
+    /// its widget opens it, as the app changes that.
+    pub known: bool,
+    pub open: bool,
+    /// How its widget opens it until told otherwise, as last drawn (None: not drawn since it
+    /// was restored).
+    pub default: Option<bool>,
+}
+
+impl OpenState {
+    /// Holds nothing its widget doesn't start with (never opened or shut, or back as it was).
+    pub(crate) fn at_rest(&self) -> bool {
+        !self.known || self.default == Some(self.open)
+    }
 }
 
 impl crate::context::Context {
@@ -31,16 +47,71 @@ impl crate::context::Context {
     /// made from the sections' titles or ids).
     pub fn restore_open_sections(&mut self, sections: &[(u64, bool)]) {
         for &(id, open) in sections {
-            *self.state::<OpenState>(Id(id)) = OpenState { known: true, open };
+            let st = self.state::<OpenState>(Id(id));
+            (st.known, st.open) = (true, open);
         }
     }
 }
 
+/// A filled rounded rectangle (a frame in the plain look, in the colour it was given).
+fn solid_quad(r: Rect, color: crate::geom::Color, radius: f32) -> Quad {
+    Quad { rect: [r.min.x, r.min.y, r.max.x, r.max.y], color: color.0, radius, kind: kind::SOLID, ..Default::default() }
+}
+
 #[derive(Default, Clone, Copy)]
-struct ScrollState {
+pub(crate) struct ScrollState {
     offset: f32,
     content_height: f32,
     drag_start_offset: f32,
+}
+
+/// A scroll area `view` whose content was drawn scrolled to `offset` (of `max_offset`: past it
+/// when the content shrank this frame), `seen` of it in sight, asked to bring `want` into sight:
+/// where it scrolls to (as far as it can toward that: a rect taller than what's seen to its top),
+/// and the part of `want` it can't bring into sight, where it is then, for the area round it
+/// (none when all of it is seen). Requests are kept to what can be seen, never the whole view:
+/// an area taller than the window, or partly scrolled out of the one round it, scrolled by its
+/// view's edges, left what was asked for out of sight. With none of it in sight, it scrolls
+/// `want` into its own view and the area round it shows the rest. A rect that isn't somewhere
+/// (its top or bottom not a number, or infinite) scrolls nothing.
+fn scroll_for(want: Rect, view: Rect, seen: Rect, offset: f32, max_offset: f32) -> (f32, Option<Rect>) {
+    if !(want.min.y.is_finite() && want.max.y.is_finite()) {
+        return (offset, None);
+    }
+    // (Where it is once the offset is kept to the content, which may have shrunk since it was
+    // drawn: what's asked for moves with it)
+    let base = super::list::clamp_offset(offset as f64, max_offset) as f32;
+    let now = want.translate(vec2(0.0, offset - base));
+    let none_seen = seen.max.y <= seen.min.y;
+    let sight = if none_seen { view } else { seen };
+    let need = if now.min.y < sight.min.y {
+        now.min.y - sight.min.y
+    } else if now.max.y > sight.max.y {
+        (now.max.y - sight.max.y).min(now.min.y - sight.min.y)
+    } else {
+        0.0
+    };
+    let to = super::list::clamp_offset((base + need) as f64, max_offset) as f32;
+    let moved = to - offset;
+    // (Where the rect is now, kept to the view: the area round it can show no more of it)
+    let at = want.translate(vec2(0.0, -moved));
+    let part = Rect::from_min_max(vec2(at.min.x, at.min.y.max(view.min.y)), vec2(at.max.x, at.max.y.min(view.max.y)));
+    let in_sight = !none_seen && part.min.y >= seen.min.y - 0.5 && part.max.y <= seen.max.y + 0.5;
+    let rest = (part.max.y >= part.min.y && !in_sight).then_some(part);
+    (to, rest)
+}
+
+/// The Tab stops a section's or tree row's body placed when it was last drawn open, and the
+/// widget focused in it then when that isn't one (a menu's item, its menu opened from a widget
+/// in it); kept at its id `.with("body")` only while there are any.
+#[derive(Default)]
+struct BodyStops(Vec<Id>);
+
+impl ScrollState {
+    /// Scrolled to its top, as it starts.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.offset == 0.0
+    }
 }
 
 impl Ui<'_> {
@@ -58,8 +129,11 @@ impl Ui<'_> {
         let w = self.available_width();
         let bg_slot = self.ctx.painter.placeholder(self.layer, self.clip);
         let inner = Rect::from_min_max(vec2(start.x + pad, start.y + pad), vec2(start.x + w - pad, start.y + pad + 1e5));
+        let node = self.next_id();
+        self.access_node(node, Rect::from_min_size(start, vec2(w, 0.0)), Role::Group, "");
         let (r, used) = {
             let mut child = self.child_ui(inner, Direction::Vertical);
+            child.access_parent = node;
             let r = f(&mut child);
             (r, child.used_rect())
         };
@@ -67,6 +141,7 @@ impl Ui<'_> {
         let frame = Rect::from_min_max(start, vec2(start.x + w, bottom));
         self.ctx.painter.fill_placeholder(self.layer, bg_slot, frame, bg, radius);
         self.allocate(frame.size());
+        self.set_access_rect(node, frame);
         (r, frame)
     }
 
@@ -82,35 +157,89 @@ impl Ui<'_> {
         self.flow_place();
         let start = self.cursor();
         let w = self.available_width();
-        let bg_slot = self.ctx.painter.placeholder(self.layer, self.clip);
+        // The frame is drawn in the theme's segment look behind the content, once its height is
+        // known: its quads are kept for it now
+        let count = if theme.segment == SegmentLook::Plain { 1 } else { SegmentLook::MAX_QUADS };
+        let slots: Vec<Option<usize>> = (0..count).map(|_| self.ctx.painter.placeholder(self.layer, self.clip)).collect();
+        let node = self.next_id();
+        self.access_node(node, Rect::from_min_size(start, vec2(w, 0.0)), if title.is_some() { Role::Region } else { Role::Group }, title.unwrap_or(""));
         let mut top = start.y + pad;
         if let Some(t) = title {
             let h = theme.row_height + 4.0;
             let bar = Rect::from_min_size(start, vec2(w, h));
-            self.paint_rect(bar, theme.header_bg, radius);
-            let g = self.layout_text(t, theme.text_size, None);
+            // The bar follows the look's corners along the top
+            let [tl, tr, _, _] = theme.segment.radii(radius);
+            if theme.segment == SegmentLook::Plain {
+                self.paint_rect(bar, theme.header_bg, radius);
+            } else {
+                self.ctx.painter.box_corners(self.layer, self.clip, bar, theme.header_bg, [tl, tr, 0.0, 0.0], 0.0, false);
+            }
+            // Titles are in the heading font, and in capitals when headings are
+            let font = theme.heading_font.unwrap_or(crate::text::FontId::DEFAULT);
+            let shown = if theme.heading_caps { t.to_uppercase() } else { t.to_string() };
+            let g = self.layout_text_in(&shown, font, theme.text_size, None);
             self.paint_galley(vec2(bar.min.x + pad, bar.center().y - g.size.y * 0.5), &g, theme.strong_text);
             top = start.y + h + pad;
         }
         let inner = Rect::from_min_max(vec2(start.x + pad, top), vec2(start.x + w - pad, top + 1e5));
         let (r, used) = {
             let mut child = self.child_ui(inner, Direction::Vertical);
+            child.access_parent = node;
             let r = f(&mut child);
             (r, child.used_rect())
         };
         let bottom = if used.height() > 0.0 { used.max.y } else { top } + pad;
         let frame = Rect::from_min_max(start, vec2(start.x + w, bottom));
-        self.ctx.painter.fill_placeholder(self.layer, bg_slot, frame, bg, radius);
+        let quads = if theme.segment == SegmentLook::Plain { vec![solid_quad(frame, bg, radius)] } else { theme.segment.quads(frame, bg, &theme) };
+        for (i, slot) in slots.into_iter().enumerate() {
+            self.ctx.painter.fill_placeholder_quad(self.layer, slot, quads.get(i).copied().unwrap_or_default());
+        }
         self.allocate(frame.size());
+        self.set_access_rect(node, frame);
         self.flow_placed(start.y);
         r
     }
 
-    fn open_state(&mut self, id: Id, default_open: bool) -> bool {
-        let st = self.ctx.state::<OpenState>(id);
-        if !st.known {
-            *st = OpenState { known: true, open: default_open };
+    /// Draws the body of section `id` with `f` while `open`. Shut with keyboard focus in what it
+    /// showed last frame, focus goes to `to` (its header), never nowhere, so Tab goes on from it.
+    pub(crate) fn section_body<R>(&mut self, id: Id, to: Id, open: bool, f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+        let key = id.with("body");
+        let was = self.ctx.take_state::<BodyStops>(key);
+        if !open {
+            if self.ctx.memory.focus.is_some_and(|f| was.0.contains(&f)) {
+                self.ctx.request_focus(to);
+            }
+            return None;
         }
+        let from = self.ctx.memory.focus_order.len();
+        let nodes = self.ctx.access.len();
+        let r = f(self);
+        let mut stops: Vec<Id> = self.ctx.memory.focus_order.get(from..).unwrap_or_default().iter().map(|(id, _)| *id).collect();
+        // (Focus on a widget drawn in it that isn't a Tab stop: a menu's item, or the menu, from
+        // a context menu of a widget in it)
+        if let Some(focus) = self.ctx.memory.focus
+            && !stops.contains(&focus)
+            && self.ctx.access.nodes().get(nodes..).is_some_and(|drawn| drawn.iter().any(|n| n.id == focus))
+        {
+            stops.push(focus);
+        }
+        if !stops.is_empty() {
+            *self.ctx.state::<BodyStops>(key) = BodyStops(stops);
+        }
+        Some(r)
+    }
+
+    pub(crate) fn open_state(&mut self, id: Id, default_open: bool) -> bool {
+        let st = self.ctx.state::<OpenState>(id);
+        // (Opened or shut since this gave it out: by the user, as only its widget's clicks, keys
+        // and a screen reader's requests change it)
+        if st.default.is_some_and(|d| d != st.open) {
+            st.known = true;
+        }
+        if !st.known {
+            st.open = default_open;
+        }
+        st.default = Some(default_open);
         st.open
     }
 
@@ -128,8 +257,15 @@ impl Ui<'_> {
         let mut open = self.open_state(id, default_open);
         let row = self.allocate(vec2(f32::INFINITY, theme.row_height));
         let header = self.interact(row, id, Sense::CLICK);
-        if header.clicked {
-            open = !open;
+        let asked = self.take_access_request(id, |a| matches!(a, AccessAction::Expand | AccessAction::Collapse));
+        let want = match asked {
+            Some(AccessAction::Expand) => Some(true),
+            Some(AccessAction::Collapse) => Some(false),
+            _ if header.clicked => Some(!open),
+            _ => None,
+        };
+        if let Some(w) = want {
+            open = w;
             self.ctx.state::<OpenState>(id).open = open;
         }
         if header.hovered {
@@ -141,52 +277,11 @@ impl Ui<'_> {
         self.ctx.painter.triangle(self.layer, self.clip, arrow, theme.weak_text, open);
         let g = self.layout_text(title, theme.text_size, None);
         self.paint_galley(vec2(arrow.max.x + 8.0, row.center().y - g.size.y * 0.5), &g, theme.strong_text);
-        let body = if open { Some(self.indent(f)) } else { None };
+        self.access(&header, Role::Button, title).expanded = Some(open);
+        // (Its body's ids from its own, so opening or shutting it doesn't move the ids of the
+        // widgets after it)
+        let body = self.section_body(id, id, open, |ui| ui.with_access_parent(id, |ui| ui.push_id(id, |ui| ui.indent(f))));
         CollapsingResponse { header, body, open }
-    }
-
-    /// One row of a tree: an arrow to open its children (when `has_children`) and a label that
-    /// is drawn selected when `selected`. The returned response is the label's: act on
-    /// `clicked()` to select. Children are drawn by `children`, indented, while open.
-    pub fn tree_node(&mut self, id_source: impl Hash, label: &str, selected: bool, has_children: bool, default_open: bool, children: impl FnOnce(&mut Ui)) -> Response {
-        let theme = self.theme().clone();
-        let id = self.make_id(("tree", id_source));
-        let mut open = self.open_state(id, default_open);
-        let h = theme.row_height - 2.0;
-        let row = self.allocate(vec2(f32::INFINITY, h));
-        let arrow_w = h * 0.8;
-        let arrow_rect = Rect::from_min_size(row.min, vec2(arrow_w, h));
-        let label_rect = Rect::from_min_max(vec2(row.min.x + arrow_w, row.min.y), row.max);
-        if has_children {
-            let ar = self.interact(arrow_rect, id.with("arrow"), Sense::CLICK);
-            if ar.clicked {
-                open = !open;
-                self.ctx.state::<OpenState>(id).open = open;
-            }
-            let a = theme.text_size * 0.45;
-            let tri = Rect::from_min_size(arrow_rect.center() - vec2(a, a) * 0.5, vec2(a, a));
-            let c = if ar.hovered { theme.strong_text } else { theme.weak_text };
-            self.ctx.painter.triangle(self.layer, self.clip, tri, c, open);
-        }
-        let r = self.interact(label_rect, id, Sense::CLICK);
-        let bg = if selected {
-            theme.button_on.idle.bg
-        } else if r.hovered {
-            theme.header_bg
-        } else {
-            crate::geom::Color::TRANSPARENT
-        };
-        self.paint_rect(label_rect, bg, theme.radius);
-        let g = self.layout_text(label, theme.text_size, None);
-        let color = if selected { theme.button_on.idle.text } else { theme.text };
-        let saved = self.clip;
-        self.clip = self.clip.intersect(&label_rect);
-        self.paint_galley(vec2(label_rect.min.x + 4.0, label_rect.center().y - g.size.y * 0.5), &g, color);
-        self.clip = saved;
-        if has_children && open {
-            self.push_id(id, |ui| ui.indent(children));
-        }
-        r
     }
 
     /// A region `height` points tall (`f32::INFINITY` = down to the bottom of this UI) whose
@@ -197,82 +292,102 @@ impl Ui<'_> {
         let id = self.make_id(("scroll", id_source));
         let start = self.cursor();
         let w = self.available_width();
-        let h = if height.is_infinite() { (self.max_rect().max.y - start.y).max(0.0) } else { height };
+        // (A height that isn't one, or none at all, is down to the bottom of what can be seen)
+        let h = if height.is_finite() { height.max(0.0) } else { self.fill_height() };
         let view = Rect::from_min_size(start, vec2(w, h));
         let mut st = *self.ctx.state::<ScrollState>(id);
+        // (Kept from a frame before: one that isn't a number is none)
+        for v in [&mut st.offset, &mut st.content_height, &mut st.drag_start_offset] {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
         let bar_w = theme.scrollbar_width;
         let content_rect = Rect::from_min_max(vec2(view.min.x, view.min.y - st.offset), vec2(view.max.x - bar_w - 2.0, view.min.y - st.offset + 1e6));
+        self.access_node(id, view, Role::ScrollView, "");
+        let requests = self.scroll_request_seq();
+        let shown = h > 0.0 && if self.scroll_view.is_some() { self.revealable(view) } else { view.intersect(&self.clip).is_positive() };
+        let (drawn_at, focus_before) = (st.offset, self.focus_drawn_before());
+        let clip = self.clip.intersect(&view);
         let (r, used) = {
-            let clip = self.clip.intersect(&view);
             let mut child = self.child_ui(content_rect, Direction::Vertical);
             child.clip = clip;
+            child.access_parent = id;
+            // (What it and the areas round it can show of its content: anything up and down, as
+            // far across as it's seen, while some of it can be brought into sight; nothing in a
+            // pane shut to nothing, say)
+            child.scroll_view = Some(if shown { Rect::from_min_max(vec2(clip.min.x, f32::NEG_INFINITY), vec2(clip.max.x, f32::INFINITY)) } else { Rect::NOTHING });
             let r = f(&mut child);
             (r, child.used_rect())
         };
         st.content_height = if used.height() > 0.0 { used.max.y - content_rect.min.y } else { 0.0 };
         let max_offset = (st.content_height - h).max(0.0);
+        // Something in it asked to be brought into view (a tree's item moved to with a key);
+        // behind an open modal dialog, nothing scrolls, and the request goes to no area round it
+        if let Some(want) = self.take_scroll_request(requests).filter(|_| !self.behind_modal()) {
+            // (In sight is in the window too: a dialog's or a popup's clip is everything)
+            let (offset, rest) = scroll_for(want, view, self.seen_clip().intersect(&view), st.offset, max_offset);
+            st.offset = offset;
+            // (What it couldn't show, at its end or partly out of sight itself, goes to the area
+            // round it: a popup or dialog drops it, and behind a modal dialog nothing takes it)
+            if let Some(rest) = rest {
+                self.scroll_to_rect(rest);
+            }
+        }
         // The wheel scrolls the innermost area under the pointer
-        let over = self.ctx.input.pointer.is_some_and(|p| view.contains(p) && self.clip.contains(p));
-        if over && self.ctx.input.wheel.y != 0.0 && max_offset > 0.0 {
-            st.offset -= self.ctx.input.wheel.y;
-            self.ctx.input.wheel.y = 0.0;
+        if max_offset > 0.0 {
+            st.offset -= self.take_wheel_y(view);
         }
         // Scrollbar
         if max_offset > 0.0 {
             let track = Rect::from_min_max(vec2(view.max.x - bar_w, view.min.y), view.max);
-            let thumb_h = thumb_height(h, st.content_height);
-            let thumb_y = track.min.y + (h - thumb_h) * (st.offset / max_offset).clamp(0.0, 1.0);
-            let thumb = Rect::from_min_size(vec2(track.min.x, thumb_y), vec2(bar_w, thumb_h));
-            let tr = self.interact(track, id.with("bar"), Sense::DRAG);
-            if tr.pressed {
-                st.drag_start_offset = st.offset;
-                if !thumb.contains(self.ctx.input.pointer.unwrap_or_default()) {
-                    // Jump so the thumb centres on the pointer
-                    let p = self.ctx.input.pointer.unwrap_or_default().y;
-                    st.offset = ((p - track.min.y - thumb_h * 0.5) / (h - thumb_h).max(1.0)) * max_offset;
-                    st.drag_start_offset = st.offset;
-                }
-            }
-            if tr.is_pointer_down {
-                let dy = self.ctx.input.pointer.unwrap_or_default().y - self.ctx.memory.drag_origin.y;
-                st.offset = st.drag_start_offset + dy * st.content_height / h;
-            }
-            let c = if tr.hovered || tr.is_pointer_down { theme.scrollbar_hovered } else { theme.scrollbar };
-            self.paint_rect(thumb, c, bar_w * 0.5);
+            let (mut offset, mut drag_start) = (st.offset as f64, st.drag_start_offset as f64);
+            self.scrollbar(id.with("bar"), track, false, st.content_height as f64, &mut offset, &mut drag_start);
+            (st.offset, st.drag_start_offset) = (offset as f32, drag_start as f32);
         }
-        st.offset = st.offset.clamp(0.0, max_offset);
+        st.offset = super::list::clamp_offset(st.offset as f64, max_offset) as f32;
+        // (Scrolled after its content was drawn: the focused widget in it is in sight, or not,
+        // where it moved to)
+        self.focus_scrolled(focus_before, vec2(0.0, drawn_at - st.offset), clip);
         *self.ctx.state::<ScrollState>(id) = st;
         self.allocate(vec2(w, h));
         r
     }
 
-    /// A row of tabs; sets `selected` when one is clicked.
+    /// A row of tabs, wrapping onto more rows when they don't fit; sets `selected` when one is
+    /// clicked or moved to with Left and Right (see `tab_bar` for tabs that are dragged into
+    /// another order or closed).
     pub fn tabs(&mut self, selected: &mut usize, names: &[&str]) -> Response {
-        let theme = self.theme().clone();
-        let mut out: Option<Response> = None;
-        let start = self.cursor();
-        self.horizontal_wrapped(|ui| {
-            for (i, n) in names.iter().enumerate() {
-                let on = *selected == i;
-                let style = if on { theme.button_on } else { theme.button };
-                let mut r = ui.button_with(n, &style, None);
-                if r.clicked && !on {
-                    *selected = i;
-                    r.changed = true;
-                }
-                out = Some(match out {
-                    Some(p) => p.union(r),
-                    None => r,
-                });
-            }
-        });
-        let _ = start;
-        out.unwrap_or_default()
+        let id = self.next_id();
+        self.tab_bar_with_id(id, selected, names, super::tab_bar::TabBarOptions::default()).response
     }
 
     /// Height left below the cursor.
     pub fn available_height(&self) -> f32 {
         (self.max_rect().max.y - self.cursor().y).max(0.0)
+    }
+
+    /// The height a widget filling the rest of this UI takes: the height left, but no taller
+    /// than what can be seen of it (inside a scroll area the UI goes on a million points down,
+    /// and inside a frame a hundred thousand, past anything shown). In a popup or a dialog,
+    /// whose clip is everything, down to the window's bottom at most.
+    pub(crate) fn fill_height(&self) -> f32 {
+        let seen = self.seen_clip().height();
+        let mut seen = if seen.is_nan() { 0.0 } else { seen.max(0.0) };
+        if let Some(window) = self.ctx.window_rect()
+            && self.clip.max.y > window.max.y {
+                seen = seen.min((window.max.y - self.cursor().y).max(0.0));
+            }
+        self.available_height().min(seen)
+    }
+
+    /// What can be seen of this UI: its clip, in the window (a popup's or a dialog's clip is
+    /// everything, as it's drawn over every other area).
+    pub(crate) fn seen_clip(&self) -> Rect {
+        match self.ctx.window_rect() {
+            Some(window) => self.clip.intersect(&window),
+            None => self.clip,
+        }
     }
 
     /// Reserves `size` (useful for custom drawing); returns its rect and response.
@@ -286,6 +401,7 @@ impl Ui<'_> {
 #[cfg(test)]
 mod tests {
     use crate::context::Context;
+    use crate::ui::Ui;
     use crate::geom::{Rect, Vec2, vec2};
     use crate::input::{ButtonState, UiInput};
 
@@ -301,7 +417,8 @@ mod tests {
             was
         };
         assert!(!open(&mut ctx));
-        let id = ctx.open_sections()[0].0;
+        assert!(ctx.open_sections().is_empty(), "not opened or shut by the user");
+        let id = ctx.memory.data.iter().find(|(_, d)| d.is::<super::OpenState>()).unwrap().0.0;
         let mut next = Context::default();
         next.restore_open_sections(&[(id, true)]);
         assert!(open(&mut next), "opened as kept");
@@ -426,6 +543,27 @@ mod tests {
     }
 
     #[test]
+    fn a_section_follows_how_the_app_opens_it_until_the_user_opens_or_shuts_it() {
+        use crate::access::Role;
+        let mut h = crate::harness::Harness::new_state(|ui, s: &mut (bool, bool)| {
+            s.1 = ui.collapsing("Filters", s.0, |ui| ui.label("Inside")).open;
+        }, (false, false));
+        assert!(!h.state().1);
+        h.state_mut().0 = true;
+        h.step();
+        assert!(h.state().1, "opened as the app now opens it");
+        assert!(h.ctx().open_sections().is_empty());
+        h.click(Role::Button, "Filters");
+        assert!(!h.state().1);
+        h.state_mut().0 = false;
+        h.step();
+        h.state_mut().0 = true;
+        h.step();
+        assert!(!h.state().1, "shut by the user");
+        assert_eq!(h.ctx().open_sections().len(), 1);
+    }
+
+    #[test]
     fn collapsing_opens_on_click_and_remembers() {
         let mut ctx = Context::new();
         let rect = Rect::from_min_size(Vec2::ZERO, vec2(200.0, 300.0));
@@ -439,6 +577,26 @@ mod tests {
             ctx.end_frame();
         }
         assert_eq!(ran, 2, "the body shows from the frame of the click on");
+    }
+
+    // (2026-12-03: its body's indent took an id from its UI only while open, so opening or
+    // shutting it gave the widgets after it other ids, losing their state)
+    #[test]
+    fn widgets_after_a_collapsing_keep_their_ids_open_or_shut() {
+        let mut h = crate::harness::Harness::new_state(
+            |ui, s: &mut String| {
+                ui.collapsing("Section", false, |ui| {
+                    ui.label("Inside");
+                });
+                ui.text_edit(s, "After");
+            },
+            String::new(),
+        );
+        let after = |h: &crate::harness::Harness<String>| h.get(crate::access::Role::TextInput, "After").id;
+        let shut = after(&h);
+        h.click(crate::access::Role::Button, "Section");
+        assert!(h.query(crate::access::Role::Label, "Inside").is_some(), "opened");
+        assert_eq!(after(&h), shut, "the same id open");
     }
 
     #[test]
@@ -476,15 +634,542 @@ mod tests {
         let after = ui.cursor().y;
         assert!(after > 40.0 && after < 90.0, "{after}");
     }
+
+    #[test]
+    fn a_list_in_a_scroll_area_past_a_dialogs_window_brings_its_keyboard_row_into_the_window() {
+        use crate::access::Role;
+        use crate::input::Key;
+        use crate::widgets::{ListOptions, Selection};
+        // The area reaches below the window: the row moved to is brought into the window, not
+        // only into the area
+        let mut h = crate::harness::Harness::new_state(
+            |ui, s: &mut (bool, Selection)| {
+                let mut open = s.0;
+                ui.dialog(&mut open, "Pick", |ui| {
+                    ui.scroll_area("page", 1000.0, |ui| {
+                        ui.virtual_list("files", ListOptions::new("Files", 80).height(2000.0), &mut s.1, |ui, row| {
+                            ui.label(&format!("Row {}", row.index));
+                        });
+                    });
+                });
+                s.0 = open;
+            },
+            (true, Selection::new()),
+        );
+        h.set_size(vec2(800.0, 600.0));
+        h.steps(3);
+        let list = h.get(Role::ListBox, "Files").id;
+        h.ctx().request_focus(list);
+        h.press(Key::Home);
+        for _ in 0..30 {
+            h.press(Key::Down);
+        }
+        h.steps(10);
+        assert_eq!(h.state().1.cursor(), Some(30));
+        let row = h.query(Role::ListBoxOption, "Row 30").expect("the row moved to is drawn");
+        assert!(row.rect.min.y >= -0.5 && row.rect.max.y <= 600.5, "in the window: {:?}", row.rect);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_areas_in_a_dialog_and_not_behind_it() {
+        fn area(ui: &mut crate::Ui, name: &str, height: f32) {
+            ui.scroll_area(name, height, |ui| {
+                for i in 0..40 {
+                    ui.label(&format!("{name} {i}"));
+                }
+            });
+        }
+        let mut h = crate::harness::Harness::new_state(
+            |ui, open: &mut bool| {
+                area(ui, "Behind", 150.0);
+                ui.dialog(open, "Pick", |ui| area(ui, "Inside", 80.0));
+            },
+            true,
+        );
+        h.set_size(vec2(400.0, 700.0));
+        h.step();
+        let behind = h.get_label("Behind 0").rect;
+        h.scroll_at(behind.center(), vec2(0.0, -200.0));
+        assert!(!h.get_label("Behind 0").offscreen, "under the dialog's backdrop");
+        let inside = h.get_label("Inside 0").rect;
+        h.scroll_at(inside.center(), vec2(0.0, -200.0));
+        assert!(h.get_label("Inside 0").offscreen);
+        *h.state_mut() = false;
+        h.step();
+        h.scroll_at(behind.center(), vec2(0.0, -200.0));
+        assert!(h.get_label("Behind 0").offscreen, "closed, the area behind it scrolls");
+    }
+
+    /// The app asking to bring a row into view behind an open modal dialog: nothing behind it
+    /// scrolls, the area round the row nor any round that; closed, it does.
+    #[test]
+    fn a_scroll_request_behind_a_modal_dialog_scrolls_nothing() {
+        let mut h = crate::harness::Harness::new_state(
+            |ui, s: &mut (bool, bool)| {
+                let ask = s.1;
+                ui.scroll_area("outer", 200.0, |ui| {
+                    ui.label("Before");
+                    ui.scroll_area("inner", 120.0, |ui| {
+                        for i in 0..40 {
+                            let r = ui.label(&format!("Row {i}"));
+                            if i == 30 && ask {
+                                ui.scroll_to_rect(r.rect);
+                            }
+                        }
+                    });
+                    for i in 0..40 {
+                        ui.label(&format!("After {i}"));
+                    }
+                });
+                ui.dialog(&mut s.0, "Pick", |ui| ui.label("Inside"));
+            },
+            (true, false),
+        );
+        h.set_size(vec2(400.0, 700.0));
+        h.step();
+        h.state_mut().1 = true;
+        h.steps(3);
+        assert!(!h.get_label("Row 0").offscreen, "the area round the row didn't scroll");
+        assert!(!h.get_label("Before").offscreen, "nor the one round that");
+        assert!(h.get_label("Row 30").offscreen);
+        h.state_mut().0 = false;
+        h.steps(3);
+        assert!(!h.get_label("Row 30").offscreen, "closed, it scrolls to the row");
+    }
+
+    /// Tab through buttons in a scroll area partly scrolled out of the one round it, and back:
+    /// each focused button is brought all into sight, the inner area scrolling as far as it can
+    /// and the outer one the rest. (The inner area scrolled by its own view's edges, past what
+    /// could be seen of it, and kept every request, so the outer one never scrolled: Tab left
+    /// the focused button cut off, then out of sight.)
+    #[test]
+    fn tab_brings_a_button_in_nested_scroll_areas_all_into_sight() {
+        let mut h = crate::harness::Harness::new(|ui| {
+            ui.scroll_area("outer", 400.0, |ui| {
+                ui.allocate(vec2(10.0, 200.0));
+                ui.scroll_area("inner", 300.0, |ui| {
+                    for i in 0..20 {
+                        ui.button(&format!("Button {i}"));
+                    }
+                });
+                ui.allocate(vec2(10.0, 600.0));
+            });
+        });
+        h.set_size(vec2(400.0, 600.0));
+        let settle = |h: &mut crate::harness::Harness<()>| {
+            for _ in 0..30 {
+                if !h.step().needs_repaint {
+                    return;
+                }
+            }
+            panic!("still asking for frames 30 frames on");
+        };
+        settle(&mut h);
+        let in_sight = |h: &crate::harness::Harness<()>, n: usize, what: &str| {
+            let b = h.get(crate::access::Role::Button, &format!("Button {n}"));
+            assert_eq!(h.focused().map(|f| f.id), Some(b.id), "{what}: button {n} isn't focused");
+            let mut seen = Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 600.0));
+            for area in h.all(crate::access::Role::ScrollView) {
+                seen = seen.intersect(&area.rect);
+            }
+            assert!(b.rect.min.y >= seen.min.y - 0.5 && b.rect.max.y <= seen.max.y + 0.5, "{what}: button {n} at {:?} isn't all in sight in {seen:?}", b.rect);
+        };
+        for n in 0..20 {
+            h.press(crate::input::Key::Tab);
+            settle(&mut h);
+            in_sight(&h, n, "Tab");
+        }
+        for n in (0..19).rev() {
+            h.shortcut(crate::input::Modifiers { shift: true, ..Default::default() }, crate::input::Key::Tab);
+            settle(&mut h);
+            in_sight(&h, n, "Shift+Tab");
+        }
+    }
+
+    /// Shift+Tab from below an outer area to the last button of an inner area that is out of
+    /// sight below the outer one's view: the inner area, with nothing of it in sight, still
+    /// scrolls to the button against its own view, and the outer one shows it. (Nothing of the
+    /// inner area in sight, the request was dropped, nothing scrolled, and focus was left out
+    /// of sight.)
+    #[test]
+    fn shift_tab_reaches_a_button_in_an_inner_area_out_of_sight() {
+        let mut h = crate::harness::Harness::new(|ui| {
+            ui.button("Top");
+            ui.scroll_area("outer", 200.0, |ui| {
+                ui.allocate(vec2(10.0, 1000.0));
+                ui.scroll_area("inner", 100.0, |ui| {
+                    for i in 0..20 {
+                        ui.button(&format!("b{i}"));
+                    }
+                });
+                ui.allocate(vec2(10.0, 50.0));
+            });
+            ui.button("Bottom");
+        });
+        h.set_size(vec2(400.0, 400.0));
+        h.steps(2);
+        h.focus(crate::access::Role::Button, "Bottom");
+        h.shortcut(crate::input::Modifiers { shift: true, ..Default::default() }, crate::input::Key::Tab);
+        h.steps(4);
+        let b = h.get(crate::access::Role::Button, "b19");
+        assert_eq!(h.focused().map(|f| f.id), Some(b.id));
+        assert!(!b.offscreen, "b19 at {:?} is out of sight", b.rect);
+    }
+
+    /// The app drops most of an area's content in the frame it asks for a row to be shown, the
+    /// area scrolled to the end: the row is shown, though the content was drawn at the offset
+    /// from before it shrank. (The shift was worked out from the offset clamped to the shorter
+    /// content, off by the difference.)
+    #[test]
+    fn a_row_asked_for_as_the_content_shrinks_is_shown() {
+        struct S {
+            n: usize,
+            ask: Option<usize>,
+            view: Rect,
+        }
+        for target in [5usize, 3, 0] {
+            let mut h = crate::harness::Harness::new_state(
+                |ui, s: &mut S| {
+                    ui.button("Top");
+                    let top = ui.cursor().y;
+                    s.view = Rect::from_min_max(vec2(0.0, top), vec2(400.0, top + 100.0));
+                    ui.scroll_area("sa", 100.0, |ui| {
+                        for i in 0..s.n {
+                            let r = ui.button(&format!("b{i}"));
+                            if s.ask == Some(i) {
+                                ui.scroll_to_rect(r.rect);
+                            }
+                        }
+                    });
+                    s.ask = None;
+                },
+                S { n: 40, ask: None, view: Rect::NOTHING },
+            );
+            h.set_size(vec2(400.0, 400.0));
+            h.steps(2);
+            let c = h.state().view.center();
+            h.scroll_at(c, vec2(0.0, -1.0e5));
+            h.steps(2);
+            assert!(!h.get(crate::access::Role::Button, "b39").offscreen, "scrolled to the end");
+            h.state_mut().n = 6;
+            h.state_mut().ask = Some(target);
+            h.steps(3);
+            let b = h.get(crate::access::Role::Button, &format!("b{target}"));
+            assert!(!b.offscreen, "b{target} at {:?} is out of sight", b.rect);
+        }
+    }
+
+    /// A request for a rect that isn't somewhere (y not a number, or infinite) scrolls nothing,
+    /// neither the area it's made in nor the one round it. (One whose y wasn't a number scrolled
+    /// the area round it by its whole view.)
+    #[test]
+    fn a_request_for_a_rect_that_isnt_somewhere_scrolls_nothing() {
+        for r in [
+            Rect::from_min_max(vec2(0.0, f32::NAN), vec2(10.0, f32::NAN)),
+            Rect::from_min_max(vec2(f32::NAN, f32::NAN), vec2(f32::NAN, f32::NAN)),
+            Rect::from_min_max(vec2(0.0, 10.0), vec2(10.0, f32::NAN)),
+            Rect::from_min_max(vec2(0.0, f32::INFINITY), vec2(10.0, f32::INFINITY)),
+            Rect::from_min_max(vec2(0.0, f32::NEG_INFINITY), vec2(10.0, f32::NEG_INFINITY)),
+        ] {
+            let mut h = crate::harness::Harness::new_state(
+                |ui, ask: &mut Option<Rect>| {
+                    ui.scroll_area("outer", 200.0, |ui| {
+                        ui.allocate(vec2(10.0, 150.0));
+                        ui.scroll_area("inner", 100.0, |ui| {
+                            for i in 0..20 {
+                                ui.button(&format!("b{i}"));
+                            }
+                            if let Some(r) = ask.take() {
+                                ui.scroll_to_rect(r);
+                            }
+                        });
+                        for i in 0..20 {
+                            ui.button(&format!("o{i}"));
+                        }
+                    });
+                },
+                None,
+            );
+            h.set_size(vec2(400.0, 400.0));
+            h.steps(2);
+            let at = |h: &crate::harness::Harness<Option<Rect>>| (h.get(crate::access::Role::Button, "b0").rect.min.y, h.get(crate::access::Role::Button, "o0").rect.min.y);
+            let before = at(&h);
+            *h.state_mut() = Some(r);
+            h.steps(3);
+            assert_eq!(at(&h), before, "{r:?} scrolled");
+        }
+    }
+
+    /// A screen reader shuts a section while keyboard focus is in it: focus goes to its header
+    /// (never nowhere), and Tab goes on from there.
+    #[test]
+    fn shutting_a_section_with_focus_in_it_moves_focus_to_its_header() {
+        use crate::access::{AccessAction, Role};
+        let app = |ui: &mut Ui| {
+            ui.button("Before");
+            ui.collapsing("Section", true, |ui| {
+                ui.button("Inner");
+            });
+            ui.button("After");
+        };
+        for action in [AccessAction::Collapse, AccessAction::Click] {
+            let mut h = crate::harness::Harness::new(app);
+            h.focus(Role::Button, "Inner");
+            h.request(Role::Button, "Section", action.clone());
+            h.steps(3);
+            assert!(h.query(Role::Button, "Inner").is_none(), "shut");
+            assert_eq!(h.focused().map(|f| f.label), Some("Section".to_string()), "{action:?}");
+            h.press(crate::input::Key::Tab);
+            assert_eq!(h.focused().map(|f| f.label), Some("After".to_string()));
+        }
+    }
+
+    /// A section shut while focus is on a widget in it that isn't a Tab stop (an item of a
+    /// context menu opened from a widget in it), by a screen reader or by the app: focus goes to
+    /// its header, not nowhere.
+    #[test]
+    fn shutting_a_section_with_focus_in_a_menu_from_it_moves_focus_to_its_header() {
+        use crate::access::{AccessAction, Role};
+        use crate::input::{Key, Modifiers};
+        let app = |ui: &mut Ui, shut: &mut bool| {
+            ui.button("Before");
+            ui.collapsing("Sec", !*shut, |ui| {
+                let b = ui.button("Item");
+                ui.context_menu(&b, |ui| {
+                    ui.menu_item("Copy");
+                    ui.menu_item("Paste");
+                });
+            });
+            ui.button("After");
+        };
+        for by_app in [false, true] {
+            let mut h = crate::harness::Harness::new_state(app, false);
+            h.steps(2);
+            h.focus(Role::Button, "Item");
+            h.shortcut(Modifiers::SHIFT, Key::F10);
+            h.steps(2);
+            assert_eq!(h.focused().map(|f| f.label), Some("Copy".to_string()));
+            if by_app {
+                *h.state_mut() = true;
+            } else {
+                h.request(Role::Button, "Sec", AccessAction::Collapse);
+            }
+            h.steps(4);
+            assert!(h.query(Role::Button, "Item").is_none(), "shut");
+            assert_eq!(h.focused().map(|f| f.label), Some("Sec".to_string()), "by the app {by_app}");
+        }
+    }
+
+    /// A scroll area filling the height left inside another is as tall as the outer one shows
+    /// (not the million points its content goes down), so it scrolls its own content.
+    #[test]
+    fn a_scroll_area_filling_another_scrolls_its_own_content() {
+        let mut h = crate::harness::Harness::new(|ui| {
+            ui.scroll_area("outer", 300.0, |ui| {
+                ui.label("Before");
+                ui.scroll_area("inner", f32::INFINITY, |ui| {
+                    for i in 0..60 {
+                        ui.label(&format!("Inner {i}"));
+                    }
+                });
+            });
+        });
+        h.set_size(vec2(400.0, 600.0));
+        h.step();
+        let at = h.get_label("Inner 2").rect.center();
+        h.scroll_at(at, vec2(0.0, -200.0));
+        assert!(h.get_label("Inner 0").offscreen, "the inner area scrolled");
+        assert!(!h.get_label("Before").offscreen, "and the outer one didn't");
+    }
+
+    /// A scroll area whose height isn't a number fills the height left, and scrolls.
+    #[test]
+    fn a_scroll_area_whose_height_isnt_a_number_fills_what_is_left() {
+        let mut h = crate::harness::Harness::new(|ui| {
+            ui.scroll_area("s", f32::NAN, |ui| {
+                for i in 0..80 {
+                    ui.label(&format!("Row {i}"));
+                }
+            });
+        });
+        h.set_size(vec2(400.0, 300.0));
+        h.step();
+        let at = h.get_label("Row 1").rect.center();
+        h.scroll_at(at, vec2(0.0, -200.0));
+        assert!(h.get_label("Row 0").offscreen, "scrolled");
+    }
+
+    /// A scroll area `height` tall (from the state) of `rows` rows, the state's `first` kept as
+    /// where its content starts.
+    struct Area {
+        height: f32,
+        first: f32,
+    }
+
+    fn area(rows: usize) -> crate::harness::Harness<'static, Area> {
+        let mut h = crate::harness::Harness::new_state(move |ui, s: &mut Area| {
+            ui.scroll_area("s", s.height, |ui| {
+                s.first = ui.cursor().y;
+                for i in 0..rows {
+                    ui.label(&format!("Row {i}"));
+                }
+            });
+        }, Area { height: 100.0, first: 0.0 });
+        h.set_size(vec2(200.0, 600.0));
+        h
+    }
+
+    /// A drag with the secondary button from `from` to `to`.
+    fn right_drag<S>(h: &mut crate::harness::Harness<S>, from: Vec2, to: Vec2) {
+        h.hover_at(from);
+        h.run(UiInput { pointer: Some(from), secondary: ButtonState { down: true, pressed: true, released: false }, ..Default::default() });
+        h.run(UiInput { pointer: Some(to), secondary: ButtonState { down: true, pressed: false, released: false }, ..Default::default() });
+        h.run(UiInput { pointer: Some(to), secondary: ButtonState { down: false, pressed: false, released: true }, ..Default::default() });
+        h.step();
+    }
+
+    /// The pointer can move in the frame the button is let go, with no held frame since the
+    /// press: the thumb goes there too.
+    #[test]
+    fn a_thumb_let_go_in_the_frame_after_its_press_follows_the_move() {
+        let mut h = area(200);
+        h.hover_at(vec2(197.0, 5.0));
+        h.run(UiInput { pointer: Some(vec2(197.0, 5.0)), primary: ButtonState { down: true, pressed: true, released: false }, ..Default::default() });
+        h.run(UiInput { pointer: Some(vec2(197.0, 30.0)), primary: ButtonState { down: false, pressed: false, released: true }, ..Default::default() });
+        h.step();
+        assert!(h.state().first < 0.0, "scrolled: {}", h.state().first);
+    }
+
+    #[test]
+    fn a_right_button_drag_on_a_scroll_areas_scrollbar_doesnt_scroll() {
+        let mut h = area(200);
+        h.scroll_at(vec2(50.0, 50.0), vec2(0.0, -500.0));
+        let before = h.state().first;
+        assert!(before < 0.0, "scrolled down");
+        right_drag(&mut h, vec2(197.0, 50.0), vec2(197.0, 60.0));
+        assert_eq!(h.state().first, before, "still where the wheel left it");
+    }
+
+    #[test]
+    fn a_scroll_areas_thumb_keeps_up_with_the_pointer() {
+        // The thumb at its least (20 of a 100 point track) over long content
+        let mut h = area(1000);
+        h.scroll_at(vec2(50.0, 50.0), vec2(0.0, -1.0e7));
+        let end = h.state().first;
+        h.scroll_at(vec2(50.0, 50.0), vec2(0.0, 1.0e7));
+        assert_eq!(h.state().first, 0.0);
+        // Dragged down the 80 points it moves in: at the end
+        h.drag_at(vec2(197.0, 5.0), vec2(197.0, 85.0), 4);
+        assert!((h.state().first - end).abs() < 1.0, "dragged the thumb to the bottom of its track: {} {end}", h.state().first);
+    }
+
+    #[test]
+    fn a_scroll_area_shrunk_to_nothing_while_its_thumb_is_held_still_scrolls() {
+        let mut h = area(200);
+        h.drag_hold(vec2(197.0, 5.0), vec2(197.0, 30.0));
+        assert!(h.state().first < 0.0, "dragged");
+        // A pane collapsed while the thumb is held (back where it was pressed), then opened again
+        h.state_mut().height = 0.0;
+        h.hover_at(vec2(197.0, 5.0));
+        h.release_at(vec2(197.0, 5.0));
+        h.state_mut().height = 100.0;
+        h.step();
+        let at = h.state().first;
+        assert!(at.is_finite(), "{at}");
+        h.scroll_at(vec2(50.0, 50.0), vec2(0.0, -50.0));
+        assert!(h.state().first < at, "and the wheel scrolls it: {} {at}", h.state().first);
+    }
+
+    /// A thumb held while the pointer leaves the window, then let go with no pointer (a release
+    /// made up as the window loses focus), stays where it was dragged, not at the top.
+    #[test]
+    fn a_scroll_thumb_held_and_let_go_with_no_pointer_stays_where_it_was_dragged() {
+        let mut ctx = Context::new();
+        let mut time = 0.0;
+        let mut frame = |pointer: Option<Vec2>, primary: ButtonState| {
+            time += 0.05;
+            let mut first = 0.0;
+            ctx.run(UiInput { pointer, primary, time, ..Default::default() }, Rect::from_min_size(Vec2::ZERO, vec2(200.0, 600.0)), |ui| {
+                ui.scroll_area("s", 100.0, |ui| {
+                    first = ui.cursor().y;
+                    for i in 0..200 {
+                        ui.label(&format!("Row {i}"));
+                    }
+                });
+            });
+            first
+        };
+        let (held, up) = (ButtonState { down: true, pressed: false, released: false }, ButtonState::default());
+        let thumb = vec2(197.0, 5.0);
+        // (Each frame shows the content where the frame before left it)
+        frame(Some(thumb), up);
+        frame(Some(thumb), up);
+        frame(Some(thumb), ButtonState { down: true, pressed: true, released: false });
+        frame(Some(thumb + vec2(0.0, 30.0)), held);
+        let dragged = frame(Some(thumb + vec2(0.0, 30.0)), held);
+        assert!(dragged < -100.0, "dragged: {dragged}");
+        frame(None, held);
+        let gone = frame(None, ButtonState { down: false, pressed: false, released: true });
+        assert!((gone - dragged).abs() < 0.1, "held with the pointer gone: {gone} {dragged}");
+        let let_go = frame(None, up);
+        assert!((let_go - dragged).abs() < 0.1, "let go with no pointer: {let_go} {dragged}");
+    }
 }
 
 /// A scrollbar's thumb height for a view `h` tall showing content `content` tall: its share of the
 /// track, at least 20 pixels, never taller than the track. (A view squeezed under 20 pixels, a
 /// tool shrunk to its title, made `clamp(20.0, h)` panic: 2026-11-30, the screenshot run's
 /// Creator.)
-fn thumb_height(h: f32, content: f32) -> f32 {
+pub(crate) fn thumb_height(h: f32, content: f32) -> f32 {
     let h = h.max(0.0);
     (h * h / content.max(1.0)).max(20.0).min(h)
+}
+
+impl Ui<'_> {
+    /// A scrollbar along `track` (down it, or across it when `across`) for content `content`
+    /// long seen through a view as long as the track, scrolled to `offset`: the thumb drawn to
+    /// scale, a press off the thumb centres it on the pointer, and a primary drag moves it with
+    /// the pointer (`drag_start` keeps the offset its press left). Scroll areas, lists and
+    /// tables all use this one, so their scrollbars behave alike. Leaves `offset` in range.
+    pub(crate) fn scrollbar(&mut self, id: Id, track: Rect, across: bool, content: f64, offset: &mut f64, drag_start: &mut f64) -> Response {
+        let theme = self.theme();
+        let (normal, hovered) = (theme.scrollbar, theme.scrollbar_hovered);
+        let along = |v: Vec2| if across { v.x } else { v.y };
+        let (from, len, thick) = if across { (track.min.x, track.width(), track.height()) } else { (track.min.y, track.height(), track.width()) };
+        let max = (content - len as f64).max(0.0);
+        let thumb_len = thumb_height(len, content as f32);
+        // (The room the thumb moves in: a drag across all of it scrolls the whole range)
+        let room = (len - thumb_len).max(1.0) as f64;
+        let thumb_at = |o: f64| {
+            let at = from + ((len - thumb_len) as f64 * if max > 0.0 { (o / max).clamp(0.0, 1.0) } else { 0.0 }) as f32;
+            if across { Rect::from_min_size(vec2(at, track.min.y), vec2(thumb_len, thick)) } else { Rect::from_min_size(vec2(track.min.x, at), vec2(thick, thumb_len)) }
+        };
+        let tr = self.interact(track, id, Sense::DRAG);
+        // (A frame with no pointer, one that left the window or a release made up when the
+        // window lost focus, has nowhere to move the thumb to: it stays where it was)
+        let pointer = self.ctx.input.pointer;
+        if tr.pressed {
+            if let Some(p) = pointer
+                && !thumb_at(*offset).contains(p) {
+                    // Jump so the thumb centres on the pointer
+                    *offset = (along(p) - from - thumb_len * 0.5) as f64 / room * max;
+                }
+            *drag_start = *offset;
+        }
+        // (Only a primary drag: its press set where it started. Let go too: the pointer can
+        // move in the frame it's let go)
+        if tr.primary_held()
+            && let Some(p) = pointer {
+                *offset = *drag_start + (along(p) - along(self.ctx.memory.drag_origin)) as f64 * max / room;
+            }
+        *offset = super::list::clamp_offset(*offset, max);
+        if tr.hovered || tr.is_pointer_down {
+            self.set_cursor_icon(CursorIcon::Default);
+        }
+        let c = if tr.hovered || tr.is_pointer_down { hovered } else { normal };
+        self.paint_rect(thumb_at(*offset), c, thick * 0.5);
+        tr
+    }
 }
 
 #[cfg(test)]

@@ -7,12 +7,17 @@ Select this script in Task Proxy's Git Controller (Run Before Commit) to run it 
 the commit is cancelled.
 
 Each crate has its own version, and only the crates whose files changed get a new one, so only they are published again:
-a crate is its folder (FabricFont/ is fabric_font), and everything else is fabric_ui. Files in .taskproxy/ and
-PowerShell/, Markdown files and Cargo.lock change no version. IncrementVersion.ps1 increments them.
+a crate is its folder (FabricFont/ is fabric_font), the members being those Cargo finds in the workspace, and
+everything else is fabric_ui. Files in .taskproxy/ and
+PowerShell/, Markdown files, Cargo.lock, files a crate's exclude leaves out of it (fabric_ui's tools/), and changes to
+a Cargo.toml in only the versions IncrementVersion.ps1 writes change no version. IncrementVersion.ps1 increments them,
+leaving alone a crate already incremented since the last commit by as much as -Version asks (by a Publish whose commit
+didn't go ahead), so running this again before committing increments nothing twice; one incremented by less (a patch,
+when -Version minor finds the change breaking) is incremented from the last commit's version.
 
 .PARAMETER Version
 Which part of the changed crates' versions to increment (patch, minor or major). With minor or major, the crates that
-depend on them get a patch increment too.
+depend on them get the same increment, since their API hands on the changed crates' types.
 
 .PARAMETER All
 Run every step whatever changed, incrementing every crate's version.
@@ -40,6 +45,9 @@ param(
     [switch]$SkipIncrementVersion
 )
 $ErrorActionPreference = 'Stop'
+# Exit codes are checked here, after each program: one ending non-zero on purpose (git show of a file new since the
+# last commit) mustn't throw, as it does where whatever runs this turned this on (Task Proxy's commit script does)
+$PSNativeCommandUseErrorActionPreference = $false
 
 # Some steps clear the screen when they start, which would hide what the earlier steps did.
 function Clear-Host { }
@@ -60,8 +68,70 @@ function Invoke-Check([string]$Name, [scriptblock]$Command) {
     }
 }
 
+# A file's text in the last commit, or $null when it isn't there (a new file, or no commit yet).
+function Get-CommittedText([string]$File) {
+    $global:LASTEXITCODE = 0
+    $text = git -C $root --no-optional-locks show "HEAD:$File" 2>$null
+    if ($LASTEXITCODE) { $global:LASTEXITCODE = 0; return $null }
+    return ($text -join "`n")
+}
+
+# A manifest's text without the versions IncrementVersion.ps1 writes: its package's version, and those in
+# [workspace.dependencies].
+function Get-ManifestWithoutVersions([string]$Text) {
+    $section = ''
+    $lines = foreach ($line in ($Text -replace "`r`n", "`n") -split "`n") {
+        if ($line -match '^\s*\[([^\]]+)\]') { $section = $Matches[1].Trim() }
+        elseif ($section -eq 'package') { $line = $line -replace '^(\s*version\s*=\s*")[^"]*(")', '$1$2' }
+        elseif ($section -eq 'workspace.dependencies') { $line = $line -replace '^(\s*fabric_\w+\s*=\s*\{[^}]*\bversion\s*=\s*")[^"]*(")', '$1$2' }
+        $line
+    }
+    return ($lines -join "`n").TrimEnd()
+}
+
+# Whether $File is a Cargo.toml changed in nothing but those versions since the last commit.
+function Test-VersionsOnly([string]$File) {
+    if ((Split-Path $File -Leaf) -ne 'Cargo.toml') { return $false }
+    $path = Join-Path $root $File
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    $committed = Get-CommittedText $File
+    if ($null -eq $committed) { return $false }
+    return (Get-ManifestWithoutVersions (Get-Content -LiteralPath $path -Raw)) -ceq (Get-ManifestWithoutVersions $committed)
+}
+
+# The patterns a crate's manifest leaves out of it ([package] exclude).
+function Get-Excludes([string]$Manifest) {
+    $text = (Get-Content -LiteralPath $Manifest -Raw) -replace "`r`n", "`n"
+    $package = [regex]::Match($text, '(?ms)^\s*\[package\]\s*$(.*?)(?=^\s*\[|\z)')
+    if (-not $package.Success) { return @() }
+    $exclude = [regex]::Match($package.Groups[1].Value, '(?ms)^\s*exclude\s*=\s*\[(.*?)\]')
+    if (-not $exclude.Success) { return @() }
+    return @([regex]::Matches($exclude.Groups[1].Value, '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value })
+}
+
+# Whether $Path (relative to its crate's folder, with /) is left out by one of $Patterns, as Cargo reads them (as
+# .gitignore does): a pattern with a / before its end is from the crate's folder, one without names a file or folder
+# anywhere in it, and one ending with / only folders.
+function Test-Excluded([string]$Path, [string[]]$Patterns) {
+    $parts = $Path.Split('/')
+    foreach ($pattern in $Patterns) {
+        $folders = $pattern.EndsWith('/')
+        $p = $pattern.TrimEnd('/')
+        $anchored = $p.Contains('/')
+        $p = $p.TrimStart('/')
+        if (-not $p) { continue }
+        $count = if ($folders) { $parts.Count - 1 } else { $parts.Count }
+        for ($k = 1; $k -le $count; $k++) {
+            $name = if ($anchored) { $parts[0..($k - 1)] -join '/' } else { $parts[$k - 1] }
+            if ($name -clike $p) { return $true }
+        }
+    }
+    return $false
+}
+
 # The files this commit changes, as git reports them (read only: --no-optional-locks keeps git status from refreshing
-# the index), leaving out what changes no version.
+# the index), leaving out what changes no version. A file renamed is a change where it was and where it is, so the crate
+# it left gets a new version as well as the one it joined.
 function Get-CodeChanges {
     $global:LASTEXITCODE = 0
     $raw = git -C $root --no-optional-locks status --porcelain=v1 -z --untracked-files=all
@@ -70,25 +140,66 @@ function Get-CodeChanges {
     $files = @()
     for ($i = 0; $i -lt $fields.Count; $i++) {
         $status = $fields[$i].Substring(0, 2)
-        $path = $fields[$i].Substring(3)
-        # (A rename or copy is followed by the path it came from)
-        if ($status -match '[RC]') { $i++ }
-        $files += $path
+        $files += $fields[$i].Substring(3)
+        # (A rename or copy is followed by the path it came from: a renamed file is gone from there, and a copied one is
+        # left as it was)
+        if ($status -match '[RC]') {
+            $i++
+            if ($status -match 'R') { $files += $fields[$i] }
+        }
     }
-    return @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
+    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
+    if (-not $files.Count) { return @() }
+    # Files a crate leaves out of itself, and manifests changed only in their versions
+    $crates = @(Get-WorkspaceCrates | Sort-Object { $_.Folder.Length } -Descending)
+    $excludes = @{}
+    foreach ($crate in $crates) { $excludes[$crate.Folder] = @(Get-Excludes (Join-Path $root $crate.Folder 'Cargo.toml')) }
+    return @($files | Where-Object {
+            $file = $_
+            $crate = $crates | Where-Object { -not $_.Folder -or $file.StartsWith("$($_.Folder)/", [StringComparison]::Ordinal) } | Select-Object -First 1
+            $inCrate = if ($crate -and $crate.Folder) { $file.Substring($crate.Folder.Length + 1) } else { $file }
+            -not ($crate -and (Test-Excluded $inCrate $excludes[$crate.Folder])) -and -not (Test-VersionsOnly $file)
+        })
 }
 
-# The crates the changed files belong to: a crate's folder is in [workspace.dependencies] of the root Cargo.toml, and
-# everything outside those folders is fabric_ui's.
+# The workspace's crates as Cargo resolves its members (globs, comments and all): each one's name and its folder
+# relative to the workspace's root, with / between folder names ('' for the root package, fabric_ui).
+function Get-WorkspaceCrates {
+    $global:LASTEXITCODE = 0
+    $json = cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $root 'Cargo.toml')
+    if ($LASTEXITCODE) { throw "cargo metadata failed with exit code $LASTEXITCODE, so the crates the changes belong to aren't known." }
+    $metadata = ($json -join "`n") | ConvertFrom-Json
+    foreach ($package in $metadata.packages) {
+        $folder = [IO.Path]::GetRelativePath($metadata.workspace_root, (Split-Path $package.manifest_path -Parent)).Replace('\', '/')
+        [pscustomobject]@{ Name = $package.name; Folder = if ($folder -eq '.') { '' } else { $folder } }
+    }
+}
+
+# The crates the changed files belong to: each file is the crate's whose folder holds it most closely (a crate nested
+# in another's folder takes its own files), and everything outside the members' folders is the root package's.
 function Get-ChangedCrates([string[]]$Files) {
-    $workspace = Get-Content -Path (Join-Path $root 'Cargo.toml') -Raw
-    $folders = @{}
-    foreach ($m in [regex]::Matches($workspace, '(?m)^(fabric_\w+)\s*=\s*\{[^}\n]*path\s*=\s*"([^"]+)"')) { $folders[$m.Groups[2].Value.TrimEnd('/')] = $m.Groups[1].Value }
+    $all = @(Get-WorkspaceCrates)
+    $rootCrate = ($all | Where-Object { -not $_.Folder } | Select-Object -First 1).Name
+    if (-not $rootCrate) { $rootCrate = 'fabric_ui' }
+    $members = @($all | Where-Object { $_.Folder } | Sort-Object { $_.Folder.Length } -Descending)
     $crates = foreach ($file in $Files) {
-        $folder = ($file -split '/')[0]
-        if ($file.Contains('/') -and $folders.ContainsKey($folder)) { $folders[$folder] } else { 'fabric_ui' }
+        $member = $members | Where-Object { $file.StartsWith("$($_.Folder)/", [StringComparison]::Ordinal) } | Select-Object -First 1
+        if ($member) { $member.Name } else { $rootCrate }
     }
     return @($crates | Select-Object -Unique)
+}
+
+# FabricGtk is in the workspace, so on Linux its tests build GTK 3's bindings, which find GTK through pkg-config. Said
+# before the tests start, rather than as a build error partway through them.
+function Assert-GtkDevelopment {
+    if (-not $IsLinux) { return }
+    $packages = 'Install GTK 3''s development files and pkg-config: gtk3 and pkgconf on Arch, libgtk-3-dev and pkg-config on Debian and Ubuntu, or gtk3-devel and pkgconf-pkg-config on Fedora.'
+    if (-not (Get-Command pkg-config -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw "Fabric UI's tests build FabricGtk, which needs pkg-config, and there is none. $packages"
+    }
+    $global:LASTEXITCODE = 0
+    pkg-config --exists gtk+-3.0
+    if ($LASTEXITCODE) { throw "Fabric UI's tests build FabricGtk, which needs GTK 3's development files, and pkg-config finds none. $packages" }
 }
 
 $changes = @(Get-CodeChanges)
@@ -101,6 +212,7 @@ if (-not $All -and -not $changes.Count) {
 # First, so the tests use the updated dependencies (security fixes such as the ones Dependabot reports).
 if (-not $SkipCargoUpdate) { Invoke-Check "Update Fabric UI's Rust dependencies" { cargo update } }
 if (-not $SkipTests) {
+    Invoke-Check 'Check for GTK 3, which FabricGtk builds with on Linux' { Assert-GtkDevelopment }
     # Both ways: some text paths are only built without the optional features, others only with them
     Invoke-Check "Run Fabric UI's tests with its default features" { cargo test --workspace }
     Invoke-Check "Run Fabric UI's tests with every feature" { cargo test --workspace --all-features }
@@ -110,7 +222,8 @@ if (-not $SkipIncrementVersion) {
     $crates = if ($All) { @() } else { @(Get-ChangedCrates $changes) }
     Write-Host "== Increment the $Version version of $(if ($crates.Count) { $crates -join ', ' } else { 'every crate' })" -ForegroundColor Cyan
     if (-not $DryRun) {
-        $arguments = @{}
+        # (Those incremented as much since the last commit are left as they are)
+        $arguments = @{ SkipIncremented = $true }
         if ($crates.Count) { $arguments.Crates = $crates }
         if ($Version -eq 'major') { $arguments.major = $true }
         if ($Version -eq 'minor') { $arguments.minor = $true }

@@ -1,0 +1,13 @@
+[package]
+name = "fabric_webp"
+version = "0.1.56"
+license.workspace = true
+edition = "2024"
+description = "Fabric UI's WebP decoder: lossy, lossless, alpha and animation, with no dependencies."
+repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["webp", "vp8", "decoder", "image", "animation"]
+categories = ["multimedia::images"]
+
+[lib]
+name = "fabric_webp"
+path = "src/lib.rs"

@@ -1,6 +1,6 @@
 [package]
 name = "fabric_bidi"
-version = "0.1.56"
+version = "0.1.57"
 # MIT or Apache 2.0 for the code; its conformance test reads Unicode's test data (tests/), under
 # the Unicode License v3 (LICENSE-UNICODE).
 license = "(MIT OR Apache-2.0) AND Unicode-3.0"

@@ -28,6 +28,18 @@ pub(crate) struct SystemFonts {
     faces: Vec<SystemFace>,
     /// Faces already loaded, by their index in `faces`.
     loaded: HashMap<usize, Arc<Font>>,
+    /// The order faces are tried in for a kind of character (`kind_of`), as an emoji or not, and
+    /// with colour faces or not: built once each.
+    orders: HashMap<(u8, bool, bool), Vec<usize>>,
+    /// The face found (and loaded) for a character, as an emoji or not, with colour or not.
+    /// Only characters some installed face has are kept, so it holds no more than they cover.
+    found: HashMap<(char, bool, bool), usize>,
+    /// A bit for each character no face has, without and then with colour faces: looked for
+    /// once, however many such characters text has.
+    missing: [Vec<u64>; 2],
+    /// How many times every face was searched for a character (for tests that it's bounded).
+    #[cfg(test)]
+    pub(crate) searches: usize,
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -119,8 +131,22 @@ fn faces_of(path: &Path) -> Vec<SystemFace> {
 /// Colour emoji fonts on Linux, macOS and Windows, tried first for emoji.
 const EMOJI: [&str; 5] = ["Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Twemoji", "JoyPixels"];
 
-/// Families to try first, by the character's kind, in order.
-fn preferred(c: char, emoji: bool) -> Vec<&'static str> {
+/// What kind of character `c` is, as the families tried first for it are chosen (`preferred`).
+fn kind_of(c: char) -> u8 {
+    match c as u32 {
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => 1,
+        0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 2,
+        0x0900..=0x097F => 3,
+        0x0E00..=0x0E7F => 4,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => 5,
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => 6,
+        0x2000..=0x2BFF | 0x1F000..=0x1FBFF => 7,
+        _ => 0,
+    }
+}
+
+/// Families to try first, by the character's kind (`kind_of`), in order.
+fn preferred(kind: u8, emoji: bool) -> Vec<&'static str> {
     let cjk_order = || -> Vec<&'static str> {
         let lang = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|v| std::env::var(v).ok()).unwrap_or_default().to_lowercase();
         let sc = ["Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "SimSun"];
@@ -138,22 +164,21 @@ fn preferred(c: char, emoji: bool) -> Vec<&'static str> {
         };
         order.concat()
     };
-    let cp = c as u32;
     let mut out: Vec<&'static str> = Vec::new();
     if emoji {
         out.extend(EMOJI);
     }
-    match cp {
-        0x0590..=0x05FF | 0xFB1D..=0xFB4F => out.extend(["Noto Sans Hebrew", "Arial Hebrew", "Segoe UI", "Arial"]),
-        0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => out.extend(["Noto Sans Arabic", "Noto Naskh Arabic", "Geeza Pro", "Segoe UI", "Arial"]),
-        0x0900..=0x097F => out.extend(["Noto Sans Devanagari", "Kohinoor Devanagari", "Nirmala UI", "Mangal"]),
-        0x0E00..=0x0E7F => out.extend(["Noto Sans Thai", "Thonburi", "Leelawadee UI", "Tahoma"]),
-        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => {
+    match kind {
+        1 => out.extend(["Noto Sans Hebrew", "Arial Hebrew", "Segoe UI", "Arial"]),
+        2 => out.extend(["Noto Sans Arabic", "Noto Naskh Arabic", "Geeza Pro", "Segoe UI", "Arial"]),
+        3 => out.extend(["Noto Sans Devanagari", "Kohinoor Devanagari", "Nirmala UI", "Mangal"]),
+        4 => out.extend(["Noto Sans Thai", "Thonburi", "Leelawadee UI", "Tahoma"]),
+        5 => {
             out.extend(["Noto Sans CJK KR", "Apple SD Gothic Neo", "Malgun Gothic"]);
             out.extend(cjk_order());
         }
-        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => out.extend(cjk_order()),
-        0x2000..=0x2BFF | 0x1F000..=0x1FBFF => out.extend(["Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Math", "Segoe UI Symbol", "Apple Symbols"]),
+        6 => out.extend(cjk_order()),
+        7 => out.extend(["Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Math", "Segoe UI Symbol", "Apple Symbols"]),
         _ => {}
     }
     out.extend(["Noto Sans", "DejaVu Sans", "Segoe UI", "Helvetica Neue", "Arial", "Arial Unicode MS"]);
@@ -166,7 +191,7 @@ impl SystemFonts {
     }
 
     /// The fonts in `dirs` (and the folders in them).
-    fn load_from(dirs: &[PathBuf]) -> SystemFonts {
+    pub(crate) fn load_from(dirs: &[PathBuf]) -> SystemFonts {
         let mut files = Vec::new();
         for dir in dirs {
             font_files(dir, 0, &mut files);
@@ -176,7 +201,15 @@ impl SystemFonts {
         let mut faces: Vec<SystemFace> = files.iter().flat_map(|p| faces_of(p)).collect();
         // Regular faces first, so a family's fallback is its plain face
         faces.sort_by_key(|f| (f.info.italic, (f.info.weight as i32 - 400).abs()));
-        SystemFonts { faces, loaded: HashMap::new() }
+        SystemFonts {
+            faces,
+            loaded: HashMap::new(),
+            orders: HashMap::new(),
+            found: HashMap::new(),
+            missing: [Vec::new(), Vec::new()],
+            #[cfg(test)]
+            searches: 0,
+        }
     }
 
     fn covers(&mut self, i: usize, c: char) -> bool {
@@ -187,42 +220,110 @@ impl SystemFonts {
         face.cmap.as_ref().and_then(|m| m.as_ref()).is_some_and(|m| m.glyph(c) != 0)
     }
 
-    /// A system font that has `c` (colour emoji fonts first for emoji), loaded.
+    /// What `find` would give for `c` when it's been looked for already (Some(None): no face
+    /// has it), without searching; None when it hasn't.
+    pub fn known(&self, c: char, emoji: bool, color: bool) -> Option<Option<Arc<Font>>> {
+        let bits = &self.missing[usize::from(color)];
+        if bits.get(c as usize / 64).is_some_and(|w| w & (1 << (c as usize % 64)) != 0) {
+            return Some(None);
+        }
+        let &i = self.found.get(&(c, emoji, color))?;
+        self.loaded.get(&i).cloned().map(Some)
+    }
+
+    /// A system font that has `c` (colour emoji fonts first for emoji), loaded. Each character
+    /// is searched for once: what was found, or that nothing has it, is kept.
     pub fn find(&mut self, c: char, emoji: bool, color: bool) -> Option<Arc<Font>> {
+        if let Some(known) = self.known(c, emoji, color) {
+            return known;
+        }
+        #[cfg(test)]
+        {
+            self.searches += 1;
+        }
+        let key = (kind_of(c), emoji, color);
+        let order = match self.orders.remove(&key) {
+            Some(order) => order,
+            None => self.order(key.0, emoji, color),
+        };
+        // Each tried in turn, so a file that's gone or can't be read leaves the next one to be
+        // tried
+        let mut font = None;
+        for &i in &order {
+            if !self.covers(i, c) {
+                continue;
+            }
+            if let Some(f) = self.load_face(i) {
+                self.found.insert((c, emoji, color), i);
+                font = Some(f);
+                break;
+            }
+        }
+        self.orders.insert(key, order);
+        if font.is_none() {
+            let bits = &mut self.missing[usize::from(color)];
+            if bits.is_empty() {
+                bits.resize((char::MAX as usize + 1).div_ceil(64), 0);
+            }
+            bits[c as usize / 64] |= 1 << (c as usize % 64);
+        }
+        font
+    }
+
+    /// The faces that may be used (colour faces only with `color`), in the order they're tried
+    /// for a character of `kind`: the families it prefers, then every other face.
+    fn order(&self, kind: u8, emoji: bool, color: bool) -> Vec<usize> {
         let usable = |f: &SystemFace| f.outlines || (color && f.color);
-        let mut order: Vec<usize> = Vec::new();
-        for family in preferred(c, emoji) {
-            let matching: Vec<usize> = self.faces.iter().enumerate().filter(|(_, f)| f.info.family == family && usable(f)).map(|(i, _)| i).collect();
-            for i in matching {
-                if !order.contains(&i) {
+        let mut by_family: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, f) in self.faces.iter().enumerate().filter(|(_, f)| usable(f)) {
+            by_family.entry(f.info.family.as_str()).or_default().push(i);
+        }
+        let mut listed = vec![false; self.faces.len()];
+        let mut order = Vec::new();
+        for family in preferred(kind, emoji) {
+            for &i in by_family.get(family).into_iter().flatten() {
+                if !std::mem::replace(&mut listed[i], true) {
                     order.push(i);
                 }
             }
         }
-        // Then any face that has it, after those: each tried in turn, so a file that's gone or
-        // can't be read leaves the next one to be tried
-        let mut listed = vec![false; self.faces.len()];
-        for &i in &order {
-            listed[i] = true;
-        }
-        let rest: Vec<usize> = (0..self.faces.len()).filter(|&i| !listed[i]).collect();
-        for i in order.into_iter().chain(rest) {
-            if !usable(&self.faces[i]) || !self.covers(i, c) {
-                continue;
+        order.extend((0..self.faces.len()).filter(|&i| !listed[i] && usable(&self.faces[i])));
+        order
+    }
+
+    /// The system's face of `family` nearest `weight` and `italic` (as CSS chooses), loaded:
+    /// Noto Sans Bold for bold Noto Sans, when it's installed.
+    pub fn family_face(&mut self, family: &str, weight: u16, italic: bool) -> Option<Arc<Font>> {
+        let mut ours: Vec<usize> = (0..self.faces.len()).filter(|&i| self.faces[i].outlines && self.faces[i].info.family.eq_ignore_ascii_case(family)).collect();
+        // Nearest first; a file that's gone or can't be read leaves the next nearest
+        while !ours.is_empty() {
+            let styles: Vec<(u16, bool)> = ours.iter().map(|&i| (self.faces[i].info.weight, self.faces[i].info.italic)).collect();
+            let k = crate::best_style(&styles, weight, italic)?;
+            let i = ours.remove(k);
+            if let Some(font) = self.load_face(i) {
+                return Some(font);
             }
-            if let Some(font) = self.loaded.get(&i) {
-                return Some(font.clone());
-            }
-            let face = &self.faces[i];
-            let Ok(data) = std::fs::read(&face.path) else { continue };
-            let Ok(font) = Font::new(data.into(), face.index) else { continue };
-            let font = Arc::new(font);
-            self.loaded.insert(i, font.clone());
-            return Some(font);
         }
         None
     }
 
+    /// The plain face of family `name` (matched ignoring case), loaded: the regular weight and
+    /// upright when the family has it, else the nearest.
+    pub fn family(&mut self, name: &str) -> Option<Arc<Font>> {
+        self.family_face(name, 400, false)
+    }
+
+    /// Face `i`, loaded the first time it's asked for.
+    fn load_face(&mut self, i: usize) -> Option<Arc<Font>> {
+        if let Some(font) = self.loaded.get(&i) {
+            return Some(font.clone());
+        }
+        let face = &self.faces[i];
+        let data = std::fs::read(&face.path).ok()?;
+        let font = Arc::new(Font::new(data.into(), face.index).ok()?);
+        self.loaded.insert(i, font.clone());
+        Some(font)
+    }
 }
 
 #[cfg(test)]
@@ -234,14 +335,21 @@ mod tests {
     struct FontFolder(PathBuf);
 
     impl FontFolder {
+        /// A folder of the test fonts of its own: tests run at once in one process, so each
+        /// is numbered too, and two tests giving one name never share (or delete) a folder
+        /// (2026-12-03: two named "family" did, and failed now and then).
         fn new(name: &str) -> FontFolder {
-            let dir = std::env::temp_dir().join(format!("fabric-text-{name}-{}", std::process::id()));
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("fabric-text-{name}-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("cjk")).unwrap();
             std::fs::write(dir.join("cjk/NotoSansCJK-test.otf"), include_bytes!("../tests/fonts/NotoSansCJK-test.otf")).unwrap();
             std::fs::write(dir.join("Arabic.TTF"), include_bytes!("../tests/fonts/NotoSansArabic-test.ttf")).unwrap();
             std::fs::write(dir.join("emoji.ttf"), include_bytes!("../tests/fonts/NotoColorEmoji-test.ttf")).unwrap();
             std::fs::write(dir.join("notes.txt"), b"not a font").unwrap();
+            std::fs::write(dir.join("NotoSans-Bold.ttf"), include_bytes!("../tests/fonts/NotoSans-Bold-test.ttf")).unwrap();
+            std::fs::write(dir.join("NotoSans-Italic.ttf"), include_bytes!("../tests/fonts/NotoSans-Italic-test.ttf")).unwrap();
             FontFolder(dir)
         }
     }
@@ -259,7 +367,7 @@ mod tests {
         font_files(&folder.0, 0, &mut files);
         let mut names: Vec<String> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         names.sort();
-        assert_eq!(names, vec!["Arabic.TTF", "NotoSansCJK-test.otf", "emoji.ttf"]);
+        assert_eq!(names, vec!["Arabic.TTF", "NotoSans-Bold.ttf", "NotoSans-Italic.ttf", "NotoSansCJK-test.otf", "emoji.ttf"]);
     }
 
     #[test]
@@ -292,12 +400,49 @@ mod tests {
     }
 
     #[test]
+    fn folders_made_for_tests_are_each_their_own_whatever_their_name() {
+        let (a, b) = (FontFolder::new("same"), FontFolder::new("same"));
+        assert_ne!(a.0, b.0);
+        drop(a);
+        assert!(b.0.join("NotoSans-Bold.ttf").exists(), "one going leaves the other");
+    }
+
+    #[test]
+    fn a_familys_bold_and_italic_faces_are_found_by_weight_and_slant() {
+        let folder = FontFolder::new("family-faces");
+        let mut fonts = SystemFonts::load_from(std::slice::from_ref(&folder.0));
+        let bold = fonts.family_face("Noto Sans", 700, false).unwrap();
+        assert_eq!((bold.info().weight, bold.info().italic), (700, false));
+        // Semibold has no face of its own: the nearest heavier, bold
+        assert_eq!(fonts.family_face("noto sans", 600, false).unwrap().info().weight, 700);
+        let italic = fonts.family_face("Noto Sans", 400, true).unwrap();
+        assert_eq!((italic.info().weight, italic.info().italic), (400, true));
+        // Bold italic: italic comes first, so the italic face, which is thickened when drawn
+        assert!(fonts.family_face("Noto Sans", 700, true).unwrap().info().italic);
+        assert!(fonts.family_face("Not Installed", 700, false).is_none());
+    }
+
+    #[test]
+    fn a_family_is_found_by_its_name() {
+        let folder = FontFolder::new("family-name");
+        let mut fonts = SystemFonts::load_from(std::slice::from_ref(&folder.0));
+        let arabic = fonts.family("noto sans arabic").expect("found ignoring case");
+        assert_eq!(arabic.info().family, "Noto Sans Arabic");
+        assert!(Arc::ptr_eq(&arabic, &fonts.family("Noto Sans Arabic").unwrap()), "loaded once");
+        assert!(fonts.family("Noto Color Emoji").is_none(), "a font of colour images only has no outlines to draw a heading with");
+        assert!(fonts.family("Palatino Linotype").is_none());
+    }
+
+    #[test]
     fn families_are_tried_by_what_the_character_is() {
-        let emoji = preferred('😀', true);
+        let emoji = preferred(kind_of('😀'), true);
         assert_eq!(&emoji[..EMOJI.len()], &EMOJI);
-        assert!(preferred('漢', false).iter().position(|f| f.contains("CJK")) < preferred('漢', false).iter().position(|f| *f == "DejaVu Sans"));
-        assert_eq!(preferred('س', false)[0], "Noto Sans Arabic");
-        assert_eq!(preferred('a', false)[0], "Noto Sans");
+        let han = preferred(kind_of('漢'), false);
+        assert!(han.iter().position(|f| f.contains("CJK")) < han.iter().position(|f| *f == "DejaVu Sans"));
+        assert_eq!(preferred(kind_of('س'), false)[0], "Noto Sans Arabic");
+        assert_eq!(preferred(kind_of('a'), false)[0], "Noto Sans");
+        assert_eq!(preferred(kind_of('한'), false)[0], "Noto Sans CJK KR");
+        assert_eq!(preferred(kind_of('א'), false)[0], "Noto Sans Hebrew");
         assert!(font_dirs().iter().all(|d| d.is_absolute()));
     }
 
@@ -312,6 +457,27 @@ mod tests {
         std::fs::remove_file(folder.0.join("broken.otf")).unwrap();
         let found = fonts.find('漢', false, false).unwrap();
         assert_eq!(found.info().family, "Noto Sans CJK JP", "the other copy, which is still there");
+    }
+
+    #[test]
+    fn each_character_is_searched_for_once_and_faces_put_in_order_once_for_each_kind() {
+        let folder = FontFolder::new("once");
+        let mut fonts = SystemFonts::load_from(std::slice::from_ref(&folder.0));
+        // Characters no face has, and some a face has, each asked for twice
+        let unknown: Vec<char> = (0xF0000..0xF0000 + 5000).filter_map(char::from_u32).collect();
+        for _ in 0..2 {
+            for &c in &unknown {
+                assert!(fonts.find(c, false, true).is_none());
+            }
+            assert_eq!(fonts.find('漢', false, true).unwrap().info().family, "Noto Sans CJK JP");
+            assert_eq!(fonts.find('س', false, true).unwrap().info().family, "Noto Sans Arabic");
+        }
+        assert_eq!(fonts.searches, 5002);
+        assert_eq!(fonts.orders.len(), 3, "private use, CJK and Arabic");
+        assert!(fonts.known('漢', false, true).is_some_and(|f| f.is_some()));
+        assert!(fonts.known('\u{F0000}', false, true).is_some_and(|f| f.is_none()));
+        // Without colour faces it's looked for again: a colour face may have been the one
+        assert!(fonts.known('\u{F0000}', false, false).is_none());
     }
 
     #[cfg(unix)]

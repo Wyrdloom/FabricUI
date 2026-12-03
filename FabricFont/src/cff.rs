@@ -1,7 +1,9 @@
 //! CFF outlines (Type 2 charstrings), as OpenType fonts with `CFF ` tables have, CID-keyed ones
 //! (most CJK fonts) included.
 
-use crate::outline::{MAX_SEGMENTS, Outline, Segment};
+use crate::outline::{MAX_SEGMENTS, Outline, Segment, take};
+#[cfg(test)]
+use crate::outline::MAX_OPS;
 use crate::reader::{Reader, u16_at};
 
 /// An INDEX: a count of items and their offsets.
@@ -25,10 +27,10 @@ impl<'a> Index<'a> {
         if !(1..=4).contains(&off_size) {
             return None;
         }
-        let offsets = at + 3;
-        let base = offsets + (count + 1) * off_size - 1;
+        let offsets = at.checked_add(3)?;
+        let base = offsets.checked_add((count + 1) * off_size - 1)?;
         let index = Index { data, count, off_size, offsets, base };
-        let end = base + index.offset(count)?;
+        let end = base.checked_add(index.offset(count)?)?;
         Some((index, end))
     }
 
@@ -42,13 +44,39 @@ impl<'a> Index<'a> {
             return None;
         }
         let (a, b) = (self.offset(i)?, self.offset(i + 1)?);
-        self.data.get(self.base + a..self.base + b)
+        self.data.get(self.base.checked_add(a)?..self.base.checked_add(b)?)
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    static DICT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static FD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The DICT bytes this thread has read.
+#[cfg(test)]
+pub(crate) fn dict_bytes() -> usize {
+    DICT_BYTES.with(|b| b.get())
+}
+
+/// The longest DICT read. A font's DICTs hold a few hundred bytes at most (each operator once,
+/// with no more than 48 operands), and a glyph's Private DICT is read each time it's drawn, so
+/// a longer one, which only a font made to be slow has, is taken as empty.
+const MAX_DICT: usize = 1 << 16;
 
 /// A DICT's operators and their operands.
 fn dict(data: &[u8]) -> Vec<(u16, Vec<f64>)> {
     let mut out = Vec::new();
+    if data.len() > MAX_DICT {
+        return out;
+    }
+    #[cfg(test)]
+    DICT_BYTES.with(|b| b.set(b.get() + data.len()));
     let mut operands = Vec::new();
     let mut r = Reader::new(data);
     while let Some(b0) = r.u8() {
@@ -81,79 +109,128 @@ fn op(dict: &[(u16, Vec<f64>)], code: u16) -> Option<&[f64]> {
     dict.iter().find(|(o, _)| *o == code).map(|(_, v)| v.as_slice())
 }
 
-/// A font's private data: its local subroutines.
-#[derive(Clone, Copy, Default)]
-struct Private<'a> {
-    subrs: Index<'a>,
+/// Where a font dict's Private DICT says its local subroutines are, if it has them, and the
+/// DICT bytes read for it.
+fn private_subrs(cff: &[u8], top: &[(u16, Vec<f64>)]) -> (Option<usize>, usize) {
+    let mut read = 0;
+    let found = (|| {
+        let &[size, offset] = op(top, 18)? else { return None };
+        let (size, offset) = (size as usize, offset as usize);
+        let data = cff.get(offset..offset.checked_add(size)?)?;
+        read = dict_len(data);
+        let subrs = *op(&dict(data), 19)?.first()?;
+        offset.checked_add(subrs as usize)
+    })();
+    (found, read)
 }
 
-fn private<'a>(cff: &'a [u8], top: &[(u16, Vec<f64>)]) -> Private<'a> {
-    let Some(&[size, offset]) = op(top, 18) else { return Private::default() };
-    let (size, offset) = (size as usize, offset as usize);
-    let Some(data) = cff.get(offset..offset + size) else { return Private::default() };
-    let subrs = op(&dict(data), 19).and_then(|v| v.first().copied()).and_then(|o| Index::parse(cff, offset + o as usize)).map(|(i, _)| i).unwrap_or_default();
-    Private { subrs }
+/// The bytes `dict` reads of `data`.
+fn dict_len(data: &[u8]) -> usize {
+    if data.len() > MAX_DICT { 0 } else { data.len() }
 }
 
-pub(crate) struct Cff<'a> {
-    charstrings: Index<'a>,
-    globals: Index<'a>,
-    private: Private<'a>,
-    /// For CID-keyed fonts: each font dict's private data, and which one each glyph uses.
-    fd_privates: Vec<Private<'a>>,
-    fd_select: Option<(&'a [u8], u8)>,
+/// Where a CFF table's parts are, from its start: read once with the font, so drawing a glyph
+/// reads only what that glyph uses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Layout {
+    charstrings: usize,
+    globals: usize,
+    /// The local subroutines (of the top DICT's Private DICT).
+    subrs: Option<usize>,
+    /// For CID-keyed fonts: the font dicts, and which one each glyph uses.
+    fd_array: Option<usize>,
+    fd_select: Option<usize>,
 }
 
-impl<'a> Cff<'a> {
-    pub fn parse(cff: &'a [u8]) -> Option<Cff<'a>> {
+impl Layout {
+    pub fn parse(cff: &[u8]) -> Option<Layout> {
         let header = *cff.get(2)? as usize;
         let (_names, at) = Index::parse(cff, header)?;
         let (tops, at) = Index::parse(cff, at)?;
-        let (_strings, at) = Index::parse(cff, at)?;
-        let (globals, _) = Index::parse(cff, at)?;
+        let (_strings, globals) = Index::parse(cff, at)?;
+        Index::parse(cff, globals)?;
         let top = dict(tops.get(0)?);
-        let charstrings = Index::parse(cff, *op(&top, 17)?.first()? as usize)?.0;
-        let mut font = Cff { charstrings, globals, private: private(cff, &top), fd_privates: Vec::new(), fd_select: None };
+        let charstrings = *op(&top, 17)?.first()? as usize;
+        Index::parse(cff, charstrings)?;
+        let mut layout = Layout { charstrings, globals, subrs: private_subrs(cff, &top).0, fd_array: None, fd_select: None };
         if let (Some(fd_array), Some(fd_select)) = (op(&top, 1236), op(&top, 1237)) {
-            let (fds, _) = Index::parse(cff, *fd_array.first()? as usize)?;
-            font.fd_privates = (0..fds.count).map(|i| fds.get(i).map(|d| private(cff, &dict(d))).unwrap_or_default()).collect();
-            let at = *fd_select.first()? as usize;
-            font.fd_select = Some((cff.get(at..)?, *cff.get(at)?));
+            layout.fd_array = Some(*fd_array.first()? as usize);
+            layout.fd_select = Some(*fd_select.first()? as usize);
+        }
+        Some(layout)
+    }
+}
+
+pub(crate) struct Cff<'a> {
+    cff: &'a [u8],
+    charstrings: Index<'a>,
+    globals: Index<'a>,
+    subrs: Index<'a>,
+    /// For CID-keyed fonts: the font dicts, and which one each glyph uses.
+    fds: Option<(Index<'a>, &'a [u8], u8)>,
+}
+
+impl<'a> Cff<'a> {
+    /// The table `cff`, laid out as `layout` (from the same table) says.
+    pub fn new(cff: &'a [u8], layout: &Layout) -> Option<Cff<'a>> {
+        let index = |at: usize| Index::parse(cff, at).map(|(i, _)| i);
+        let subrs = layout.subrs.and_then(index).unwrap_or_default();
+        let mut font = Cff { cff, charstrings: index(layout.charstrings)?, globals: index(layout.globals)?, subrs, fds: None };
+        if let (Some(fd_array), Some(at)) = (layout.fd_array, layout.fd_select) {
+            font.fds = Some((index(fd_array)?, cff.get(at..)?, *cff.get(at)?));
         }
         Some(font)
     }
 
     /// The font dict glyph `g` uses (CID-keyed fonts).
     fn fd(&self, g: u16) -> Option<usize> {
-        let (data, format) = self.fd_select?;
+        let (_, data, format) = self.fds?;
         match format {
             0 => data.get(1 + g as usize).map(|&f| f as usize),
             3 => {
+                // Ranges in order of their first glyph, as the format has them, so the one
+                // holding `g` is found by binary search however many the font lists
                 let ranges = u16_at(data, 1)? as usize;
-                let mut found = None;
-                for i in 0..ranges {
-                    let first = u16_at(data, 3 + i * 3)?;
-                    let fd = *data.get(5 + i * 3)?;
-                    let next = u16_at(data, 6 + i * 3)?;
-                    if g >= first && g < next {
-                        found = Some(fd as usize);
-                        break;
+                let (mut lo, mut hi) = (0, ranges);
+                while lo < hi {
+                    #[cfg(test)]
+                    FD_STEPS.with(|s| s.set(s.get() + 1));
+                    let mid = (lo + hi) / 2;
+                    if u16_at(data, 3 + mid * 3)? <= g {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
                     }
                 }
-                found
+                // The last range starting at or before `g`, ending (where the next starts, or the
+                // sentinel) after it
+                let i = lo.checked_sub(1)?;
+                let next = u16_at(data, 6 + i * 3)?;
+                if g < next { data.get(5 + i * 3).map(|&fd| fd as usize) } else { None }
             }
             _ => None,
         }
     }
 
-    pub fn outline(&self, glyph: u16) -> Option<Outline> {
+    /// Glyph `glyph`'s outline, each operator, number and DICT byte read taken from `left`.
+    pub fn outline(&self, glyph: u16, left: &mut usize) -> Option<Outline> {
         let code = self.charstrings.get(glyph as usize)?;
-        let private = match self.fd(glyph) {
-            Some(fd) => self.fd_privates.get(fd).copied().unwrap_or_default(),
-            None => self.private,
+        // A CID-keyed font's glyph has the local subroutines of its own font dict's Private DICT,
+        // read for it alone
+        let locals = match (self.fds, self.fd(glyph)) {
+            (Some((fds, _, _)), Some(fd)) => {
+                let font_dict = fds.get(fd).unwrap_or_default();
+                take(left, dict_len(font_dict))?;
+                let (subrs, read) = private_subrs(self.cff, &dict(font_dict));
+                take(left, read)?;
+                subrs.and_then(|at| Index::parse(self.cff, at)).map(|(i, _)| i).unwrap_or_default()
+            }
+            _ => self.subrs,
         };
-        let mut run = Charstring { globals: self.globals, locals: private.subrs, stack: Vec::with_capacity(48), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, ops: 0 };
-        run.run(code)?;
+        let mut run = Charstring { globals: self.globals, locals, stack: Vec::with_capacity(48), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, left: *left };
+        let done = run.run(code);
+        *left = run.left;
+        done?;
         if run.open {
             run.outline.segments.push(Segment::Close);
         }
@@ -182,13 +259,11 @@ struct Charstring<'a> {
     stems: usize,
     width_done: bool,
     depth: u8,
-    /// Operators and numbers read, across every subroutine called: a glyph past `MAX_OPS`, or
-    /// past `MAX_SEGMENTS` segments, is refused.
-    ops: usize,
+    /// The operators and numbers it may still read, across every subroutine called: a glyph
+    /// that would read more (at most `MAX_OPS`), or makes more than `MAX_SEGMENTS` segments, is
+    /// refused.
+    left: usize,
 }
-
-/// The most operators and numbers one glyph's charstring may run, subroutines included.
-const MAX_OPS: usize = 1 << 20;
 
 impl Charstring<'_> {
     fn move_to(&mut self, dx: f32, dy: f32) {
@@ -230,8 +305,8 @@ impl Charstring<'_> {
         }
         let mut r = Reader::new(code);
         while let Some(b0) = r.u8() {
-            self.ops += 1;
-            if self.ops > MAX_OPS || self.outline.segments.len() > MAX_SEGMENTS {
+            take(&mut self.left, 1)?;
+            if self.outline.segments.len() > MAX_SEGMENTS {
                 return None;
             }
             match b0 {
@@ -422,7 +497,7 @@ mod tests {
     }
 
     fn run(code: &[u8], locals: Index<'_>) -> Outline {
-        let mut c = Charstring { globals: Index::default(), locals, stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, ops: 0 };
+        let mut c = Charstring { globals: Index::default(), locals, stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, left: MAX_OPS };
         c.run(code).unwrap();
         c.outline
     }
@@ -464,6 +539,33 @@ mod tests {
     }
 
     #[test]
+    fn a_glyphs_font_dict_is_found_in_a_few_steps_however_many_ranges() {
+        // FDSelect format 3: 65,535 ranges of one glyph each, glyph k in font dict k % 256, then
+        // the sentinel
+        let ranges = 65_535usize;
+        let mut data = vec![3];
+        data.extend((ranges as u16).to_be_bytes());
+        for k in 0..ranges {
+            data.extend((k as u16).to_be_bytes());
+            data.push(k as u8);
+        }
+        data.extend(0xffffu16.to_be_bytes());
+        let before = FD_STEPS.with(|s| s.get());
+        assert_eq!((cff_fd(&data, 0), cff_fd(&data, 300), cff_fd(&data, 65_534), cff_fd(&data, 65_535)), (Some(0), Some(44), Some(254), None));
+        let steps = FD_STEPS.with(|s| s.get()) - before;
+        assert!(steps <= 4 * 17, "{steps} ranges read for four glyphs");
+        // A glyph before the first range has no font dict
+        let mut late = vec![3, 0, 1, 0, 10, 7, 0, 20];
+        assert_eq!((cff_fd(&late, 5), cff_fd(&late, 10), cff_fd(&late, 19), cff_fd(&late, 20)), (None, Some(7), Some(7), None));
+        late.truncate(7);
+        assert_eq!(cff_fd(&late, 10), None, "no sentinel");
+    }
+
+    fn cff_fd(data: &[u8], g: u16) -> Option<usize> {
+        Cff { cff: &[], charstrings: Index::default(), globals: Index::default(), subrs: Index::default(), fds: Some((Index::default(), data, 3)) }.fd(g)
+    }
+
+    #[test]
     fn dicts_read_their_operators_and_operands() {
         // 17 (CharStrings) at 1000, then 12 36 (FDArray) at 2000
         let mut d = vec![28, 0x03, 0xe8, 17];
@@ -483,7 +585,7 @@ mod tests {
         let mut data = vec![0, 1, 1, 1, 1 + sub0.len() as u8];
         data.extend(sub0);
         let (locals, _) = Index::parse(&data, 0).unwrap();
-        let mut c = Charstring { globals: Index::default(), locals, stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, ops: 0 };
+        let mut c = Charstring { globals: Index::default(), locals, stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, left: MAX_OPS };
         assert!(c.run(&[n(0), n(0), 21, n(-107), 10, 14]).is_none(), "it nests too deep");
         // Subroutine 0 draws a line, and each one after it calls the one before ten times: six
         // levels deep is a million lines, from a few bytes
@@ -505,7 +607,7 @@ mod tests {
         }
         data.extend(subs.concat());
         let (locals, _) = Index::parse(&data, 0).unwrap();
-        let mut c = Charstring { globals: Index::default(), locals, stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, ops: 0 };
+        let mut c = Charstring { globals: Index::default(), locals, stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, left: MAX_OPS };
         assert!(c.run(&[n(0), n(0), 21, n(6 - 107), 10, 14]).is_none(), "stopped by the budget");
         assert!(c.outline.segments.len() <= MAX_SEGMENTS + 1);
         // A charstring that only draws: a million lines is past the segment limit
@@ -513,7 +615,7 @@ mod tests {
         for _ in 0..70_000 {
             code.extend([n(1), n(1), 5]);
         }
-        let mut c = Charstring { globals: Index::default(), locals: Index::default(), stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, ops: 0 };
+        let mut c = Charstring { globals: Index::default(), locals: Index::default(), stack: Vec::new(), outline: Outline::default(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false, depth: 0, left: MAX_OPS };
         assert!(c.run(&code).is_none());
     }
 }

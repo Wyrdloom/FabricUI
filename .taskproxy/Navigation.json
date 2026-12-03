@@ -34,5 +34,11 @@
     "icon": "list-check",
     "url": "/7b70c890-728d-40cd-a8cd-f413f3aefec5",
     "children": null
+  },
+  {
+    "name": "Bugs",
+    "icon": "bug|theme:danger|fill",
+    "url": "/117ed483-b59b-4932-a1fe-407715aba37f",
+    "children": null
   }
 ]

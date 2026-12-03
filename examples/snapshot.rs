@@ -1,7 +1,8 @@
 //! Renders a sample UI without a window and saves it as a PPM image (for checking the look).
-//! `cargo run -p fabric_ui --example snapshot -- out.ppm [scale]`
+//! `cargo run -p fabric_ui --example snapshot -- out.ppm [scale]`, or in one of Task Proxy's
+//! themes: `cargo run -p fabric_ui --features themes,system-fonts --example snapshot -- out.ppm 1 Nocturne`
 
-use fabric_ui::{ButtonState, Context, Rect, UiInput, UiRenderer, vec2};
+use fabric_ui::{ButtonState, Color, Context, ImageFormat, OffscreenRenderer, Rect, UiInput, vec2};
 
 fn sample(ui: &mut fabric_ui::Ui, s: &mut (bool, bool, usize, f32, f32, String, usize, [f32; 4], usize)) {
     ui.heading("FabricUI");
@@ -50,24 +51,13 @@ fn main() {
     let (w_pt, h_pt) = (380.0, 760.0);
     let (w, h) = ((w_pt * ppp) as u32, (h_pt * ppp) as u32);
 
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = target.create_view(&Default::default());
-    let mut renderer = UiRenderer::new(&device, format);
+    let mut image = OffscreenRenderer::headless([w, h], ImageFormat::Rgba8).expect("a GPU to draw with");
     let mut ctx = Context::new();
     ctx.set_pixels_per_point(ppp);
+    #[cfg(feature = "themes")]
+    if let Some(name) = args.get(3) {
+        ctx.theme = fabric_ui::Theme::named(name).unwrap_or_else(|| panic!("no theme named {name}"));
+    }
     let mut state = (true, false, 1usize, 4.0f32, 1.25f32, String::from("Tree"), 1usize, [0.3, 0.6, 0.9, 1.0], 1usize);
     let rect = Rect::from_min_size(vec2(0.0, 0.0), vec2(w_pt, h_pt));
     // Hover the first button on the last frame, so the hover look shows too
@@ -75,51 +65,17 @@ fn main() {
     for frame in 0..3 {
         let input = UiInput { pointer: Some(vec2(40.0, 108.0)), primary: ButtonState::default(), time: frame as f64, ..Default::default() };
         out = Some(ctx.run(input, rect, |ui| {
-            let bg = ui.theme().panel_bg;
-            ui.paint_rect(rect, bg, 0.0);
+            ui.paint_background(rect);
             let inner = Rect::from_min_max(rect.min + vec2(10.0, 10.0), rect.max - vec2(10.0, 10.0));
             let mut ui = ui.child_ui(inner, fabric_ui::Direction::Vertical);
             sample(&mut ui, &mut state);
         }));
     }
     let out = out.unwrap();
-    renderer.prepare(&device, &queue, &mut ctx.fonts, &out, [w, h], ppp);
-    let bytes_per_row = (w * 4).next_multiple_of(256);
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: (bytes_per_row * h) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
-        renderer.paint(&mut pass, [w, h]);
-    }
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) } },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-    );
-    queue.submit([enc.finish()]);
-    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let data = readback.slice(..).get_mapped_range();
+    let rgba = image.render(&mut ctx.fonts, &out, ppp, Color::BLACK).expect("the frame drawn");
     let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * bytes_per_row + x * 4) as usize;
-            ppm.extend_from_slice(&data[i..i + 3]);
-        }
+    for p in rgba.as_chunks::<4>().0 {
+        ppm.extend_from_slice(&p[..3]);
     }
     std::fs::write(&path, ppm).unwrap();
     println!("wrote {path} ({w}x{h}, {} quads, {} draw calls)", out.quads.len(), out.cmds.len());

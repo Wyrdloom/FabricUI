@@ -1,6 +1,8 @@
 //! Colours, sizes and spacing for every widget.
 
 use crate::geom::{Color, Vec2, vec2};
+use crate::look::{HeadingStyle, Mark, SegmentLook, Texture};
+use crate::text::FontId;
 
 /// How a widget looks in one state (idle, hovered, active).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -32,6 +34,21 @@ impl ButtonStyle {
     }
 }
 
+/// What a message is about: its colours in the theme (`Theme::variant`), for alerts by a
+/// button (`Ui::action_note`) and toasts.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Variant {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Colours, sizes and spacing for every widget, and the theme's character: its heading font and
+/// style, a mark beside headings, how groups and panels are framed and a texture behind them.
+/// `Theme::dark()` is the default; `Theme::from_palette` makes one from a few colours, and the
+/// `themes` feature has Task Proxy's 48 (`Theme::named`, `themes::ALL`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub panel_bg: Color,
@@ -41,6 +58,12 @@ pub struct Theme {
     pub weak_text: Color,
     pub strong_text: Color,
     pub accent: Color,
+    /// Links' text (readable as text on panels and groups, as the accent needn't be).
+    pub link: Color,
+    /// The box behind inline code in rich text, and the font it's in (a monospaced font the app
+    /// adds; the default font until it does).
+    pub code_bg: Color,
+    pub code_font: FontId,
     pub separator: Color,
     pub field_bg: Color,
     pub field_bg_hovered: Color,
@@ -72,6 +95,204 @@ pub struct Theme {
     pub scrollbar_width: f32,
     /// Seconds the pointer rests on a widget before its tooltip shows.
     pub tooltip_delay: f64,
+    /// The ring round the widget with keyboard focus, and how wide it is.
+    pub focus_ring: Color,
+    pub focus_ring_width: f32,
+    /// Nothing blinks or animates (the caret stays on).
+    pub reduce_motion: bool,
+    /// Links are underlined, not only coloured.
+    pub underline_links: bool,
+
+    /// The heading font's families, first choice first, as a CSS font stack (`"Palatino
+    /// Linotype", Georgia, serif`): the context loads the first it finds (`Fonts::load_family`)
+    /// into `heading_font` when the theme is first used, and again when fonts are added or the
+    /// system's are turned on or off (unless the app set `heading_font`). Empty: the default font.
+    pub heading_family: &'static [&'static str],
+    /// The font headings and panel titles are drawn in (None: the default font). Set by the
+    /// context from `heading_family`, or by the app.
+    pub heading_font: Option<FontId>,
+    /// Headings are drawn in capitals (the screen reader still reads them as written).
+    pub heading_caps: bool,
+    pub heading_style: HeadingStyle,
+    /// The colours headings are drawn in, by their style (readable on the panel and group
+    /// backgrounds).
+    pub heading_colors: [Color; 2],
+    /// A small picture before each heading, in `mark_colors`.
+    pub mark: Option<Mark>,
+    pub mark_colors: [Color; 3],
+    /// A pattern behind panels (`Ui::paint_background`), in `texture_color` (faint: its alpha
+    /// is its strength).
+    pub texture: Option<Texture>,
+    pub texture_color: Color,
+    /// How groups and panels are framed.
+    pub segment: SegmentLook,
+    /// Terminals' default colours, cursor and selection.
+    pub terminal: crate::widgets::TerminalTheme,
+    /// Code editors' colours: text, gutter, selection, diagnostics, and the highlighting palette.
+    pub code: crate::widgets::CodeTheme,
+    /// Messages' looks (`bg`, `text`, and `border` for the stripe down their side), by variant.
+    pub info: WidgetVisuals,
+    pub success: WidgetVisuals,
+    pub warning: WidgetVisuals,
+    pub error: WidgetVisuals,
+    /// A count's pill on a button or tab.
+    pub badge: WidgetVisuals,
+    /// Drawn over the window behind a modal dialog.
+    pub modal_backdrop: Color,
+}
+
+/// The colours a theme is made from: Task Proxy's seven (and Web UI's).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Palette {
+    pub dark: bool,
+    /// The page.
+    pub background: Color,
+    /// The title bar; headers are the background mixed with it.
+    pub title: Color,
+    /// The main accent: switched-on buttons, focus, selection.
+    pub primary: Color,
+    pub secondary: Color,
+    pub tertiary: Color,
+    /// What's current (the page open).
+    pub active: Color,
+    /// Buttons.
+    pub button: Color,
+}
+
+impl Palette {
+    /// A palette from seven colours written `#rrggbb` (as Task Proxy's table has them):
+    /// background, title, primary, secondary, tertiary, active and button.
+    pub fn from_hex(dark: bool, colors: [u32; 7]) -> Palette {
+        let c = colors.map(hex);
+        Palette { dark, background: c[0], title: c[1], primary: c[2], secondary: c[3], tertiary: c[4], active: c[5], button: c[6] }
+    }
+}
+
+/// A theme's character besides its colours, for `Theme::from_palette`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    pub heading_family: &'static [&'static str],
+    pub heading_caps: bool,
+    pub heading_style: HeadingStyle,
+    pub mark: Option<Mark>,
+    pub texture: Option<Texture>,
+    pub segment: SegmentLook,
+}
+
+/// A colour written `0xrrggbb`.
+pub const fn hex(rgb: u32) -> Color {
+    Color::rgb(((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0)
+}
+
+/// WCAG's relative luminance of an opaque colour.
+pub fn luminance(c: Color) -> f32 {
+    let ch = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * ch(c.0[0]) + 0.7152 * ch(c.0[1]) + 0.0722 * ch(c.0[2])
+}
+
+/// WCAG's contrast ratio between two opaque colours: 4.5 is enough for text, 3 for anything
+/// else that must be seen (an outline, a ring).
+pub fn contrast(a: Color, b: Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// `c`, moved toward white or black only as far as it needs to reach `ratio` against every one
+/// of `backgrounds`: whichever way gets there with the smaller change. Kept as it is when it
+/// already does. When neither way can, the colour on either way that reads best against the
+/// background it reads worst on.
+pub fn readable(c: Color, backgrounds: &[Color], ratio: f32) -> Color {
+    let worst = |c: Color| backgrounds.iter().map(|b| contrast(c, *b)).fold(f32::MAX, f32::min);
+    let opaque = |v: Color| Color(v.0.map(|v| v.clamp(0.0, 1.0))).alpha(c.0[3]);
+    let distance = |v: Color| (0..3).map(|i| (v.0[i] - c.0[i]).powi(2)).sum::<f32>();
+    // The first colour that reaches it each way, and the best seen on the way
+    let mut found: Option<Color> = None;
+    let mut best = (worst(c), c);
+    for toward in [Color::WHITE, Color::BLACK] {
+        for step in 0..=40 {
+            let moved = opaque(c.lerp(toward, step as f32 / 40.0));
+            let w = worst(moved);
+            if w >= ratio {
+                if found.is_none_or(|f| distance(moved) < distance(f)) {
+                    found = Some(moved);
+                }
+                break;
+            }
+            if w > best.0 {
+                best = (w, moved);
+            }
+        }
+    }
+    found.unwrap_or(best.1)
+}
+
+/// How opaque a highlighted heading's mark is, laid over the panel under the heading's text.
+pub(crate) const HIGHLIGHT_ALPHA: f32 = 0.45;
+
+/// A highlighted heading's mark from `c`: moved away from the heading's `text` colour only as
+/// far as `text` must be to read at 4.5:1 on the mark laid over each of `panels` (2026-12-03:
+/// about 3.2:1 on a bright accent over `#333333`).
+fn highlight_mark(c: Color, text: Color, panels: &[Color]) -> Color {
+    let away = if luminance(text) > 0.5 { Color::BLACK } else { Color::WHITE };
+    let opaque = |v: Color| Color(v.0.map(|v| v.clamp(0.0, 1.0))).alpha(1.0);
+    let reads = |m: Color| panels.iter().all(|p| contrast(text, over(*p, m, HIGHLIGHT_ALPHA)) >= 4.5);
+    (0..=40).map(|step| opaque(c.lerp(away, step as f32 / 40.0))).find(|m| reads(*m)).unwrap_or(away)
+}
+
+/// Colour `top` laid over `bottom` at `amount` (0 to 1), as CSS's `color-mix(top amount%,
+/// transparent)` over an opaque background.
+fn over(bottom: Color, top: Color, amount: f32) -> Color {
+    bottom.lerp(Color(top.0.map(|v| v.clamp(0.0, 1.0))).alpha(1.0), amount).alpha(1.0)
+}
+
+/// The text colour for a background: white or near black, whichever reads better.
+fn text_on(bg: Color) -> Color {
+    let black = hex(0x101010);
+    if contrast(Color::WHITE, bg) >= contrast(black, bg) { Color::WHITE } else { black }
+}
+
+/// A button style from `base` with readable text on every state: the base moved away from the
+/// text colour until its idle, hovered and pressed looks all read at 4.5:1.
+fn readable_button(base: Color) -> ButtonStyle {
+    let text = text_on(base);
+    let away = if text == Color::WHITE { Color::BLACK } else { Color::WHITE };
+    for step in 0..=20 {
+        let style = ButtonStyle::from_color(base.lerp(away, step as f32 / 20.0), text);
+        if [style.idle, style.hovered, style.active].iter().all(|v| contrast(v.text, v.bg) >= 4.5) {
+            return style;
+        }
+    }
+    ButtonStyle::from_color(away, text)
+}
+
+/// Accessibility choices an app offers (Task Proxy's Accessibility tab), applied to a theme by
+/// `Theme::with_accessibility`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Accessibility {
+    /// Text and everything sized with it, as a share of the usual: Task Proxy offers 0.8 to 1.6.
+    pub text_scale: f32,
+    /// Nothing blinks or animates.
+    pub reduce_motion: bool,
+    /// Links are underlined, not only coloured.
+    pub underline_links: bool,
+    /// A thicker focus ring in a colour that stands out more.
+    pub strong_focus: bool,
+    /// Tooltips show when the pointer rests on a widget.
+    pub tooltips: bool,
+}
+
+impl Default for Accessibility {
+    /// Task Proxy's defaults: text at its usual size, tooltips on, and nothing else changed
+    /// from the theme.
+    fn default() -> Self {
+        Accessibility { text_scale: 1.0, reduce_motion: false, underline_links: false, strong_focus: false, tooltips: true }
+    }
+}
+
+impl Accessibility {
+    /// The smallest and largest text scales Task Proxy offers.
+    pub const MIN_TEXT_SCALE: f32 = 0.8;
+    pub const MAX_TEXT_SCALE: f32 = 1.6;
 }
 
 impl Theme {
@@ -87,6 +308,9 @@ impl Theme {
             weak_text: Color::rgb(0.62, 0.62, 0.68),
             strong_text: Color::WHITE,
             accent,
+            link: Color::rgb(0.40, 0.60, 0.95),
+            code_bg: Color::rgb(0.19, 0.19, 0.23),
+            code_font: FontId::DEFAULT,
             separator: Color::rgb(0.25, 0.25, 0.29),
             field_bg: Color::rgb(0.075, 0.075, 0.09),
             field_bg_hovered: Color::rgb(0.095, 0.095, 0.115),
@@ -110,7 +334,182 @@ impl Theme {
             indent: 16.0,
             scrollbar_width: 8.0,
             tooltip_delay: 0.5,
+            focus_ring: Color::rgb(0.55, 0.72, 1.0),
+            focus_ring_width: 2.0,
+            reduce_motion: false,
+            underline_links: true,
+            heading_family: &[],
+            heading_font: None,
+            heading_caps: false,
+            heading_style: HeadingStyle::Plain,
+            heading_colors: [Color::WHITE, Color::WHITE],
+            mark: None,
+            mark_colors: [accent, accent, accent],
+            texture: None,
+            texture_color: Color::WHITE.alpha(0.045),
+            segment: SegmentLook::Plain,
+            terminal: crate::widgets::TerminalTheme::dark(),
+            code: crate::widgets::CodeTheme::dark(),
+            info: WidgetVisuals { bg: Color::rgb(0.10, 0.17, 0.29), text: Color::rgb(0.86, 0.91, 1.0), border: Color::rgb(0.38, 0.6, 0.98) },
+            success: WidgetVisuals { bg: Color::rgb(0.08, 0.21, 0.13), text: Color::rgb(0.84, 0.97, 0.88), border: Color::rgb(0.3, 0.75, 0.45) },
+            warning: WidgetVisuals { bg: Color::rgb(0.25, 0.19, 0.05), text: Color::rgb(1.0, 0.93, 0.78), border: Color::rgb(0.93, 0.7, 0.2) },
+            error: WidgetVisuals { bg: Color::rgb(0.29, 0.09, 0.09), text: Color::rgb(1.0, 0.86, 0.86), border: Color::rgb(0.92, 0.36, 0.36) },
+            badge: WidgetVisuals { bg: Color::rgb(0.75, 0.16, 0.16), text: Color::WHITE, border: Color::rgb(0.105, 0.105, 0.125) },
+            modal_backdrop: Color::rgba(0.0, 0.0, 0.0, 0.5),
         }
+    }
+
+    /// A theme made from a palette and a look, as Task Proxy's are: every colour worked out from
+    /// the palette's, and moved toward white or black where it must to stay readable (text at
+    /// 4.5:1 on every background it's drawn on, focus at 3:1). Sizes are the dark theme's.
+    pub fn from_palette(p: &Palette, look: &Look) -> Theme {
+        let bg = p.background;
+        let near_black = hex(0x1a1a1a);
+        // The ink headings and outlines are drawn with: white on dark themes, the title colour
+        // on light ones when it reads as text
+        let ink = if p.dark { Color::WHITE } else if contrast(p.title, bg) >= 4.5 { p.title } else { near_black };
+        // Heading accents: the palette's colours that stand out on the background, as Task
+        // Proxy picks them
+        let standing: Vec<Color> = [p.primary, p.tertiary, p.button, p.active, p.title].into_iter().filter(|c| contrast(*c, bg) >= 3.0).collect();
+        let a = standing.first().copied().unwrap_or(if p.dark { Color::WHITE } else { near_black });
+        let b = standing.iter().copied().find(|c| *c != a).unwrap_or(a);
+        let c = standing.iter().copied().find(|c| *c != a && *c != b).unwrap_or(p.secondary);
+        let group_bg = segment_fill(look.segment, bg, ink, a, b, p.dark);
+        let header_bg = over(bg, p.title, 0.2);
+        // Fields stand out from the group they're in: darker on dark themes, lighter on light
+        // ones, or tinted with the ink where groups are nearly white already
+        let field_bg = if p.dark { over(bg, Color::BLACK, 0.3) } else { over(bg, Color::WHITE, 0.7) };
+        let field_bg = if contrast(field_bg, group_bg) < 1.08 { over(group_bg, ink, 0.06) } else { field_bg };
+        let tooltip_bg = if p.dark { over(bg, Color::BLACK, 0.45) } else { over(bg, Color::WHITE, 0.85) };
+        let popup_bg = over(bg, ink, 0.06);
+        let code_bg = over(group_bg, ink, 0.1);
+        let backgrounds = [bg, group_bg, header_bg, field_bg, popup_bg, tooltip_bg, code_bg];
+        let text = readable(if p.dark { over(bg, Color::WHITE, 0.9) } else { over(bg, near_black, 0.92) }, &backgrounds, 4.5);
+        let strong_text = readable(if p.dark { Color::WHITE } else { hex(0x101010) }, &backgrounds, 4.5);
+        let weak_text = readable(over(text, bg, 0.35), &backgrounds, 4.5);
+        let panels = [bg, group_bg];
+        let accent = readable(p.primary, &panels, 3.0);
+        let mut heading_colors = [readable(a, &panels, 4.5), readable(b, &panels, 4.5)];
+        // A highlighted heading is the strong text on a mark of the second colour: the mark is
+        // what must let it read
+        if look.heading_style == HeadingStyle::Highlight {
+            heading_colors[1] = highlight_mark(heading_colors[1], strong_text, &panels);
+        }
+        let dark = Theme::dark();
+        Theme {
+            panel_bg: bg,
+            group_bg,
+            header_bg,
+            text,
+            weak_text,
+            strong_text,
+            accent,
+            // (Text wherever text is: popups, tooltips and headers too, 2026-12-03)
+            link: readable(p.primary, &backgrounds, 4.5),
+            code_bg,
+            separator: over(bg, ink, 0.18),
+            field_bg,
+            field_bg_hovered: over(field_bg, ink, 0.04),
+            field_border_focused: accent,
+            selection: accent.alpha(0.4),
+            scrollbar: ink.alpha(0.18),
+            scrollbar_hovered: ink.alpha(0.32),
+            tooltip_bg,
+            popup_bg,
+            button: readable_button(p.button),
+            button_on: readable_button(p.primary),
+            danger: readable_button(hex(0xb42828)),
+            focus_ring: readable(a, &panels, 3.0),
+            heading_family: look.heading_family,
+            heading_font: None,
+            heading_caps: look.heading_caps,
+            heading_style: look.heading_style,
+            heading_colors,
+            mark: look.mark,
+            mark_colors: [a, b, c],
+            texture: look.texture,
+            texture_color: ink.alpha(if p.dark { 0.045 } else { 0.06 }),
+            segment: look.segment,
+            ..dark
+        }
+    }
+
+    /// Whether the panels are dark (light text on them).
+    pub fn is_dark(&self) -> bool {
+        luminance(self.panel_bg) < 0.18
+    }
+
+    /// The theme with every size and space scaled by `factor`: text, padding, spacing, row
+    /// heights, indents, radii, scroll bars and the focus ring, so a larger text size keeps
+    /// widgets in proportion.
+    pub fn scaled(&self, factor: f32) -> Theme {
+        let f = factor.max(0.1);
+        Theme {
+            text_size: self.text_size * f,
+            small_text_size: self.small_text_size * f,
+            heading_size: self.heading_size * f,
+            radius: self.radius * f,
+            item_spacing: self.item_spacing * f,
+            button_padding: self.button_padding * f,
+            group_padding: self.group_padding * f,
+            row_height: self.row_height * f,
+            indent: self.indent * f,
+            scrollbar_width: self.scrollbar_width * f,
+            focus_ring_width: self.focus_ring_width * f,
+            ..self.clone()
+        }
+    }
+
+    /// The theme with an app's accessibility choices applied: text scaled (`scaled`), motion
+    /// reduced, links underlined, a strong focus ring (twice as wide, plus one, in white or
+    /// black, whichever stands out more on the panels) and tooltips off (they never show).
+    pub fn with_accessibility(&self, a: &Accessibility) -> Theme {
+        let scale = a.text_scale.clamp(Accessibility::MIN_TEXT_SCALE, Accessibility::MAX_TEXT_SCALE);
+        let mut t = if (scale - 1.0).abs() > 1e-4 { self.scaled(scale) } else { self.clone() };
+        t.reduce_motion |= a.reduce_motion;
+        t.underline_links |= a.underline_links;
+        if a.strong_focus {
+            t.focus_ring_width = t.focus_ring_width * 2.0 + 1.0;
+            let worst = |c: Color| contrast(c, t.panel_bg).min(contrast(c, t.group_bg));
+            t.focus_ring = if worst(Color::WHITE) >= worst(Color::BLACK) { Color::WHITE } else { Color::BLACK };
+        }
+        if !a.tooltips {
+            t.tooltip_delay = f64::INFINITY;
+        }
+        t
+    }
+}
+
+impl Theme {
+    /// The colours of messages of `variant`.
+    pub fn variant(&self, variant: Variant) -> WidgetVisuals {
+        match variant {
+            Variant::Info => self.info,
+            Variant::Success => self.success,
+            Variant::Warning => self.warning,
+            Variant::Error => self.error,
+        }
+    }
+}
+
+/// What a group or panel is filled with in each look: the background with the look's tint over
+/// it (Task Proxy draws its segments see-through over the page).
+fn segment_fill(look: SegmentLook, bg: Color, ink: Color, a: Color, b: Color, dark: bool) -> Color {
+    let white = Color::WHITE;
+    match look {
+        SegmentLook::Plain => over(bg, ink, 0.05),
+        SegmentLook::Glass => over(bg, ink, 0.05),
+        SegmentLook::Carved => if dark { over(bg, Color::BLACK, 0.18) } else { over(bg, white, 0.45) },
+        SegmentLook::Sketch => over(bg, ink, 0.03),
+        SegmentLook::Card => over(bg, white, if dark { 0.04 } else { 0.7 }),
+        SegmentLook::Paper => over(bg, white, if dark { 0.05 } else { 0.65 }),
+        SegmentLook::Neon => over(bg, a, 0.06),
+        SegmentLook::Comic => if dark { over(bg, white, 0.05) } else { white },
+        SegmentLook::Organic => over(bg, a, 0.07),
+        SegmentLook::Pill => over(bg, a, 0.09),
+        SegmentLook::Angled => over(over(bg, a, 0.14), b, 0.06),
+        SegmentLook::Ruled => over(bg, ink, 0.04),
+        SegmentLook::Dashed => over(bg, a, 0.05),
     }
 }
 
@@ -121,31 +520,202 @@ impl Default for Theme {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// WCAG's contrast ratio between two opaque colours.
-    fn contrast(a: Color, b: Color) -> f32 {
-        let lum = |c: Color| {
-            let ch = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-            0.2126 * ch(c.0[0]) + 0.7152 * ch(c.0[1]) + 0.0722 * ch(c.0[2])
+    /// Everything wrong with how readable a theme's colours are: text and weak text on every
+    /// background, button text on each state, links (the accent) and headings on the panels,
+    /// and the focus ring at 3:1 there.
+    pub(crate) fn unreadable(t: &Theme) -> Vec<String> {
+        let mut bad = Vec::new();
+        let mut check = |what: &str, fg: Color, bg: Color, ratio: f32| {
+            let c = contrast(fg, bg);
+            if c < ratio {
+                bad.push(format!("{what}: {c:.2}"));
+            }
         };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        for bg in [t.panel_bg, t.group_bg, t.header_bg, t.field_bg, t.popup_bg, t.tooltip_bg] {
+            check("text", t.text, bg, 4.5);
+            check("weak text", t.weak_text, bg, 4.5);
+            check("strong text", t.strong_text, bg, 4.5);
+        }
+        // Links are text wherever text is: in popups, tooltips and headers too (2026-12-03: only
+        // the panels were checked)
+        for bg in [t.panel_bg, t.group_bg, t.header_bg, t.field_bg, t.popup_bg, t.tooltip_bg, t.code_bg] {
+            check("link", t.link, bg, 4.5);
+        }
+        for style in [t.button, t.button_on, t.danger] {
+            for v in [style.idle, style.hovered, style.active] {
+                check("button", v.text, v.bg, 4.5);
+            }
+        }
+        for bg in [t.panel_bg, t.group_bg] {
+            check("inline code", t.text, t.code_bg, 4.5);
+            check("accent", t.accent, bg, 3.0);
+            check("focus ring", t.focus_ring, bg, 3.0);
+            let heading = match t.heading_style {
+                HeadingStyle::Plain | HeadingStyle::Highlight => [t.strong_text; 2],
+                HeadingStyle::Gradient => t.heading_colors,
+                _ => [t.heading_colors[0]; 2],
+            };
+            for h in heading {
+                check("heading", h, bg, 4.5);
+            }
+            if t.heading_style == HeadingStyle::Highlight {
+                check("highlighted heading", t.strong_text, over(bg, t.heading_colors[1], HIGHLIGHT_ALPHA), 4.5);
+            }
+        }
+        bad
     }
 
     #[test]
     fn text_is_readable_on_every_background_it_is_drawn_on() {
-        let t = Theme::dark();
-        for bg in [t.panel_bg, t.group_bg, t.header_bg, t.field_bg, t.popup_bg, t.tooltip_bg] {
-            assert!(contrast(t.text, bg) >= 4.5, "text: {}", contrast(t.text, bg));
-            assert!(contrast(t.weak_text, bg) >= 4.5, "weak text: {}", contrast(t.weak_text, bg));
-        }
-        for style in [t.button, t.button_on, t.danger] {
-            for v in [style.idle, style.hovered, style.active] {
-                assert!(contrast(v.text, v.bg) >= 4.5, "button: {}", contrast(v.text, v.bg));
+        assert_eq!(unreadable(&Theme::dark()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_theme_made_from_faint_colours_is_made_readable() {
+        // Pale yellow on white: nothing in it reads until moved toward black
+        let pale = Palette::from_hex(false, [0xffffff, 0xfff3b0, 0xffe45e, 0xfffbe0, 0xfff1a0, 0xfff7c0, 0xffee88]);
+        for segment in SegmentLook::ALL {
+            for heading_style in [HeadingStyle::Plain, HeadingStyle::Solid, HeadingStyle::Gradient, HeadingStyle::Glow, HeadingStyle::Highlight, HeadingStyle::Shadow] {
+                let t = Theme::from_palette(&pale, &Look { segment, heading_style, ..Default::default() });
+                assert_eq!(unreadable(&t), Vec::<String>::new(), "{segment:?} {heading_style:?}");
             }
         }
+        let night = Palette::from_hex(true, [0x000c18, 0x082050, 0x0b2a4a, 0x0b2a4a, 0x0b2a4a, 0x082050, 0x0b2a4a]);
+        assert_eq!(unreadable(&Theme::from_palette(&night, &Look::default())), Vec::<String>::new());
+    }
+
+    /// Every heading style and segment look reads on dark palettes whose accents are faint
+    /// (`night`) or bright (on `#333333`): a highlighted heading's backdrop is moved until the
+    /// heading reads on it on both panels, and links on every background (2026-12-03: about
+    /// 3.2:1 and 4.4:1).
+    #[test]
+    fn every_heading_style_and_links_read_on_dark_palettes() {
+        let night = Palette::from_hex(true, [0x000c18, 0x082050, 0x0b2a4a, 0x0b2a4a, 0x0b2a4a, 0x082050, 0x0b2a4a]);
+        let grey = Palette::from_hex(true, [0x333333, 0xffd54a, 0xffe082, 0x80cbc4, 0xb39ddb, 0xffab40, 0x4fc3f7]);
+        for (name, p) in [("night", night), ("grey", grey)] {
+            for segment in SegmentLook::ALL {
+                for heading_style in [HeadingStyle::Plain, HeadingStyle::Solid, HeadingStyle::Gradient, HeadingStyle::Glow, HeadingStyle::Highlight, HeadingStyle::Shadow] {
+                    let t = Theme::from_palette(&p, &Look { segment, heading_style, ..Default::default() });
+                    assert_eq!(unreadable(&t), Vec::<String>::new(), "{name} {segment:?} {heading_style:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn readable_moves_a_colour_only_as_far_as_it_must() {
+        let bg = Color::WHITE;
+        let dark_enough = hex(0x333333);
+        assert_eq!(readable(dark_enough, &[bg], 4.5), dark_enough);
+        let pale = hex(0xaaaaaa);
+        let moved = readable(pale, &[bg], 4.5);
+        assert!(contrast(moved, bg) >= 4.5);
+        assert!(contrast(moved, bg) < 5.5, "not all the way to black");
+    }
+
+    #[test]
+    fn readable_goes_whichever_way_reaches_the_contrast() {
+        // Toward white can't reach 4.5 on #888888, but black reads on both
+        let bgs = [hex(0x757575), hex(0x888888)];
+        let moved = readable(hex(0x808080), &bgs, 4.5);
+        assert!(bgs.iter().all(|b| contrast(moved, *b) >= 4.5), "{moved:?}");
+        // The nearer way when both reach it: a light grey on mid grey goes to white
+        let light = readable(hex(0xb0b0b0), &[hex(0x505050)], 4.5);
+        assert!(contrast(light, hex(0x505050)) >= 4.5);
+        assert!(luminance(light) > luminance(hex(0xb0b0b0)), "lightened, not darkened");
+    }
+
+    #[test]
+    fn readable_reads_as_well_as_it_can_when_nothing_reaches_the_contrast() {
+        // Nothing reads at 7 on both black and white: the best is a middle grey, not white
+        // (which can't be seen on white at all)
+        let bgs = [Color::BLACK, Color::WHITE];
+        let moved = readable(hex(0xe0e0e0), &bgs, 7.0);
+        let worst = |c: Color| bgs.iter().map(|b| contrast(c, *b)).fold(f32::MAX, f32::min);
+        assert!(worst(moved) > 4.0, "{moved:?} reads at {}", worst(moved));
+    }
+
+    #[test]
+    fn scaling_scales_every_size() {
+        let t = Theme::dark();
+        let big = t.scaled(2.0);
+        assert_eq!(big.text_size, t.text_size * 2.0);
+        assert_eq!(big.heading_size, t.heading_size * 2.0);
+        assert_eq!(big.small_text_size, t.small_text_size * 2.0);
+        assert_eq!(big.row_height, t.row_height * 2.0);
+        assert_eq!(big.item_spacing, t.item_spacing * 2.0);
+        assert_eq!(big.button_padding, t.button_padding * 2.0);
+        assert_eq!(big.group_padding, t.group_padding * 2.0);
+        assert_eq!(big.indent, t.indent * 2.0);
+        assert_eq!(big.scrollbar_width, t.scrollbar_width * 2.0);
+        assert_eq!(big.focus_ring_width, t.focus_ring_width * 2.0);
+        // Colours stay as they were
+        assert_eq!(big.text, t.text);
+        assert_eq!(big.panel_bg, t.panel_bg);
+    }
+
+    #[test]
+    fn accessibility_choices_change_the_theme() {
+        let t = Theme::dark();
+        assert_eq!(t.with_accessibility(&Accessibility::default()), t, "the defaults change nothing");
+        let a = Accessibility { text_scale: 1.5, reduce_motion: true, underline_links: true, strong_focus: true, tooltips: false };
+        let changed = t.with_accessibility(&a);
+        assert_eq!(changed.text_size, t.text_size * 1.5);
+        assert!(changed.reduce_motion && changed.underline_links);
+        assert!(changed.focus_ring_width > t.focus_ring_width * 1.5 * 2.0);
+        assert!(contrast(changed.focus_ring, t.panel_bg) > contrast(t.focus_ring, t.panel_bg));
+        assert!(contrast(changed.focus_ring, t.panel_bg) >= 7.0);
+        assert!(changed.tooltip_delay.is_infinite());
+        // Scales outside Task Proxy's range are brought into it
+        let huge = t.with_accessibility(&Accessibility { text_scale: 5.0, ..Default::default() });
+        assert_eq!(huge.text_size, t.text_size * Accessibility::MAX_TEXT_SCALE);
+    }
+
+    #[test]
+    fn with_motion_reduced_a_focused_field_asks_for_no_more_frames() {
+        let mut h = crate::Harness::new_state(|ui, text: &mut String| {
+            ui.text_edit(text, "Name");
+        }, String::new());
+        h.focus(crate::Role::TextInput, "Name");
+        assert!(h.step().needs_repaint, "its caret blinks");
+        h.ctx().theme.reduce_motion = true;
+        for _ in 0..90 {
+            assert!(!h.step().needs_repaint, "the caret stays on, with nothing to redraw");
+        }
+        assert!(h.get(crate::Role::TextInput, "Name").focused);
+    }
+
+    #[test]
+    fn with_tooltips_off_none_shows_or_is_waited_for() {
+        let mut h = crate::Harness::new(|ui| {
+            let r = ui.button("Save");
+            ui.tooltip(&r, "Saves the project");
+        });
+        let t = Theme::dark().with_accessibility(&Accessibility { tooltips: false, ..Default::default() });
+        h.ctx().theme = t;
+        h.hover(crate::Role::Button, "Save");
+        let drawn = h.output().quads.len();
+        for _ in 0..90 {
+            assert!(!h.step().needs_repaint, "no tooltip is waiting");
+        }
+        assert_eq!(h.output().quads.len(), drawn, "and none was drawn");
+        // The screen reader still has it as the button's description
+        assert_eq!(h.get(crate::Role::Button, "Save").description.as_deref(), Some("Saves the project"));
+    }
+
+    #[test]
+    fn messages_and_badges_are_readable_and_their_stripes_stand_out() {
+        let t = Theme::dark();
+        for v in [Variant::Info, Variant::Success, Variant::Warning, Variant::Error] {
+            let c = t.variant(v);
+            assert!(contrast(c.text, c.bg) >= 4.5, "{v:?} text: {}", contrast(c.text, c.bg));
+            // (A stripe isn't text: 3:1 is enough for a mark to be seen, as for icons)
+            assert!(contrast(c.border, c.bg) >= 3.0, "{v:?} stripe: {}", contrast(c.border, c.bg));
+        }
+        assert!(contrast(t.badge.text, t.badge.bg) >= 4.5, "badge: {}", contrast(t.badge.text, t.badge.bg));
     }
 
     #[test]

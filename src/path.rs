@@ -1,0 +1,595 @@
+//! SVG path data (`d="M0 0L10 0..."`): read into lines and curves, flattened into polygons, and
+//! stroked with round joins and caps, for icons (`widgets::icon`).
+
+use crate::geom::{Vec2, vec2};
+
+/// One piece of a path, in absolute coordinates.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Seg {
+    Move(Vec2),
+    Line(Vec2),
+    Quad(Vec2, Vec2),
+    Cubic(Vec2, Vec2, Vec2),
+    Close,
+}
+
+/// Why path data couldn't be read: what's wrong and where (a byte offset).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathError {
+    pub at: usize,
+    pub reason: &'static str,
+}
+
+/// Reads numbers and commands from path data.
+struct Lexer<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Lexer<'_> {
+    fn skip(&mut self) {
+        while self.i < self.s.len() && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',') {
+            self.i += 1;
+        }
+    }
+
+    fn done(&mut self) -> bool {
+        self.skip();
+        self.i >= self.s.len()
+    }
+
+    /// Whether a number comes next (not a command).
+    fn number_next(&mut self) -> bool {
+        self.skip();
+        self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.'))
+    }
+
+    fn number(&mut self) -> Result<f32, PathError> {
+        self.skip();
+        let start = self.i;
+        let s = self.s;
+        let mut j = self.i;
+        if j < s.len() && matches!(s[j], b'-' | b'+') {
+            j += 1;
+        }
+        let digits = |j: &mut usize| {
+            let from = *j;
+            while *j < s.len() && s[*j].is_ascii_digit() {
+                *j += 1;
+            }
+            *j > from
+        };
+        let mut any = digits(&mut j);
+        // (A second point starts another number: "1.5.5" is 1.5 and .5)
+        if j < s.len() && s[j] == b'.' {
+            j += 1;
+            any |= digits(&mut j);
+        }
+        if !any {
+            return Err(PathError { at: start, reason: "expected a number" });
+        }
+        if j < s.len() && matches!(s[j], b'e' | b'E') {
+            let mut k = j + 1;
+            if k < s.len() && matches!(s[k], b'-' | b'+') {
+                k += 1;
+            }
+            if digits(&mut k) {
+                j = k;
+            }
+        }
+        self.i = j;
+        let text = std::str::from_utf8(&s[start..j]).unwrap_or("");
+        text.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or(PathError { at: start, reason: "not a number" })
+    }
+
+    /// An arc's flag: 0 or 1, which may run into what follows ("a1 1 0 01 5 5").
+    fn flag(&mut self) -> Result<bool, PathError> {
+        self.skip();
+        match self.s.get(self.i) {
+            Some(b'0') => {
+                self.i += 1;
+                Ok(false)
+            }
+            Some(b'1') => {
+                self.i += 1;
+                Ok(true)
+            }
+            _ => Err(PathError { at: self.i, reason: "expected an arc flag (0 or 1)" }),
+        }
+    }
+
+    fn point(&mut self) -> Result<Vec2, PathError> {
+        Ok(vec2(self.number()?, self.number()?))
+    }
+}
+
+/// Reads SVG path data: every command (M L H V C S Q T A Z, absolute in capitals, relative in
+/// small letters), into absolute lines and curves (arcs as cubic curves).
+pub(crate) fn parse(d: &str) -> Result<Vec<Seg>, PathError> {
+    let mut lx = Lexer { s: d.as_bytes(), i: 0 };
+    let mut out = Vec::new();
+    let (mut cur, mut start) = (Vec2::ZERO, Vec2::ZERO);
+    // The last curve's second control point, to reflect for S and T
+    let (mut last_cubic, mut last_quad): (Option<Vec2>, Option<Vec2>) = (None, None);
+    let mut cmd: Option<u8> = None;
+    while !lx.done() {
+        let at = lx.i;
+        let c = lx.s[lx.i];
+        if c.is_ascii_alphabetic() {
+            lx.i += 1;
+            cmd = Some(c);
+        } else if cmd.is_none() {
+            let reason = if out.is_empty() { "path data must start with a command" } else { "expected a command" };
+            return Err(PathError { at: lx.i, reason });
+        }
+        let c = cmd.unwrap_or(b'M');
+        let rel = c.is_ascii_lowercase();
+        let base = if rel { cur } else { Vec2::ZERO };
+        let (mut cubic, mut quad) = (None, None);
+        match c.to_ascii_uppercase() {
+            b'M' => {
+                cur = base + lx.point()?;
+                start = cur;
+                out.push(Seg::Move(cur));
+                // (Pairs after a move are lines)
+                cmd = Some(if rel { b'l' } else { b'L' });
+            }
+            b'L' => {
+                cur = base + lx.point()?;
+                out.push(Seg::Line(cur));
+            }
+            b'H' => {
+                let x = lx.number()?;
+                cur = vec2(if rel { cur.x + x } else { x }, cur.y);
+                out.push(Seg::Line(cur));
+            }
+            b'V' => {
+                let y = lx.number()?;
+                cur = vec2(cur.x, if rel { cur.y + y } else { y });
+                out.push(Seg::Line(cur));
+            }
+            b'C' => {
+                let (a, b, e) = (base + lx.point()?, base + lx.point()?, base + lx.point()?);
+                out.push(Seg::Cubic(a, b, e));
+                cubic = Some(b);
+                cur = e;
+            }
+            b'S' => {
+                let a = last_cubic.map_or(cur, |p| cur * 2.0 - p);
+                let (b, e) = (base + lx.point()?, base + lx.point()?);
+                out.push(Seg::Cubic(a, b, e));
+                cubic = Some(b);
+                cur = e;
+            }
+            b'Q' => {
+                let (a, e) = (base + lx.point()?, base + lx.point()?);
+                out.push(Seg::Quad(a, e));
+                quad = Some(a);
+                cur = e;
+            }
+            b'T' => {
+                let a = last_quad.map_or(cur, |p| cur * 2.0 - p);
+                let e = base + lx.point()?;
+                out.push(Seg::Quad(a, e));
+                quad = Some(a);
+                cur = e;
+            }
+            b'A' => {
+                let (rx, ry, rot) = (lx.number()?, lx.number()?, lx.number()?);
+                let (large, sweep) = (lx.flag()?, lx.flag()?);
+                let e = base + lx.point()?;
+                arc(&mut out, cur, rx, ry, rot, large, sweep, e);
+                cur = e;
+            }
+            b'Z' => {
+                out.push(Seg::Close);
+                cur = start;
+                // (A number after Z is an error, unless another command comes)
+                if lx.number_next() {
+                    return Err(PathError { at: lx.i, reason: "a number after Z" });
+                }
+                // Z reads nothing, so it never repeats: what follows must be a command
+                cmd = None;
+            }
+            _ => return Err(PathError { at: lx.i.saturating_sub(1), reason: "unknown command" }),
+        }
+        last_cubic = cubic;
+        last_quad = quad;
+        // (Every command reads something: one that didn't would go round forever)
+        if lx.i == at {
+            return Err(PathError { at, reason: "expected a command" });
+        }
+    }
+    Ok(out)
+}
+
+/// An elliptical arc from `from` to `to` (SVG's endpoint form) as cubic curves, a quarter turn
+/// at most each.
+#[allow(clippy::too_many_arguments)]
+fn arc(out: &mut Vec<Seg>, from: Vec2, rx: f32, ry: f32, rot_deg: f32, large: bool, sweep: bool, to: Vec2) {
+    let (mut rx, mut ry) = (rx.abs(), ry.abs());
+    if from == to {
+        return;
+    }
+    if rx == 0.0 || ry == 0.0 {
+        out.push(Seg::Line(to));
+        return;
+    }
+    let (sin, cos) = rot_deg.to_radians().sin_cos();
+    // The ends in the ellipse's own axes, from their middle
+    let d = (from - to) * 0.5;
+    let p = vec2(cos * d.x + sin * d.y, -sin * d.x + cos * d.y);
+    // Radii too small to reach are scaled up until they just do
+    let l = (p.x * p.x) / (rx * rx) + (p.y * p.y) / (ry * ry);
+    if l > 1.0 {
+        rx *= l.sqrt();
+        ry *= l.sqrt();
+    }
+    let num = rx * rx * ry * ry - rx * rx * p.y * p.y - ry * ry * p.x * p.x;
+    let den = rx * rx * p.y * p.y + ry * ry * p.x * p.x;
+    let mut k = (num / den).max(0.0).sqrt();
+    if large == sweep {
+        k = -k;
+    }
+    let c = vec2(k * rx * p.y / ry, -k * ry * p.x / rx);
+    let mid = (from + to) * 0.5;
+    let center = vec2(cos * c.x - sin * c.y + mid.x, sin * c.x + cos * c.y + mid.y);
+    let angle = |u: Vec2, v: Vec2| {
+        let a = (u.x * v.y - u.y * v.x).atan2(u.x * v.x + u.y * v.y);
+        if a.is_finite() { a } else { 0.0 }
+    };
+    let u = vec2((p.x - c.x) / rx, (p.y - c.y) / ry);
+    let v = vec2((-p.x - c.x) / rx, (-p.y - c.y) / ry);
+    let theta = angle(vec2(1.0, 0.0), u);
+    let mut delta = angle(u, v);
+    if !sweep && delta > 0.0 {
+        delta -= std::f32::consts::TAU;
+    } else if sweep && delta < 0.0 {
+        delta += std::f32::consts::TAU;
+    }
+    let n = (delta.abs() / std::f32::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let step = delta / n as f32;
+    // A cubic's handles for an arc of `step`, on a unit circle
+    let t = 4.0 / 3.0 * (step / 4.0).tan();
+    let on = |a: f32| {
+        let (s, c) = a.sin_cos();
+        let q = vec2(rx * c, ry * s);
+        vec2(cos * q.x - sin * q.y, sin * q.x + cos * q.y) + center
+    };
+    let tangent = |a: f32| {
+        let (s, c) = a.sin_cos();
+        let q = vec2(-rx * s, ry * c);
+        vec2(cos * q.x - sin * q.y, sin * q.x + cos * q.y)
+    };
+    for i in 0..n {
+        let (a0, a1) = (theta + step * i as f32, theta + step * (i + 1) as f32);
+        let (p0, p1) = (on(a0), if i + 1 == n { to } else { on(a1) });
+        out.push(Seg::Cubic(p0 + tangent(a0) * t, p1 - tangent(a1) * t, p1));
+    }
+}
+
+/// A flattened subpath: its points, and whether it was closed (Z).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Polyline {
+    pub points: Vec<Vec2>,
+    pub closed: bool,
+}
+
+/// `segs` (moved through `map`) as polylines, curves split so no point strays more than about
+/// `tolerance` from them (in `map`'s units). Each point made is taken from `budget`: None, having
+/// made no more than it allowed, when they need more.
+pub(crate) fn flatten(segs: &[Seg], map: impl Fn(Vec2) -> Vec2, tolerance: f32, budget: &mut usize) -> Option<Vec<Polyline>> {
+    let mut out: Vec<Polyline> = Vec::new();
+    let mut take = |n: usize| -> Option<()> {
+        *budget = budget.checked_sub(n)?;
+        Some(())
+    };
+    let mut cur = Vec2::ZERO;
+    let mut start = Vec2::ZERO;
+    let pieces = |len: f32| ((len / tolerance.max(0.01)).sqrt().ceil() as usize).clamp(1, 200);
+    let open = |out: &mut Vec<Polyline>, at: Vec2| {
+        if out.last().is_none_or(|p| p.closed) {
+            out.push(Polyline { points: vec![at], closed: false });
+        }
+    };
+    for s in segs {
+        match *s {
+            Seg::Move(p) => {
+                take(1)?;
+                let p = map(p);
+                out.push(Polyline { points: vec![p], closed: false });
+                cur = p;
+                start = p;
+            }
+            Seg::Line(p) => {
+                take(2)?;
+                open(&mut out, cur);
+                let p = map(p);
+                out.last_mut().unwrap().points.push(p);
+                cur = p;
+            }
+            Seg::Quad(a, e) => {
+                open(&mut out, cur);
+                let (a, e) = (map(a), map(e));
+                let n = pieces((a - cur).length() + (e - a).length());
+                take(n + 1)?;
+                let line = &mut out.last_mut().unwrap().points;
+                for k in 1..=n {
+                    let t = k as f32 / n as f32;
+                    let u = 1.0 - t;
+                    line.push(cur * (u * u) + a * (2.0 * u * t) + e * (t * t));
+                }
+                cur = e;
+            }
+            Seg::Cubic(a, b, e) => {
+                open(&mut out, cur);
+                let (a, b, e) = (map(a), map(b), map(e));
+                let n = pieces((a - cur).length() + (b - a).length() + (e - b).length());
+                take(n + 1)?;
+                let line = &mut out.last_mut().unwrap().points;
+                for k in 1..=n {
+                    let t = k as f32 / n as f32;
+                    let u = 1.0 - t;
+                    line.push(cur * (u * u * u) + a * (3.0 * u * u * t) + b * (3.0 * u * t * t) + e * (t * t * t));
+                }
+                cur = e;
+            }
+            Seg::Close => {
+                if let Some(l) = out.last_mut()
+                    && !l.closed
+                {
+                    l.closed = true;
+                }
+                cur = start;
+            }
+        }
+    }
+    // (Points that repeat add nothing; a closed line ending where it began doesn't need it again)
+    for l in &mut out {
+        l.points.dedup_by(|a, b| (*a - *b).length() < 1e-4);
+        if l.closed && l.points.len() > 1 && (l.points[0] - *l.points.last().unwrap()).length() < 1e-4 {
+            l.points.pop();
+        }
+    }
+    Some(out)
+}
+
+/// Twice a polygon's signed area (positive turning counterclockwise with y up).
+fn signed_area(p: &[Vec2]) -> f32 {
+    let mut a = 0.0;
+    for i in 0..p.len() {
+        let (u, v) = (p[i], p[(i + 1) % p.len()]);
+        a += u.x * v.y - v.x * u.y;
+    }
+    a
+}
+
+/// `p` turning counterclockwise, so overlapping pieces of a stroke add up rather than cancel.
+fn ccw(mut p: Vec<Vec2>) -> Vec<Vec2> {
+    if signed_area(&p) < 0.0 {
+        p.reverse();
+    }
+    p
+}
+
+/// The outline of `lines` stroked `width` wide with round joins and caps: polygons, all turning
+/// the same way, whose union (non-zero) is the stroke. `tolerance` sets how round the circles are,
+/// as far as `budget` allows: each point made is taken from it, circles with fewer sides when
+/// there are many, and None, having made nothing, when even the fewest is too many.
+pub(crate) fn stroke(lines: &[Polyline], width: f32, tolerance: f32, budget: &mut usize) -> Option<Vec<Vec<Vec2>>> {
+    let r = width * 0.5;
+    if r <= 0.0 || !r.is_finite() {
+        return Some(Vec::new());
+    }
+    // A circle on every point and a quad on every piece between them
+    let points: usize = lines.iter().map(|l| l.points.len()).sum();
+    let quads = points * 4;
+    // Enough sides that a side strays no more than `tolerance` from the circle
+    let round = ((std::f32::consts::PI / (1.0 - tolerance.min(r * 0.9) / r).acos()).ceil() as usize).clamp(8, 96);
+    let sides = round.min(budget.saturating_sub(quads) / points.max(1));
+    if sides < 8 {
+        return None;
+    }
+    *budget -= points * sides + quads;
+    let circle = |c: Vec2| ccw((0..sides).map(|i| {
+        let (s, co) = (i as f32 / sides as f32 * std::f32::consts::TAU).sin_cos();
+        c + vec2(co, s) * r
+    }).collect());
+    let mut out = Vec::new();
+    for l in lines {
+        let p = &l.points;
+        for &q in p {
+            out.push(circle(q));
+        }
+        let n = if l.closed && p.len() > 2 { p.len() } else { p.len().saturating_sub(1) };
+        for i in 0..n {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            let d = b - a;
+            let len = d.length();
+            if len < 1e-6 {
+                continue;
+            }
+            let side = vec2(-d.y, d.x) * (r / len);
+            out.push(ccw(vec![a + side, b + side, b - side, a - side]));
+        }
+    }
+    Some(out)
+}
+
+/// `poly` cut to the box `[x0, y0, x1, y1]` (one side at a time, Sutherland and Hodgman's way).
+/// Inside the box it winds as `poly` does, so a non-zero fill there is the same; outside, it's
+/// along the box's edges at most, however far `poly` reached.
+pub(crate) fn clip_polygon(poly: &[Vec2], b: [f32; 4]) -> Vec<Vec2> {
+    let mut cur: Vec<Vec2> = poly.to_vec();
+    // Each side: how far inside a point is (positive inside), and where a piece crosses it
+    let sides: [(usize, f32, f32); 4] = [(0, b[0], 1.0), (0, b[2], -1.0), (1, b[1], 1.0), (1, b[3], -1.0)];
+    for (axis, at, sign) in sides {
+        if cur.is_empty() {
+            break;
+        }
+        let inside = |p: Vec2| (if axis == 0 { p.x } else { p.y } - at) * sign;
+        let mut next = Vec::with_capacity(cur.len() + 4);
+        for i in 0..cur.len() {
+            let (a, e) = (cur[i], cur[(i + 1) % cur.len()]);
+            let (da, de) = (inside(a), inside(e));
+            if da >= 0.0 {
+                next.push(a);
+            }
+            if (da >= 0.0) != (de >= 0.0) {
+                // (Worked out wide, as the far end may be very far, and put on the side exactly)
+                let t = da as f64 / (da as f64 - de as f64);
+                let along = |u: f32, v: f32| (u as f64 + (v as f64 - u as f64) * t) as f32;
+                next.push(if axis == 0 { vec2(at, along(a.y, e.y)) } else { vec2(along(a.x, e.x), at) });
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ends(segs: &[Seg]) -> Vec<Vec2> {
+        segs.iter().filter_map(|s| match *s {
+            Seg::Move(p) | Seg::Line(p) | Seg::Quad(_, p) | Seg::Cubic(_, _, p) => Some(p),
+            Seg::Close => None,
+        }).collect()
+    }
+
+    #[test]
+    fn every_command_absolute_and_relative_ends_where_it_should() {
+        let segs = parse("M10 10 L20 10 h5 v5 H10 V30 l5 5 m1 1 2 2 z").unwrap();
+        assert_eq!(ends(&segs), vec![vec2(10.0, 10.0), vec2(20.0, 10.0), vec2(25.0, 10.0), vec2(25.0, 15.0), vec2(10.0, 15.0), vec2(10.0, 30.0), vec2(15.0, 35.0), vec2(16.0, 36.0), vec2(18.0, 38.0)]);
+        assert_eq!(segs.last(), Some(&Seg::Close));
+        // Pairs after a move are lines
+        assert!(matches!(segs[8], Seg::Line(_)));
+        let curves = parse("M0 0 C1 1 2 1 3 0 S5 -1 6 0 Q7 1 8 0 T10 0 q1 1 2 0 t2 0 c1 1 2 1 3 0 s2 -1 3 0").unwrap();
+        assert_eq!(ends(&curves).last(), Some(&vec2(20.0, 0.0)));
+        // S reflects the last cubic's handle; T the last quadratic's
+        assert_eq!(curves[2], Seg::Cubic(vec2(4.0, -1.0), vec2(5.0, -1.0), vec2(6.0, 0.0)));
+        assert_eq!(curves[4], Seg::Quad(vec2(9.0, -1.0), vec2(10.0, 0.0)));
+    }
+
+    #[test]
+    fn numbers_run_together_as_minified_paths_write_them() {
+        let segs = parse("M-30-26Q-22-26-15-26.5L.5 1e1-2e-1.3z").unwrap();
+        assert_eq!(ends(&segs), vec![vec2(-30.0, -26.0), vec2(-15.0, -26.5), vec2(0.5, 10.0), vec2(-0.2, 0.3)]);
+        assert_eq!(segs[1], Seg::Quad(vec2(-22.0, -26.0), vec2(-15.0, -26.5)));
+    }
+
+    #[test]
+    fn an_arc_reaches_its_end_and_bulges_the_way_its_flags_say() {
+        // A half circle of radius 10 from (0,0) to (20,0), one way then the other
+        let up = parse("M0 0 A10 10 0 0 1 20 0").unwrap();
+        let down = parse("M0 0 a10 10 0 0 0 20 0").unwrap();
+        for (segs, sign) in [(up, -1.0f32), (down, 1.0)] {
+            assert_eq!(*ends(&segs).last().unwrap(), vec2(20.0, 0.0));
+            let lines = flatten(&segs, |p| p, 0.05, &mut { usize::MAX }).unwrap();
+            let far = lines[0].points.iter().map(|p| p.y * sign).fold(f32::MIN, f32::max);
+            assert!((far - 10.0).abs() < 0.2, "{far}");
+        }
+        // Flags written together, and radii too small scaled up to reach
+        let tight = parse("M0 0a1 1 0 0120 0").unwrap();
+        assert_eq!(*ends(&tight).last().unwrap(), vec2(20.0, 0.0));
+    }
+
+    #[test]
+    fn bad_path_data_says_where() {
+        assert_eq!(parse("10 10").unwrap_err().reason, "path data must start with a command");
+        assert_eq!(parse("M10").unwrap_err().at, 3);
+        assert_eq!(parse("M0 0 X5").unwrap_err().reason, "unknown command");
+        assert_eq!(parse("M0 0 A5 5 0 2 0 9 9").unwrap_err().reason, "expected an arc flag (0 or 1)");
+        assert!(parse("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn punctuation_after_z_is_an_error_not_a_hang() {
+        assert_eq!(parse("M0 0Z@").unwrap_err(), PathError { at: 5, reason: "expected a command" });
+        assert_eq!(parse("M0 0z;").unwrap_err().reason, "expected a command");
+        assert_eq!(parse("M0 0 L1 1 Z Z").unwrap().iter().filter(|s| **s == Seg::Close).count(), 2);
+        assert!(parse("M0 0Z M1 1Z").is_ok());
+    }
+
+    #[test]
+    fn short_random_path_data_always_returns() {
+        // (Bytes from path data and the punctuation that can break it, from a fixed seed)
+        let alphabet = b"MmLlHhVvCcSsQqTtAaZzX0123456789.-+eE ,@#;!";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 12) as usize;
+            let d: String = (0..len).map(|_| alphabet[(next() % alphabet.len() as u64) as usize] as char).collect();
+            // Each command reads at least a byte, so nothing makes more pieces than bytes
+            if let Ok(segs) = parse(&d) {
+                assert!(segs.len() <= d.len() * 4, "{d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stroke_covers_its_line_and_a_round_cap_beyond_it() {
+        let lines = flatten(&parse("M0 0 L10 0").unwrap(), |p| p, 0.1, &mut { usize::MAX }).unwrap();
+        let polys = stroke(&lines, 2.0, 0.05, &mut { usize::MAX }).unwrap();
+        // Every piece turns the same way, so they add up
+        assert!(polys.iter().all(|p| signed_area(p) > 0.0));
+        let xs: Vec<f32> = polys.iter().flatten().map(|p| p.x).collect();
+        let (lo, hi) = (xs.iter().cloned().fold(f32::MAX, f32::min), xs.iter().cloned().fold(f32::MIN, f32::max));
+        assert!((lo + 1.0).abs() < 0.01 && (hi - 11.0).abs() < 0.01, "{lo} {hi}");
+    }
+
+    #[test]
+    fn flattening_makes_no_more_points_than_its_budget() {
+        // Curves with handles far away each want the most pieces
+        let mut d = String::from("M0 0Q");
+        for _ in 0..1000 {
+            d.push_str("0 99999 0 0 ");
+        }
+        let segs = parse(&d).unwrap();
+        let mut budget = 5000;
+        assert_eq!(flatten(&segs, |p| p, 0.2, &mut budget), None, "more than it may make");
+        let mut budget = 1_000_000;
+        let made: usize = flatten(&segs, |p| p, 0.2, &mut budget).unwrap().iter().map(|l| l.points.len()).sum();
+        assert!(made <= 1_000_000 - budget, "{made} points, {} taken", 1_000_000 - budget);
+        assert!(1_000_000 - budget > 5000, "so the smaller budget was too small");
+    }
+
+    #[test]
+    fn a_stroke_fits_its_budget_with_fewer_sides_or_not_at_all() {
+        let lines = flatten(&parse("M0 0 L10 0 L10 10 L0 10").unwrap(), |p| p, 0.1, &mut { usize::MAX }).unwrap();
+        let count = |polys: &[Vec<Vec2>]| polys.iter().map(Vec::len).sum::<usize>();
+        // Wide enough for the most sides a circle has
+        let mut all = usize::MAX;
+        let round = stroke(&lines, 200.0, 0.01, &mut all).unwrap();
+        assert!(count(&round) <= usize::MAX - all);
+        let mut budget = 200;
+        let fewer = stroke(&lines, 200.0, 0.01, &mut budget).unwrap();
+        assert!(count(&fewer) <= 200 && count(&fewer) < count(&round), "{} of 200", count(&fewer));
+        let mut budget = 40;
+        assert_eq!(stroke(&lines, 200.0, 0.01, &mut budget), None, "not even eight sides a circle fit");
+        assert_eq!(budget, 40, "nothing taken");
+    }
+
+    #[test]
+    fn a_polygon_cut_to_a_box_stays_inside_it_and_keeps_what_was_in_it() {
+        let b = [0.0, 0.0, 10.0, 10.0];
+        // A triangle reaching far out on every side
+        let big = [vec2(-1e9, -1e9), vec2(1e9, -1e9), vec2(0.0, 1e9)];
+        let cut = clip_polygon(&big, b);
+        assert!(cut.iter().all(|p| (0.0..=10.0).contains(&p.x) && (0.0..=10.0).contains(&p.y)), "{cut:?}");
+        assert!((signed_area(&cut).abs() * 0.5 - 100.0).abs() < 1e-3, "it covered the whole box");
+        // Wholly inside: as it was; wholly outside: nothing
+        let small = [vec2(1.0, 1.0), vec2(2.0, 1.0), vec2(2.0, 2.0)];
+        assert_eq!(clip_polygon(&small, b), small.to_vec());
+        assert!(clip_polygon(&[vec2(20.0, 20.0), vec2(30.0, 20.0), vec2(30.0, 30.0)], b).is_empty());
+        // Wound either way, it keeps its turning
+        let rev: Vec<Vec2> = big.iter().rev().copied().collect();
+        assert!(signed_area(&clip_polygon(&rev, b)) * signed_area(&cut) < 0.0);
+    }
+}

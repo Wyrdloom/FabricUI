@@ -19,8 +19,26 @@ struct Uniforms {
 struct AtlasTexture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    of: AtlasKey,
+    /// The atlas's change number this texture has every change up to (`Atlas::changed_since`):
+    /// its own, so renderers sharing one `Fonts` (popups drawn apart, a window and an image of
+    /// it) each get every glyph, whichever prepares first.
+    seen: u64,
+}
+
+/// Which atlas a texture holds: its id, size and generation. Two atlases (of two `Fonts`) can
+/// have the same size and generation, so the id tells them apart.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct AtlasKey {
+    id: u64,
     size: u32,
     generation: u32,
+}
+
+impl AtlasKey {
+    fn of(atlas: &crate::text::Atlas) -> AtlasKey {
+        AtlasKey { id: atlas.id(), size: atlas.size(), generation: atlas.generation() }
+    }
 }
 
 /// Renders FabricUI frames. Create one per target format.
@@ -30,10 +48,16 @@ pub struct UiRenderer {
     globals: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
     atlas: Option<AtlasTexture>,
+    /// An empty 1 × 1 texture, bound for the atlas's commands while there is no atlas texture:
+    /// their solid shapes are still drawn, and their glyphs aren't.
+    blank: wgpu::BindGroup,
     textures: HashMap<u32, wgpu::BindGroup>,
     next_texture: u32,
     quads: wgpu::Buffer,
     quad_capacity: u64,
+    /// How many of the frame's quads are in `quads` (all of them, unless there were more than
+    /// the device's largest buffer holds).
+    quad_count: u32,
     cmds: Vec<DrawCmd>,
     /// Target size in pixels and pixels per point, for scissor rects.
     screen_px: [u32; 2],
@@ -137,16 +161,33 @@ impl UiRenderer {
         });
         let quad_capacity = 4096;
         let quads = Self::quad_buffer(device, quad_capacity);
+        let blank = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("FabricUI blank"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let blank = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FabricUI blank"),
+            layout: &texture_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&blank.create_view(&Default::default())) }],
+        });
         UiRenderer {
             pipeline,
             texture_layout,
             globals,
             uniforms,
             atlas: None,
+            blank,
             textures: HashMap::new(),
             next_texture: 1,
             quads,
             quad_capacity,
+            quad_count: 0,
             cmds: Vec::new(),
             screen_px: [1, 1],
             ppp: 1.0,
@@ -198,18 +239,21 @@ impl UiRenderer {
     }
 
     fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, out: &FrameOutput, screen_px: [u32; 2], ppp: f32) {
-        let needed = out.quads.len() as u64;
-        if needed > self.quad_capacity {
-            self.quad_capacity = needed.next_power_of_two();
+        let capacity = quad_capacity(self.quad_capacity, out.quads.len() as u64, device.limits().max_buffer_size);
+        if capacity != self.quad_capacity {
+            self.quad_capacity = capacity;
             self.quads = Self::quad_buffer(device, self.quad_capacity);
         }
-        if !out.quads.is_empty() {
-            queue.write_buffer(&self.quads, 0, bytemuck::cast_slice(&out.quads));
+        // (Quads past what the largest buffer holds aren't drawn: more than a screen shows)
+        let count = (out.quads.len() as u64).min(self.quad_capacity) as usize;
+        self.quad_count = count as u32;
+        if count > 0 {
+            queue.write_buffer(&self.quads, 0, bytemuck::cast_slice(&out.quads[..count]));
         }
         self.cmds = out.cmds.clone();
         self.screen_px = screen_px;
         self.ppp = ppp;
-        let atlas = self.atlas.as_ref().map(|a| a.size).unwrap_or(1) as f32;
+        let atlas = self.atlas.as_ref().map(|a| a.of.size).unwrap_or(1) as f32;
         let uniforms = Uniforms {
             screen: [screen_px[0] as f32 / ppp, screen_px[1] as f32 / ppp],
             atlas: [atlas, atlas],
@@ -221,12 +265,26 @@ impl UiRenderer {
     }
 
     /// Like `prepare`, for a renderer on another thread than the UI: applies atlas `updates`
-    /// (in order, from `Atlas::take_update`) instead of reading the fonts.
+    /// (in order) instead of reading the fonts. Ask for them with `Atlas::update_since` and what
+    /// this renderer holds (`atlas_held`), which gives a renderer made again, or one last given
+    /// another atlas, the atlas whole. An update of another atlas than this renderer's that isn't
+    /// whole can't make its texture whole, so it is left out and the texture dropped: the
+    /// frame's glyphs aren't drawn (its other shapes are) until the atlas comes whole.
     pub fn prepare_with_updates(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, updates: &[crate::text::AtlasUpdate], out: &FrameOutput, screen_px: [u32; 2], ppp: f32) {
         for u in updates {
-            let fits = self.atlas.as_ref().is_some_and(|a| a.size == u.size && a.generation == u.generation);
-            if !fits {
-                self.create_atlas(device, u.size, u.generation);
+            let key = AtlasKey { id: u.atlas, size: u.size, generation: u.generation };
+            match apply_update(self.atlas.as_ref().map(|a| (a.of, a.seen)), u) {
+                Apply::Drop => {
+                    self.atlas = None;
+                    continue;
+                }
+                Apply::Write { create, seen } => {
+                    if create {
+                        self.create_atlas(device, key);
+                    }
+                    let a = self.atlas.as_mut().unwrap();
+                    a.seen = seen;
+                }
             }
             let (w, h) = (u.region[2] - u.region[0], u.region[3] - u.region[1]);
             if w > 0 && h > 0 {
@@ -242,7 +300,18 @@ impl UiRenderer {
         self.prepare_frame(device, queue, out, screen_px, ppp);
     }
 
-    fn create_atlas(&mut self, device: &wgpu::Device, size: u32, generation: u32) {
+    /// What this renderer's atlas texture holds (None: none yet), for `Atlas::update_since`.
+    pub fn atlas_held(&self) -> Option<crate::text::AtlasHeld> {
+        self.atlas.as_ref().map(|a| crate::text::AtlasHeld { atlas: a.of.id, size: a.of.size, generation: a.of.generation, seen: a.seen })
+    }
+
+    /// Which atlas the texture holds, if there is one yet.
+    fn atlas_key(&self) -> Option<AtlasKey> {
+        self.atlas.as_ref().map(|a| a.of)
+    }
+
+    fn create_atlas(&mut self, device: &wgpu::Device, of: AtlasKey) {
+        let size = of.size;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("FabricUI glyph atlas"),
             size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
@@ -255,24 +324,20 @@ impl UiRenderer {
         });
         let view = texture.create_view(&Default::default());
         let bind_group = self.texture_bind_group(device, &view);
-        self.atlas = Some(AtlasTexture { texture, bind_group, size, generation });
+        self.atlas = Some(AtlasTexture { texture, bind_group, of, seen: 0 });
     }
 
     fn upload_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, fonts: &mut Fonts) {
         let atlas = fonts.atlas_mut();
-        let recreate = self.atlas.as_ref().is_none_or(|a| a.size != atlas.size() || a.generation != atlas.generation());
-        if recreate {
-            let size = atlas.size();
-            self.create_atlas(device, size, atlas.generation());
-            // Everything goes up
-            let _ = atlas.take_dirty();
-            let a = self.atlas.as_ref().unwrap();
-            Self::write_region(queue, &a.texture, atlas.pixels(), size, [0, 0, size, size]);
-            return;
+        let key = AtlasKey::of(atlas);
+        let (seen, region) = to_upload(self.atlas.as_ref().map(|a| (a.of, a.seen)), key, atlas);
+        if self.atlas_key() != Some(key) {
+            self.create_atlas(device, key);
         }
-        if let Some(d) = atlas.take_dirty() {
-            let a = self.atlas.as_ref().unwrap();
-            Self::write_region(queue, &a.texture, atlas.pixels(), atlas.size(), d);
+        let a = self.atlas.as_mut().unwrap();
+        a.seen = seen;
+        if let Some(r) = region {
+            Self::write_region(queue, &a.texture, atlas.pixels(), atlas.size(), r);
         }
     }
 
@@ -298,20 +363,72 @@ impl UiRenderer {
     /// from the size the frame was prepared for (the window was resized in between): drawing is
     /// clipped to whichever is smaller, since a scissor rect past the target is an error.
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, target_px: [u32; 2]) {
-        let Some(atlas) = &self.atlas else { return };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.globals, &[]);
         pass.set_vertex_buffer(0, self.quads.slice(..));
         let bounds = [self.screen_px[0].min(target_px[0]), self.screen_px[1].min(target_px[1])];
         for c in &self.cmds {
             let Some([x, y, w, h]) = scissor(c.clip, self.ppp, bounds) else { continue };
-            let bg = if c.texture == TextureId::FONT { Some(&atlas.bind_group) } else { self.textures.get(&c.texture.0) };
+            let bg = if c.texture == TextureId::FONT { Some(self.atlas.as_ref().map_or(&self.blank, |a| &a.bind_group)) } else { self.textures.get(&c.texture.0) };
             let Some(bg) = bg else { continue };
+            let Some(quads) = drawn(&c.quads, self.quad_count) else { continue };
             pass.set_bind_group(1, bg, &[]);
             pass.set_scissor_rect(x, y, w, h);
-            pass.draw(0..6, c.quads.clone());
+            pass.draw(0..6, quads);
         }
     }
+}
+
+/// What a texture holding `had` (the atlas it was made for, and the change number it has
+/// everything up to) uploads of `atlas`, whose key is `key`: the change number it then has, and
+/// the area to upload. Another atlas than the one uploaded (grown, emptied, or another `Fonts`'s)
+/// goes up whole; the same one, whatever changed since this texture last took it.
+fn to_upload(had: Option<(AtlasKey, u64)>, key: AtlasKey, atlas: &mut crate::text::Atlas) -> (u64, Option<[u32; 4]>) {
+    match had {
+        Some((of, seen)) if of == key => atlas.changed_since(seen),
+        _ => {
+            let (now, _) = atlas.changed_since(u64::MAX);
+            (now, Some([0, 0, key.size, key.size]))
+        }
+    }
+}
+
+/// What a renderer does with update `u` when its texture holds `had` (the atlas it was made for,
+/// and the change number it has everything up to).
+#[derive(Debug, PartialEq, Eq)]
+enum Apply {
+    /// Writes the update's area, into a new texture when `create`, and then has `seen`.
+    Write { create: bool, seen: u64 },
+    /// Drops the texture: the update is of another atlas and not whole.
+    Drop,
+}
+
+fn apply_update(had: Option<(AtlasKey, u64)>, u: &crate::text::AtlasUpdate) -> Apply {
+    let key = AtlasKey { id: u.atlas, size: u.size, generation: u.generation };
+    match had {
+        // Of the same atlas: it has what it had and this area. Only one that starts where the
+        // texture is up to moves it on: after a gap, it is behind still
+        Some((of, seen)) if of == key => Apply::Write { create: false, seen: if u.since <= seen || u.is_whole() { seen.max(u.seen) } else { seen } },
+        _ if u.is_whole() => Apply::Write { create: true, seen: u.seen },
+        _ => Apply::Drop,
+    }
+}
+
+/// How many quads the buffer holds for a frame of `needed`, from `current`: room for them all
+/// (the next power of two, so it seldom grows), but never past `max_bytes`, the most a buffer on
+/// the device may be.
+fn quad_capacity(current: u64, needed: u64, max_bytes: u64) -> u64 {
+    let most = (max_bytes / std::mem::size_of::<Quad>() as u64).max(1);
+    if needed <= current {
+        return current.min(most);
+    }
+    needed.checked_next_power_of_two().unwrap_or(u64::MAX).min(most)
+}
+
+/// The part of a command's `quads` that's in the buffer, which holds `count`.
+fn drawn(quads: &std::ops::Range<u32>, count: u32) -> Option<std::ops::Range<u32>> {
+    let r = quads.start.min(count)..quads.end.min(count);
+    (!r.is_empty()).then_some(r)
 }
 
 /// The scissor rect (x, y, width, height in pixels) for a clip rect in UI points, kept inside a
@@ -340,5 +457,70 @@ mod tests {
         // Pixels per point scale the clip
         let half = Rect::from_min_size(crate::vec2(10.0, 10.0), crate::vec2(20.0, 20.0));
         assert_eq!(scissor(half, 2.0, [400, 400]), Some([20, 20, 40, 40]));
+    }
+
+    #[test]
+    fn the_quad_buffer_grows_to_fit_but_never_past_the_devices_largest() {
+        let quad = std::mem::size_of::<Quad>() as u64;
+        let max = 256 << 20;
+        assert_eq!(quad_capacity(4096, 100, max), 4096, "room enough already");
+        assert_eq!(quad_capacity(4096, 5000, max), 8192);
+        // More than the largest buffer holds (4.3 million glyphs): as many as it does
+        assert_eq!(quad_capacity(4096, 4_300_001, max), max / quad);
+        assert!(quad_capacity(4096, 4_300_001, max) * quad <= max);
+        assert_eq!(quad_capacity(4096, u64::MAX, max), max / quad);
+        // A device whose largest is smaller than the starting buffer
+        assert_eq!(quad_capacity(4096, 10, 1024 * quad), 1024);
+    }
+
+    #[test]
+    fn renderers_sharing_one_fonts_each_upload_what_changed_since_their_own_last_upload() {
+        let mut fonts = Fonts::new();
+        let key = AtlasKey::of(fonts.atlas());
+        let size = key.size;
+        // Two new textures take the atlas whole
+        let (a_seen, a_area) = to_upload(None, key, fonts.atlas_mut());
+        let (b_seen, b_area) = to_upload(None, key, fonts.atlas_mut());
+        assert_eq!((a_area, b_area), (Some([0, 0, size, size]), Some([0, 0, size, size])));
+        assert_eq!(to_upload(Some((key, a_seen)), key, fonts.atlas_mut()).1, None, "nothing new");
+        // A glyph is added; the first renderer uploads it, then the second still does
+        let icon = fonts.add_image(5, 3, &[255; 5 * 3 * 4]).unwrap();
+        let (a_seen, area) = to_upload(Some((key, a_seen)), key, fonts.atlas_mut());
+        assert_eq!(area, Some(icon));
+        let (_, area) = to_upload(Some((key, b_seen)), key, fonts.atlas_mut());
+        assert_eq!(area, Some(icon), "the first renderer's upload doesn't take it from the second");
+        assert_eq!(to_upload(Some((key, a_seen)), key, fonts.atlas_mut()).1, None);
+        // A texture of another atlas (another `Fonts`'s) takes this one whole
+        let other = AtlasKey::of(Fonts::new().atlas());
+        assert_eq!(to_upload(Some((other, a_seen)), key, fonts.atlas_mut()).1, Some([0, 0, size, size]));
+    }
+
+    #[test]
+    fn only_the_quads_in_the_buffer_are_drawn() {
+        assert_eq!(drawn(&(10..20), 100), Some(10..20));
+        assert_eq!(drawn(&(90..120), 100), Some(90..100));
+        assert_eq!(drawn(&(100..120), 100), None);
+        assert_eq!(drawn(&(5..5), 100), None);
+    }
+
+    #[test]
+    fn an_update_for_another_atlas_is_applied_only_whole() {
+        let mut fonts = Fonts::new();
+        let whole = fonts.atlas_mut().update_since(None).unwrap();
+        let key = AtlasKey { id: whole.atlas, size: whole.size, generation: whole.generation };
+        // A new texture takes the atlas whole, and nothing less
+        assert_eq!(apply_update(None, &whole), Apply::Write { create: true, seen: whole.seen });
+        fonts.add_image(5, 3, &[255; 5 * 3 * 4]).unwrap();
+        let glyph = fonts.atlas_mut().update_since(Some(whole.held())).unwrap();
+        assert_eq!(apply_update(None, &glyph), Apply::Drop, "a part of an atlas it has none of");
+        // The same atlas: its area, and then it has that
+        assert_eq!(apply_update(Some((key, whole.seen)), &glyph), Apply::Write { create: false, seen: glyph.seen });
+        // A texture behind what the update starts from writes it, but is still behind
+        assert_eq!(apply_update(Some((key, 0)), &glyph), Apply::Write { create: false, seen: 0 });
+        // A texture of another `Fonts`'s atlas: dropped, not drawn from with these places
+        let other = Fonts::new().atlas_mut().update_since(None).unwrap();
+        let theirs = AtlasKey { id: other.atlas, size: other.size, generation: other.generation };
+        assert_eq!(apply_update(Some((theirs, other.seen)), &glyph), Apply::Drop);
+        assert_eq!(apply_update(Some((theirs, other.seen)), &whole), Apply::Write { create: true, seen: whole.seen });
     }
 }

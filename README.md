@@ -35,6 +35,8 @@ renderer.paint(&mut render_pass, target_size_px);
   SIL Open Font License). Text is shaped (kerning, ligatures, marks), and a character Noto Sans
   lacks comes from another font added with `Fonts::add_font`.
 - The `winit` feature (on by default) fills `UiInput` from winit window events.
+- Every widget is in an accessibility tree (for screen readers, with the `accesskit` features)
+  that `Harness` also finds widgets in, to test a UI headless as a user would use it.
 
 ## Features
 
@@ -49,6 +51,10 @@ adds itself.
 | `color-emoji` | Emoji in colour (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji) |
 | `system-fonts` | The system's fonts fill in characters the loaded fonts lack (CJK, symbols, emoji), read the first time one is needed; `Fonts::set_system_fonts(false)` turns them off |
 | `intl` | All four above |
+| `png`, `jpeg`, `gif`, `webp` | Decoding that image format (`fabric_ui::images`), each by a crate of our own; `images` is all four |
+| `themes` | Task Proxy's 48 themes (`Theme::named`, `themes::ALL`) |
+| `accesskit` | The accessibility tree as AccessKit's (`AccessTree::to_accesskit`) |
+| `accesskit-winit` | Screen readers on a winit window, through AccessKit's adapter (`winit_input::AccessKitWinit`) |
 
 ## Crates
 
@@ -58,11 +64,15 @@ Fabric UI is made of crates in this repository, each in its own folder:
 |---|---|
 | `fabric_geom` | Points, rectangles and colours |
 | `fabric_png` | PNG decoding with its own DEFLATE, for colour emoji |
+| `fabric_jpeg` | JPEG decoding: baseline and progressive |
+| `fabric_gif` | GIF decoding, with its own LZW and every frame of an animation |
+| `fabric_webp` | WebP decoding: lossy, lossless, alpha and animation |
 | `fabric_unicode` | Unicode character data, generated from the Unicode Character Database |
 | `fabric_font` | Font reading (TrueType, CFF, collections) and glyph rasterizing |
 | `fabric_shape` | OpenType GSUB and GPOS shaping |
 | `fabric_bidi` | The Unicode Bidirectional Algorithm, checked against Unicode's own test cases |
-| `fabric_text` | Fonts with fallback, text layout and the glyph atlas |
+| `fabric_text` | Fonts with fallback, rich text layout and the glyph atlas |
+| `fabric_gtk` | Fabric UI in a GTK window on Linux (depends on `gtk`; no other crate depends on it) |
 
 ## Using it
 
@@ -100,9 +110,11 @@ Every crate here is licensed under either of, at your option:
 - the MIT License (`LICENSE-MIT`)
 - the Apache License, Version 2.0 (`LICENSE-APACHE`)
 
-Two hold others' work under their own licences as well: `fabric_text` bundles Noto Sans (SIL Open
-Font License 1.1, `FabricText/fonts/OFL-1.1.txt`), and `fabric_unicode`'s tables are made from the
-Unicode Character Database (Unicode License v3, `FabricUnicode/LICENSE-UNICODE`).
+Some hold others' work under their own licences as well: `fabric_text` bundles Noto Sans (SIL Open
+Font License 1.1, `FabricText/fonts/OFL-1.1.txt`); `fabric_ui`, `fabric_text`, `fabric_font` and
+`fabric_shape` ship test fonts under the same licence (`OFL-1.1.txt` beside them); and
+`fabric_unicode`'s and `fabric_bidi`'s tables are made from the Unicode Character Database (Unicode
+License v3, their `LICENSE-UNICODE`).
 
 Unless you say otherwise, any contribution you submit for inclusion in this work, as defined in the
 Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.

@@ -113,6 +113,8 @@ const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 1
 const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
 fn fixed() -> (Huffman, Huffman) {
+    #[cfg(test)]
+    tests::FIXED_BUILT.with(|built| built.set(built.get() + 1));
     let mut lengths = [0u8; 288];
     lengths[..144].fill(8);
     lengths[144..256].fill(9);
@@ -161,8 +163,32 @@ fn dynamic(bits: &mut Bits) -> Result<(Huffman, Huffman), InflateError> {
 
 /// Inflates raw DEFLATE data, giving up past `limit` bytes of output.
 pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> {
+    let mut out = Vec::new();
+    inflate_into(data, &mut out, limit, false)?;
+    Ok(out)
+}
+
+/// Makes room in `out` for `n` more bytes, never holding more than `limit` (doubling as it grows,
+/// but never past the limit, so the output takes no more than the limit says).
+fn reserve(out: &mut Vec<u8>, n: usize, limit: usize) {
+    if out.capacity() - out.len() < n {
+        let want = out.capacity().saturating_mul(2).max(out.len() + n).max(1024).min(limit);
+        out.reserve_exact(want - out.len());
+    }
+}
+
+/// Inflates raw DEFLATE data onto the end of `out`, which must start empty (back references
+/// reach back to its start), making no more than `limit` bytes of output: with `stop`, it stops
+/// there, reading nothing more, and otherwise gives up when the data makes more. Room the caller
+/// already made in `out` is used before it grows.
+pub(crate) fn inflate_into(data: &[u8], out: &mut Vec<u8>, limit: usize, stop: bool) -> Result<(), InflateError> {
+    debug_assert!(out.is_empty());
+    if stop && limit == 0 {
+        return Ok(());
+    }
     let mut bits = Bits::new(data);
-    let mut out: Vec<u8> = Vec::new();
+    // The fixed codes are made once, however many blocks use them: a fixed block can be ten bits
+    let mut fixed_codes = None;
     loop {
         let last = bits.take(1)? == 1;
         match bits.take(2)? {
@@ -175,22 +201,36 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> {
                 }
                 // The bit buffer is empty after aligning and two 16-bit reads.
                 let start = bits.at;
-                let block = data.get(start..start + len).ok_or(InflateError::Truncated)?;
-                if out.len() + len > limit {
+                let fits = len.min(limit - out.len());
+                if fits < len && !stop {
+                    data.get(start..start + len).ok_or(InflateError::Truncated)?;
                     return Err(InflateError::TooLarge);
                 }
+                let block = data.get(start..start + fits).ok_or(InflateError::Truncated)?;
+                reserve(out, fits, limit);
                 out.extend_from_slice(block);
                 bits.at += len;
             }
             kind @ (1 | 2) => {
-                let (lit, dist) = if kind == 1 { fixed() } else { dynamic(&mut bits)? };
+                let dynamic_codes;
+                let (lit, dist) = if kind == 1 {
+                    let (lit, dist) = fixed_codes.get_or_insert_with(fixed);
+                    (&*lit, &*dist)
+                } else {
+                    dynamic_codes = dynamic(&mut bits)?;
+                    (&dynamic_codes.0, &dynamic_codes.1)
+                };
                 loop {
                     let symbol = lit.decode(&mut bits)?;
                     if symbol < 256 {
                         if out.len() >= limit {
                             return Err(InflateError::TooLarge);
                         }
+                        reserve(out, 1, limit);
                         out.push(symbol as u8);
+                        if stop && out.len() == limit {
+                            return Ok(());
+                        }
                     } else if symbol == 256 {
                         break;
                     } else {
@@ -207,26 +247,40 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> {
                         if back > out.len() {
                             return Err(InflateError::Invalid("distance before the start"));
                         }
-                        if out.len() + len > limit {
+                        let fits = len.min(limit - out.len());
+                        if fits < len && !stop {
                             return Err(InflateError::TooLarge);
                         }
+                        reserve(out, fits, limit);
                         let from = out.len() - back;
-                        for k in 0..len {
+                        for k in 0..fits {
                             out.push(out[from + k]);
+                        }
+                        if stop && out.len() == limit {
+                            return Ok(());
                         }
                     }
                 }
             }
             _ => return Err(InflateError::Invalid("block type 3")),
         }
+        if stop && out.len() == limit {
+            return Ok(());
+        }
         if last {
-            return Ok(out);
+            return Ok(());
         }
     }
 }
 
 /// Inflates zlib data (a two-byte header, DEFLATE, then a checksum, which isn't checked).
 pub fn inflate_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> {
+    zlib_header(data)?;
+    inflate(&data[2..], limit)
+}
+
+/// Checks the two-byte zlib header.
+fn zlib_header(data: &[u8]) -> Result<(), InflateError> {
     if data.len() < 2 {
         return Err(InflateError::Truncated);
     }
@@ -237,7 +291,14 @@ pub fn inflate_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> 
     if flg & 0x20 != 0 {
         return Err(InflateError::Invalid("zlib preset dictionary"));
     }
-    inflate(&data[2..], limit)
+    Ok(())
+}
+
+/// [`inflate_zlib`] onto the end of `out`, as [`inflate_into`], stopping once `limit` bytes are made: a
+/// PNG's data that makes more than its rows need shows, as libpng and browsers show it.
+pub(crate) fn inflate_zlib_into(data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), InflateError> {
+    zlib_header(data)?;
+    inflate_into(&data[2..], out, limit, true)
 }
 
 #[cfg(test)]
@@ -264,6 +325,66 @@ mod tests {
         let data = include_bytes!("../tests/dynamic.zlib");
         let expected: Vec<u8> = (0..4000u32).map(|i| b"the quick brown fox jumps over the lazy dog "[(i as usize * 7) % 44]).collect();
         assert_eq!(inflate_zlib(data, 1 << 20).unwrap(), expected);
+    }
+
+    thread_local! {
+        /// How many times the fixed codes were made, on this test's thread.
+        pub(super) static FIXED_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn fixed_codes_are_made_once_however_many_blocks_use_them() {
+        // 1,000 empty fixed blocks (each 3 bits of header and a 7-bit end of block, all zeros),
+        // then a final stored block of "ok"
+        let mut data = vec![0u8; 1250];
+        data.extend([0x01, 0x02, 0x00, 0xfd, 0xff, b'o', b'k']);
+        for k in 0..1000 {
+            // The block type 1 is the bits after each block's first (0, not the last)
+            let bit = k * 10 + 1;
+            data[bit / 8] |= 1 << (bit % 8);
+        }
+        FIXED_BUILT.with(|built| built.set(0));
+        assert_eq!(inflate(&data, 100).unwrap(), b"ok");
+        assert_eq!(FIXED_BUILT.with(|built| built.get()), 1);
+    }
+
+    #[test]
+    fn output_never_holds_more_than_the_limit() {
+        // 23 bytes inflated, with room for no more than the 23 of the limit
+        let mut out = Vec::new();
+        inflate_zlib_into(&HELLO, &mut out, 23).unwrap();
+        assert_eq!(out, b"hello hello hello hello");
+        assert!(out.capacity() <= 23, "{} bytes held", out.capacity());
+    }
+
+    #[test]
+    fn inflating_onto_rows_stops_once_they_are_made() {
+        // The 23 bytes of HELLO, but room for 11: the rest isn't made, nor the data after it read
+        for limit in [1, 11, 23] {
+            let mut out = Vec::new();
+            inflate_zlib_into(&HELLO, &mut out, limit).unwrap();
+            assert_eq!(out, &b"hello hello hello hello"[..limit]);
+            assert!(out.capacity() <= limit, "{} bytes held", out.capacity());
+        }
+        let mut out = Vec::new();
+        inflate_zlib_into(&HELLO[..9], &mut out, 6).unwrap();
+        assert_eq!(out, b"hello ");
+        // Stored blocks, a second one past the limit and one cut off after it
+        let stored = [0x78, 0x01, 0, 3, 0, 0xfc, 0xff, b'a', b'b', b'c', 1, 3, 0, 0xfc, 0xff, b'd', b'e', b'f'];
+        for (data, limit, made) in [(&stored[..], 4, &b"abcd"[..]), (&stored[..16], 4, b"abcd"), (&stored[..], 3, b"abc"), (&stored[..12], 3, b"abc")] {
+            let mut out = Vec::new();
+            inflate_zlib_into(data, &mut out, limit).unwrap();
+            assert_eq!(out, made);
+        }
+        // Less than the limit is what the data makes, and data cut off before the limit is cut off
+        let mut out = Vec::new();
+        inflate_zlib_into(&stored, &mut out, 7).unwrap();
+        assert_eq!(out, b"abcdef");
+        let mut out = Vec::new();
+        assert_eq!(inflate_zlib_into(&stored[..16], &mut out, 6), Err(InflateError::Truncated));
+        // Inflating on its own still refuses more than the limit
+        assert_eq!(inflate_zlib(&stored, 4), Err(InflateError::TooLarge));
+        assert_eq!(inflate_zlib(&stored[..16], 4), Err(InflateError::Truncated));
     }
 
     #[test]

@@ -1,0 +1,616 @@
+//! Drawing frames without a window: into a texture that is read back as an image in memory, for
+//! a toolkit that shows images itself (GTK, through cairo), for recording a UI frame by frame, and
+//! for pictures of it.
+//!
+//! ```ignore
+//! let mut image = OffscreenRenderer::headless([800, 600], ImageFormat::Rgba8)?;
+//! let out = ctx.run(input, screen, |ui| { ui.button("Save"); });
+//! let pixels = image.render(&mut ctx.fonts, &out, ctx.pixels_per_point(), Color::BLACK)?;
+//! ```
+
+use crate::context::FrameOutput;
+use crate::geom::Color;
+use crate::render::UiRenderer;
+use crate::text::Fonts;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, Wake, Waker};
+
+/// How an image's pixels are laid out: four bytes each, rows top to bottom, no padding between
+/// rows. Either way colours are in sRGB, as the theme's colours are, and premultiplied by alpha
+/// (as cairo wants them). Over an opaque clear colour every pixel is opaque, so that makes no
+/// difference; for straight alpha over a transparent one, divide the colours by alpha.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// Red, green, blue, alpha: for image files and video encoders.
+    Rgba8,
+    /// Blue, green, red, alpha: cairo's `ARGB32` (and Windows' DIBs) on little-endian machines,
+    /// which is every machine wgpu runs on.
+    Bgra8,
+}
+
+impl ImageFormat {
+    /// The texture format drawn into. sRGB, so blending and edges look as they do in a window.
+    pub fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            ImageFormat::Rgba8 => wgpu::TextureFormat::Rgba8UnormSrgb,
+            ImageFormat::Bgra8 => wgpu::TextureFormat::Bgra8UnormSrgb,
+        }
+    }
+}
+
+/// Why drawing without a window failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OffscreenError {
+    /// No GPU adapter (no GPU, or no driver wgpu can use): there is nothing to draw with.
+    NoAdapter(String),
+    /// The adapter wouldn't give a device.
+    NoDevice(String),
+    /// The GPU didn't finish the frame (the device was lost, say).
+    Poll(String),
+    /// The image couldn't be read back.
+    Readback,
+    /// The image is larger than the device can draw or read back: `size` pixels, where its
+    /// textures go up to `max_side` pixels a side and its buffers to `max_buffer` bytes.
+    TooLarge { size: [u32; 2], max_side: u32, max_buffer: u64 },
+}
+
+impl std::fmt::Display for OffscreenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OffscreenError::NoAdapter(e) => write!(f, "no GPU adapter: {e}"),
+            OffscreenError::NoDevice(e) => write!(f, "no GPU device: {e}"),
+            OffscreenError::Poll(e) => write!(f, "the GPU didn't finish the frame: {e}"),
+            OffscreenError::Readback => write!(f, "the frame couldn't be read back from the GPU"),
+            OffscreenError::TooLarge { size: [w, h], max_side, max_buffer } => {
+                write!(f, "a {w} × {h} image is larger than the GPU draws ({max_side} pixels a side, {max_buffer} bytes to read back)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OffscreenError {}
+
+/// One frame to draw: its output and the fonts it was laid out with (whose glyph atlas it uses).
+pub struct Layer<'a> {
+    pub fonts: &'a mut Fonts,
+    pub output: &'a FrameOutput,
+}
+
+impl<'a> Layer<'a> {
+    pub fn new(fonts: &'a mut Fonts, output: &'a FrameOutput) -> Layer<'a> {
+        Layer { fonts, output }
+    }
+}
+
+/// The texture drawn into and the buffer it's copied to, kept between frames of one size.
+struct Target {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+}
+
+/// Draws frames into an image in memory. The texture and buffers are made once and kept while
+/// the size stays the same, so a frame costs a draw and a copy (about 2 ms for a window's worth
+/// of UI).
+pub struct OffscreenRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: ImageFormat,
+    size: [u32; 2],
+    /// One per layer, since each holds its frame's quads and its fonts' atlas.
+    renderers: Vec<UiRenderer>,
+    target: Option<Target>,
+    pixels: Vec<u8>,
+}
+
+impl OffscreenRenderer {
+    /// A renderer drawing images `size_px` pixels in size with an app's own device.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, size_px: [u32; 2], format: ImageFormat) -> OffscreenRenderer {
+        OffscreenRenderer { device: device.clone(), queue: queue.clone(), format, size: clamp_size(size_px), renderers: Vec::new(), target: None, pixels: Vec::new() }
+    }
+
+    /// A renderer with a device of its own, for a program with no window (pictures, recordings,
+    /// tests). Fails where there is no GPU adapter.
+    pub fn headless(size_px: [u32; 2], format: ImageFormat) -> Result<OffscreenRenderer, OffscreenError> {
+        let (device, queue) = headless_device()?;
+        Ok(OffscreenRenderer::new(&device, &queue, size_px, format))
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn format(&self) -> ImageFormat {
+        self.format
+    }
+
+    /// The image's size in pixels.
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Sets the image's size in pixels (each at least 1). The texture is made again on the next
+    /// frame only when the size changed, so this can be called every frame.
+    pub fn set_size(&mut self, size_px: [u32; 2]) {
+        let size = clamp_size(size_px);
+        if size != self.size {
+            self.size = size;
+            self.target = None;
+        }
+    }
+
+    /// The renderer for layer `i` (0 for `render`), to register textures for `ui.image` with.
+    pub fn renderer(&mut self, i: usize) -> &mut UiRenderer {
+        while self.renderers.len() <= i {
+            self.renderers.push(UiRenderer::new(&self.device, self.format.texture_format()));
+        }
+        &mut self.renderers[i]
+    }
+
+    /// Draws a frame laid out at `ppp` pixels per point over `clear`, and returns the image (see
+    /// `ImageFormat`): `size()` pixels, rows `4 * width` bytes apart. It blocks until the GPU is done.
+    /// A size larger than the device allows is `OffscreenError::TooLarge`, with nothing made.
+    pub fn render(&mut self, fonts: &mut Fonts, output: &FrameOutput, ppp: f32, clear: Color) -> Result<&[u8], OffscreenError> {
+        self.render_layers(&mut [Layer::new(fonts, output)], ppp, clear)
+    }
+
+    /// Like `render`, for several frames drawn one over the other in order (a UI, then a pointer
+    /// drawn by a context of its own over it).
+    pub fn render_layers(&mut self, layers: &mut [Layer<'_>], ppp: f32, clear: Color) -> Result<&[u8], OffscreenError> {
+        let size = self.size;
+        let limits = self.device.limits();
+        target_layout(size, limits.max_texture_dimension_2d, limits.max_buffer_size)?;
+        if !layers.is_empty() {
+            self.renderer(layers.len() - 1);
+        }
+        for (layer, renderer) in layers.iter_mut().zip(self.renderers.iter_mut()) {
+            renderer.prepare(&self.device, &self.queue, layer.fonts, layer.output, size, ppp);
+        }
+        self.paint(layers.len(), clear)
+    }
+
+    /// Draws the first `count` renderers' prepared frames over `clear`, and returns the image.
+    fn paint(&mut self, count: usize, clear: Color) -> Result<&[u8], OffscreenError> {
+        let size = self.size;
+        let limits = self.device.limits();
+        let (stride, buffer_size) = target_layout(size, limits.max_texture_dimension_2d, limits.max_buffer_size)?;
+        let target = self.target.get_or_insert_with(|| make_target(&self.device, size, stride, buffer_size, self.format.texture_format()));
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("FabricUI offscreen"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear_color(clear)), store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                ..Default::default()
+            });
+            for renderer in &self.renderers[..count] {
+                renderer.paint(&mut pass, size);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &target.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &target.buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(size[1]) } },
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        let mapped = Arc::new(AtomicBool::new(false));
+        target.buffer.slice(..).map_async(wgpu::MapMode::Read, {
+            let mapped = mapped.clone();
+            move |result| mapped.store(result.is_ok(), Ordering::Release)
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| OffscreenError::Poll(e.to_string()))?;
+        if !mapped.load(Ordering::Acquire) {
+            // A failed map still leaves the buffer to unmap before it's used again
+            target.buffer.unmap();
+            return Err(OffscreenError::Readback);
+        }
+        {
+            let data = target.buffer.slice(..).get_mapped_range();
+            unpad_rows(&data, stride as usize, size[0] as usize * 4, size[1] as usize, &mut self.pixels);
+        }
+        target.buffer.unmap();
+        if clear.0[3] < 1.0 {
+            premultiply_in_srgb(&mut self.pixels);
+        }
+        Ok(&self.pixels)
+    }
+}
+
+/// A device and queue on the default adapter, made without a window or an async runtime.
+pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue), OffscreenError> {
+    let instance = wgpu::Instance::default();
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| OffscreenError::NoAdapter(e.to_string()))?;
+    block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("FabricUI offscreen"), ..Default::default() })).map_err(|e| OffscreenError::NoDevice(e.to_string()))
+}
+
+/// A texture can't be 0 pixels in either direction.
+fn clamp_size(size: [u32; 2]) -> [u32; 2] {
+    [size[0].max(1), size[1].max(1)]
+}
+
+/// The bytes between rows in a buffer a texture is copied to: wgpu wants a multiple of 256. None
+/// when that doesn't fit a u32, as wgpu takes it.
+fn padded_stride(width: u32) -> Option<u32> {
+    width.checked_mul(4)?.checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+/// The readback buffer's stride and size for an image `size` pixels in size, or `TooLarge` when
+/// a side is past `max_side` (the device's largest 2D texture) or the buffer past `max_buffer`
+/// bytes, before anything is made: wgpu stops the program for a texture or buffer too large.
+fn target_layout(size: [u32; 2], max_side: u32, max_buffer: u64) -> Result<(u32, u64), OffscreenError> {
+    let too_large = OffscreenError::TooLarge { size, max_side, max_buffer };
+    if size[0] > max_side || size[1] > max_side {
+        return Err(too_large);
+    }
+    let stride = padded_stride(size[0]).ok_or(too_large.clone())?;
+    // The pixels unpadded are kept in memory too, so they must fit a usize
+    let bytes = (stride as u64).checked_mul(size[1] as u64).filter(|&b| b <= max_buffer && usize::try_from(b).is_ok()).ok_or(too_large)?;
+    Ok((stride, bytes))
+}
+
+/// Copies `rows` rows of `row_bytes` each, `stride` apart in `from`, into `to` with no gaps.
+fn unpad_rows(from: &[u8], stride: usize, row_bytes: usize, rows: usize, to: &mut Vec<u8>) {
+    to.clear();
+    to.reserve(row_bytes * rows);
+    for y in 0..rows {
+        to.extend_from_slice(&from[y * stride..y * stride + row_bytes]);
+    }
+}
+
+/// The clear colour as the render pass wants it for an sRGB texture: in linear light, and
+/// premultiplied, so the image comes out premultiplied as `ImageFormat` says.
+fn clear_color(c: Color) -> wgpu::Color {
+    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let [r, g, b, a] = c.0;
+    let a = a.clamp(0.0, 1.0) as f64;
+    wgpu::Color { r: linear(r) as f64 * a, g: linear(g) as f64 * a, b: linear(b) as f64 * a, a }
+}
+
+/// Blending into an sRGB texture premultiplies in linear light, so a partly transparent pixel's
+/// colour comes out as `srgb(linear(c) * a)`, brighter than the `c * a` cairo takes it for. This
+/// turns those pixels into the second (opaque and fully transparent ones are the same either way).
+fn premultiply_in_srgb(pixels: &mut [u8]) {
+    static TO_LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let to_linear = TO_LINEAR.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let v = i as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        })
+    });
+    let to_srgb = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    // Alpha is the fourth byte in both formats
+    for p in pixels.as_chunks_mut::<4>().0 {
+        let a = p[3];
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        for c in &mut p[..3] {
+            let straight = (to_linear[*c as usize] / af).min(1.0);
+            *c = ((to_srgb(straight) * af * 255.0).round() as u8).min(a);
+        }
+    }
+}
+
+fn make_target(device: &wgpu::Device, size: [u32; 2], stride: u32, buffer_size: u64, format: wgpu::TextureFormat) -> Target {
+    debug_assert_eq!(Some(stride as u64 * size[1] as u64), Some(buffer_size));
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("FabricUI offscreen"),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("FabricUI readback"),
+        size: buffer_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    Target { texture, view, buffer }
+}
+
+/// Wakes the thread waiting in `block_on`.
+struct ThreadWaker(std::thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Runs a future to its end on this thread. wgpu's native futures are ready at once or soon, so
+/// a parked thread is all the runtime they need (and saves a dependency for it).
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
+            return v;
+        }
+        // A wake before this park makes it return at once, so none is missed
+        std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::Context;
+    use crate::geom::{Rect, vec2};
+    use crate::input::UiInput;
+
+    #[test]
+    fn rows_are_padded_to_what_wgpu_copies_and_unpadded_after() {
+        assert_eq!(padded_stride(1), Some(256));
+        assert_eq!(padded_stride(64), Some(256));
+        assert_eq!(padded_stride(65), Some(512));
+        // Two rows of one pixel each, 256 bytes apart
+        let mut from = vec![0u8; 512];
+        from[..4].copy_from_slice(&[1, 2, 3, 4]);
+        from[256..260].copy_from_slice(&[5, 6, 7, 8]);
+        let mut to = Vec::new();
+        unpad_rows(&from, 256, 4, 2, &mut to);
+        assert_eq!(to, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn the_clear_colour_is_premultiplied_in_linear_light() {
+        let c = clear_color(Color::rgba(1.0, 0.0, 0.0, 0.5));
+        assert_eq!((c.r, c.g, c.a), (0.5, 0.0, 0.5));
+        assert_eq!(clear_color(Color::BLACK), wgpu::Color::BLACK);
+        assert_eq!(clear_color(Color::TRANSPARENT), wgpu::Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn partly_transparent_pixels_are_premultiplied_in_srgb() {
+        // White at half alpha, as an sRGB texture stores it, then white as cairo wants it
+        let mut p = vec![188, 188, 188, 128, 0, 0, 0, 0, 10, 20, 30, 255];
+        premultiply_in_srgb(&mut p);
+        assert_eq!(p, vec![128, 128, 128, 128, 0, 0, 0, 0, 10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn an_image_larger_than_the_device_allows_is_refused_before_anything_is_made() {
+        let too_large = |size| OffscreenError::TooLarge { size, max_side: 8192, max_buffer: 256 << 20 };
+        assert_eq!(target_layout([100, 60], 8192, 256 << 20), Ok((512, 512 * 60)));
+        assert_eq!(target_layout([8192, 8192], 8192, 256 << 20), Ok((32_768, 32_768 * 8192)));
+        assert_eq!(target_layout([8193, 1], 8192, 256 << 20), Err(too_large([8193, 1])), "a side past the device's");
+        assert_eq!(target_layout([1, 8193], 8192, 256 << 20), Err(too_large([1, 8193])));
+        // Sides the texture takes, but whose readback is past the buffer limit
+        assert_eq!(target_layout([8192, 8192], 8192, 64 << 20), Err(OffscreenError::TooLarge { size: [8192, 8192], max_side: 8192, max_buffer: 64 << 20 }));
+        // A stride that would overflow u32
+        assert_eq!(padded_stride(u32::MAX), None);
+        assert_eq!(padded_stride(u32::MAX / 4 - 10), None, "rounding up to 256 overflows");
+        let any = OffscreenError::TooLarge { size: [u32::MAX, u32::MAX], max_side: u32::MAX, max_buffer: u64::MAX };
+        assert_eq!(target_layout([u32::MAX, u32::MAX], u32::MAX, u64::MAX), Err(any));
+    }
+
+    #[test]
+    fn rendering_larger_than_the_device_allows_is_an_error() {
+        let Some(mut image) = renderer([40, 40], ImageFormat::Rgba8) else { return };
+        let side = image.device().limits().max_texture_dimension_2d;
+        let mut ctx = Context::new();
+        let out = frame(&mut ctx, [40.0, 40.0]);
+        image.set_size([side + 1, 1]);
+        assert!(matches!(image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK), Err(OffscreenError::TooLarge { .. })));
+        // And it still draws once the size is one it can
+        image.set_size([40, 40]);
+        assert_eq!(image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).map(|p| p.len()), Ok(40 * 40 * 4));
+    }
+
+    #[test]
+    fn sizes_are_at_least_a_pixel() {
+        assert_eq!(clamp_size([0, 30]), [1, 30]);
+    }
+
+    #[test]
+    fn a_future_runs_to_its_end_even_when_it_waits() {
+        // A future that is pending once, waking itself from another thread
+        let mut waited = false;
+        let v = block_on(std::future::poll_fn(|cx| {
+            if waited {
+                return Poll::Ready(7);
+            }
+            waited = true;
+            let waker = cx.waker().clone();
+            std::thread::spawn(move || waker.wake());
+            Poll::Pending
+        }));
+        assert_eq!(v, 7);
+    }
+
+    /// A headless renderer, or None (with a note) on a machine with no GPU adapter.
+    fn renderer(size: [u32; 2], format: ImageFormat) -> Option<OffscreenRenderer> {
+        match OffscreenRenderer::headless(size, format) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                println!("skipped: {e}");
+                None
+            }
+        }
+    }
+
+    fn frame(ctx: &mut Context, size: [f32; 2]) -> FrameOutput {
+        ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(size[0], size[1])), |ui| {
+            ui.button("Save");
+        })
+    }
+
+    #[test]
+    fn a_frame_is_drawn_into_an_image_of_its_size() {
+        let Some(mut image) = renderer([120, 60], ImageFormat::Rgba8) else { return };
+        let mut ctx = Context::new();
+        let out = frame(&mut ctx, [120.0, 60.0]);
+        let clear = [0u8, 0, 0, 255];
+        let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+        assert_eq!(pixels.len(), 120 * 60 * 4);
+        assert!(pixels.chunks(4).all(|p| p[3] == 255), "an opaque clear leaves every pixel opaque");
+        assert!(pixels.chunks(4).any(|p| p != clear), "the button was drawn");
+    }
+
+    #[test]
+    fn a_new_size_gives_an_image_of_that_size() {
+        let Some(mut image) = renderer([40, 40], ImageFormat::Bgra8) else { return };
+        let mut ctx = Context::new();
+        ctx.set_pixels_per_point(2.0);
+        let out = frame(&mut ctx, [50.0, 30.0]);
+        image.set_size([100, 60]);
+        assert_eq!(image.size(), [100, 60]);
+        let pixels = image.render(&mut ctx.fonts, &out, 2.0, Color::TRANSPARENT).unwrap();
+        assert_eq!(pixels.len(), 100 * 60 * 4);
+        assert!(pixels.chunks(4).any(|p| p[3] != 0), "the button was drawn over the transparent clear");
+        // Premultiplied: no colour is brighter than its alpha allows
+        assert!(pixels.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+    }
+
+    #[test]
+    fn layers_are_drawn_one_over_the_other() {
+        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let (mut under, mut over) = (Context::new(), Context::new());
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
+        // The first fills the image; the second covers its left half with something else
+        let first = under.run(UiInput::default(), screen, |ui| ui.paint_rect(screen, Color::rgb(1.0, 0.0, 0.0), 0.0));
+        let second = over.run(UiInput::default(), screen, |ui| ui.paint_rect(Rect::from_min_size(vec2(0.0, 0.0), vec2(40.0, 40.0)), Color::rgb(0.0, 0.0, 1.0), 0.0));
+        let alone = image.render(&mut under.fonts, &first, 1.0, Color::BLACK).unwrap().to_vec();
+        let both = image.render_layers(&mut [Layer::new(&mut under.fonts, &first), Layer::new(&mut over.fonts, &second)], 1.0, Color::BLACK).unwrap().to_vec();
+        let at = |p: &[u8], x: usize| p[(20 * 80 + x) * 4..(20 * 80 + x) * 4 + 4].to_vec();
+        assert_ne!(at(&both, 10), at(&alone, 10), "the second layer covers the left half");
+        assert_eq!(at(&both, 70), at(&alone, 70), "and leaves the right half as the first drew it");
+    }
+
+    #[test]
+    fn a_layer_drawn_with_other_fonts_than_before_uses_their_glyphs() {
+        let Some(mut image) = renderer([120, 40], ImageFormat::Rgba8) else { return };
+        let (mut a, mut b) = (Context::new(), Context::new());
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(120.0, 40.0));
+        let first = a.run(UiInput::default(), screen, |ui| { ui.label("Save"); });
+        let second = b.run(UiInput::default(), screen, |ui| { ui.label("Wolf"); });
+        // Each atlas went up whole, a to layer 0's renderer and b to layer 1's
+        image.render_layers(&mut [Layer::new(&mut a.fonts, &first), Layer::new(&mut b.fonts, &second)], 1.0, Color::BLACK).unwrap();
+        assert_eq!((a.fonts.atlas().size(), a.fonts.atlas().generation()), (b.fonts.atlas().size(), b.fonts.atlas().generation()));
+        // Now b is layer 0, whose renderer holds a's atlas of the same size and generation
+        let reused = image.render(&mut b.fonts, &second, 1.0, Color::BLACK).unwrap().to_vec();
+        let Some(mut fresh) = renderer([120, 40], ImageFormat::Rgba8) else { return };
+        let alone = fresh.render(&mut b.fonts, &second, 1.0, Color::BLACK).unwrap().to_vec();
+        assert!(reused == alone, "b's text is drawn from b's glyphs, not a's");
+    }
+
+    #[test]
+    fn two_renderers_of_one_fonts_each_get_the_glyphs_added_since_they_last_drew() {
+        let (Some(mut a), Some(mut b)) = (renderer([200, 60], ImageFormat::Rgba8), renderer([200, 60], ImageFormat::Rgba8)) else { return };
+        let mut ctx = Context::new();
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(200.0, 60.0));
+        // Both draw a frame, so both hold the atlas as it was then
+        let out = ctx.run(UiInput::default(), screen, |ui| { ui.label("."); });
+        a.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+        b.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+        // New glyphs, in the same atlas: a takes its changes first, and b must still get them
+        let out = ctx.run(UiInput::default(), screen, |ui| { ui.label("WWWW MMMM"); });
+        let first = a.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap().to_vec();
+        let second = b.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap().to_vec();
+        assert!(first.chunks(4).any(|p| p[0] > 100), "the text was drawn");
+        assert!(first == second, "the same frame from the same fonts draws the same in both");
+    }
+
+    /// Draws `out` with layer 0's renderer prepared as on another thread: given the atlas
+    /// changes it holds none of yet (`Atlas::update_since`), not the fonts.
+    fn render_threaded(image: &mut OffscreenRenderer, fonts: &mut Fonts, out: &FrameOutput) -> Vec<u8> {
+        let (device, queue, size) = (image.device.clone(), image.queue.clone(), image.size);
+        let renderer = image.renderer(0);
+        let updates: Vec<_> = fonts.atlas_mut().update_since(renderer.atlas_held()).into_iter().collect();
+        renderer.prepare_with_updates(&device, &queue, &updates, out, size, 1.0);
+        image.paint(1, Color::BLACK).unwrap().to_vec()
+    }
+
+    /// The image a renderer given the fonts themselves draws of `out`.
+    fn render_fresh(fonts: &mut Fonts, out: &FrameOutput, size: [u32; 2]) -> Option<Vec<u8>> {
+        Some(renderer(size, ImageFormat::Rgba8)?.render(fonts, out, 1.0, Color::BLACK).unwrap().to_vec())
+    }
+
+    fn button(ctx: &mut Context, text: &str) -> FrameOutput {
+        ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(128.0, 64.0)), |ui| {
+            ui.button(text);
+        })
+    }
+
+    #[test]
+    fn a_renderer_on_another_thread_made_again_gets_the_whole_atlas() {
+        let Some(mut image) = renderer([128, 64], ImageFormat::Rgba8) else { return };
+        let mut ctx = Context::new();
+        let out = button(&mut ctx, "Save");
+        let first = render_threaded(&mut image, &mut ctx.fonts, &out);
+        assert!(first.chunks(4).any(|p| p[0] > 100), "the button's text was drawn");
+        // The renderer is made again (device lost, window made again), the fonts kept
+        image.renderers[0] = UiRenderer::new(&image.device, image.format.texture_format());
+        let out = button(&mut ctx, "Save");
+        assert!(render_threaded(&mut image, &mut ctx.fonts, &out) == first, "the same frame draws the same");
+        // A new glyph: it gets that, and still has the others
+        let out = button(&mut ctx, "Save Q");
+        let threaded = render_threaded(&mut image, &mut ctx.fonts, &out);
+        let Some(fresh) = render_fresh(&mut ctx.fonts, &out, [128, 64]) else { return };
+        assert!(threaded == fresh, "drawn as a renderer given the fonts draws it");
+    }
+
+    #[test]
+    fn a_renderer_on_another_thread_given_other_fonts_and_back_gets_the_whole_atlas() {
+        let Some(mut image) = renderer([128, 64], ImageFormat::Rgba8) else { return };
+        let mut ctx = Context::new();
+        let out = button(&mut ctx, "Save");
+        render_threaded(&mut image, &mut ctx.fonts, &out);
+        let first = std::mem::replace(&mut ctx.fonts, Fonts::new());
+        let out = button(&mut ctx, "Open");
+        render_threaded(&mut image, &mut ctx.fonts, &out);
+        ctx.fonts = first;
+        let out = button(&mut ctx, "Save Q");
+        let threaded = render_threaded(&mut image, &mut ctx.fonts, &out);
+        let Some(fresh) = render_fresh(&mut ctx.fonts, &out, [128, 64]) else { return };
+        assert!(threaded == fresh, "drawn from the first fonts' glyphs, all of them");
+    }
+
+    #[test]
+    fn a_renderer_with_no_atlas_yet_still_draws_shapes_and_images() {
+        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let (device, queue) = (image.device.clone(), image.queue.clone());
+        // A blue image of the app's own, drawn over the right half
+        let blue = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(blue.as_image_copy(), &[0, 0, 255, 255], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
+        let id = image.renderer(0).register_texture(&device, &blue.create_view(&Default::default()));
+        let mut ctx = Context::new();
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
+        let out = ctx.run(UiInput::default(), screen, |ui| {
+            ui.paint_rect(Rect::from_min_size(vec2(0.0, 0.0), vec2(40.0, 40.0)), Color::rgb(1.0, 0.0, 0.0), 0.0);
+            ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE);
+        });
+        // No atlas changes given (they went to another renderer)
+        image.renderer(0).prepare_with_updates(&device, &queue, &[], &out, [80, 40], 1.0);
+        let pixels = image.paint(1, Color::BLACK).unwrap();
+        let at = |x: usize| &pixels[(20 * 80 + x) * 4..(20 * 80 + x) * 4 + 4];
+        assert!(at(10)[0] > 200 && at(10)[2] < 50, "the rectangle was drawn");
+        assert!(at(70)[2] > 200 && at(70)[0] < 50, "the image was drawn");
+    }
+}

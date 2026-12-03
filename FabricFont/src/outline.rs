@@ -6,6 +6,26 @@ use crate::reader::{Reader, i16_at, u16_at, u32_at};
 /// a font that nests components or subroutines to make more is refused.
 pub const MAX_SEGMENTS: usize = 1 << 16;
 
+/// The most steps reading one glyph's outline may take: CFF operators and numbers (subroutines
+/// included) and DICT bytes, or TrueType components, contours and points. A glyph past it is
+/// refused; ordinary glyphs take a few thousand.
+pub(crate) const MAX_OPS: usize = 1 << 20;
+
+/// Takes `n` steps from the `left` an outline may still take: None, with none left, once they
+/// would pass it.
+pub(crate) fn take(left: &mut usize, n: usize) -> Option<()> {
+    match left.checked_sub(n) {
+        Some(l) => {
+            *left = l;
+            Some(())
+        }
+        None => {
+            *left = 0;
+            None
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Segment {
     MoveTo(f32, f32),
@@ -47,7 +67,7 @@ impl Outline {
     }
 
     /// Its points moved by `transform` (a, b, c, d, e, f: x' = a·x + c·y + e, y' = b·x + d·y + f).
-    fn transformed(&self, t: [f32; 6]) -> Outline {
+    pub fn transformed(&self, t: [f32; 6]) -> Outline {
         let p = |x: f32, y: f32| (t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5]);
         let segments = self
             .segments
@@ -95,27 +115,30 @@ impl Glyf<'_> {
         (b > a && b <= self.glyf.len()).then_some((a, b))
     }
 
-    pub fn outline(&self, glyph: u16) -> Option<Outline> {
+    /// Glyph `glyph`'s outline, each component, contour and point read taken from `left`.
+    pub fn outline(&self, glyph: u16, left: &mut usize) -> Option<Outline> {
         let mut out = Outline::default();
         let mut points = Vec::new();
         // Components read, shared across the whole glyph however deep they nest
         let mut components = 0usize;
-        self.add(glyph, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut out, &mut points, &mut components)?;
+        let mut read = Read { components: &mut components, left };
+        self.add(glyph, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut out, &mut points, &mut read)?;
         Some(out)
     }
 
     /// Adds glyph `glyph`'s outline, moved by `t`, to `out`, and its points to `points`.
-    fn add(&self, glyph: u16, t: [f32; 6], depth: u8, out: &mut Outline, points: &mut Vec<(f32, f32)>, components: &mut usize) -> Option<()> {
-        *components += 1;
-        if depth > 8 || *components > 4096 || out.segments.len() > MAX_SEGMENTS {
+    fn add(&self, glyph: u16, t: [f32; 6], depth: u8, out: &mut Outline, points: &mut Vec<(f32, f32)>, read: &mut Read) -> Option<()> {
+        *read.components += 1;
+        if depth > 8 || *read.components > 4096 || out.segments.len() > MAX_SEGMENTS {
             return None;
         }
+        take(read.left, 1)?;
         // A glyph with no data (a space) has no outline
         let Some((start, end)) = self.range(glyph) else { return Some(()) };
         let data = &self.glyf[start..end];
         let contours = i16_at(data, 0)?;
         if contours >= 0 {
-            let (simple, own) = simple_glyph(data, contours as usize)?;
+            let (simple, own) = simple_glyph(data, contours as usize, read.left)?;
             if out.segments.len() + simple.segments.len() > MAX_SEGMENTS {
                 return None;
             }
@@ -163,13 +186,13 @@ impl Glyf<'_> {
                 t[1] * local[4] + t[3] * local[5] + t[5],
             ];
             if by_offset {
-                self.add(component, combined, depth + 1, out, points, components)?;
+                self.add(component, combined, depth + 1, out, points, read)?;
             } else {
                 // Placed so its point arg2 lands on the composite's point arg1 (from the
                 // components before it)
                 let mut part = Outline::default();
                 let mut part_points = Vec::new();
-                self.add(component, combined, depth + 1, &mut part, &mut part_points, components)?;
+                self.add(component, combined, depth + 1, &mut part, &mut part_points, read)?;
                 let target = *points.get(first_point + arg1 as usize)?;
                 let own = *part_points.get(arg2 as usize)?;
                 let (mx, my) = (target.0 - own.0, target.1 - own.1);
@@ -186,13 +209,22 @@ impl Glyf<'_> {
     }
 }
 
-fn simple_glyph(data: &[u8], contours: usize) -> Option<(Outline, Vec<(f32, f32)>)> {
+/// What reading a glyph has taken: its components, and the steps it may still take.
+struct Read<'a> {
+    components: &'a mut usize,
+    left: &'a mut usize,
+}
+
+/// A simple glyph's outline and points, each contour and point taken from `left`.
+fn simple_glyph(data: &[u8], contours: usize, left: &mut usize) -> Option<(Outline, Vec<(f32, f32)>)> {
     let mut r = Reader::at(data, 10);
+    take(left, contours)?;
     let mut ends = Vec::with_capacity(contours);
     for _ in 0..contours {
         ends.push(r.u16()? as usize);
     }
     let points = ends.last().map_or(0, |e| e + 1);
+    take(left, points)?;
     let instructions = r.u16()? as usize;
     r.skip(instructions);
     let mut flags = Vec::with_capacity(points);
@@ -277,6 +309,11 @@ fn contour(xs: &[f32], ys: &[f32], flags: &[u8], out: &mut Outline) {
 mod tests {
     use super::*;
 
+    /// The steps one glyph may take.
+    fn ops() -> usize {
+        MAX_OPS
+    }
+
     fn traced(xs: &[f32], ys: &[f32], on: &[bool]) -> Vec<Segment> {
         let flags: Vec<u8> = on.iter().map(|&o| o as u8).collect();
         let mut out = Outline::default();
@@ -324,10 +361,10 @@ mod tests {
         g.extend([0x01 | 0x02 | 0x04 | 0x10 | 0x20; 3]); // on, x and y short and positive
         g.extend([0, 10, 0]); // x: 0, +10, +0
         g.extend([0, 0, 10]); // y: 0, +0, +10
-        let (o, points) = simple_glyph(&g, 1).unwrap();
+        let (o, points) = simple_glyph(&g, 1, &mut ops()).unwrap();
         assert_eq!(o.bounds(), Some([0.0, 0.0, 10.0, 10.0]));
         assert_eq!(points, vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]);
-        assert!(simple_glyph(&g[..14], 1).is_none(), "cut short");
+        assert!(simple_glyph(&g[..14], 1, &mut ops()).is_none(), "cut short");
     }
 
     /// glyf data for glyph 0 that is a composite of glyph 0's own outline, `copies` times over:
@@ -347,10 +384,10 @@ mod tests {
     #[test]
     fn a_glyph_that_nests_or_repeats_without_end_is_refused() {
         let (glyf, loca) = self_composite(3);
-        assert!(Glyf { glyf: &glyf, loca: &loca, long_offsets: false }.outline(0).is_none(), "it nests forever");
+        assert!(Glyf { glyf: &glyf, loca: &loca, long_offsets: false }.outline(0, &mut ops()).is_none(), "it nests forever");
         // Each component of a long list counts toward the same limit
         let (glyf, loca) = self_composite(5000);
-        assert!(Glyf { glyf: &glyf, loca: &loca, long_offsets: false }.outline(0).is_none());
+        assert!(Glyf { glyf: &glyf, loca: &loca, long_offsets: false }.outline(0, &mut ops()).is_none());
     }
 
     #[test]
@@ -372,7 +409,7 @@ mod tests {
         let comp_at = glyf.len();
         glyf.extend(&comp);
         let loca: Vec<u8> = [0usize, 2, comp_at, glyf.len()].iter().flat_map(|&v| ((v / 2) as u16).to_be_bytes()).collect();
-        let o = Glyf { glyf: &glyf, loca: &loca, long_offsets: false }.outline(2).unwrap();
+        let o = Glyf { glyf: &glyf, loca: &loca, long_offsets: false }.outline(2, &mut ops()).unwrap();
         // The second triangle starts at (10, 10): together they reach (20, 20)
         assert_eq!(o.bounds(), Some([0.0, 0.0, 20.0, 20.0]));
     }

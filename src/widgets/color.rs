@@ -1,9 +1,10 @@
 //! Colour editing: a swatch that opens a saturation/value square, hue bar and alpha slider.
 
+use crate::access::Role;
 use crate::context::{CursorIcon, Id};
 use crate::geom::{Color, Rect, hsv_to_rgb, rgb_to_hsv, vec2};
 use crate::paint::{Quad, TextureId, kind};
-use crate::ui::{Response, Sense, Ui};
+use crate::ui::{Response, Sense, Ui, finite_or};
 
 /// Hue kept while editing (it's lost from RGB when saturation or value reach 0).
 #[derive(Default, Clone, Copy)]
@@ -11,6 +12,8 @@ struct HsvState {
     hsv: [f32; 3],
     /// The colour the hue was taken from: when the value changes elsewhere, re-derive it.
     from: [f32; 4],
+    /// How tall the picker's content was as last drawn (taller than the room, it scrolls).
+    content: f32,
 }
 
 impl Ui<'_> {
@@ -20,6 +23,10 @@ impl Ui<'_> {
         let field = self.labeled_row(text);
         let id = self.next_id();
         let popup_id: Id = id.with("popup");
+        // Escape closes the picker as it does a dropdown's list (not the dialog it's in): here
+        // with focus on the swatch or nowhere, and after the picker's content with focus in it,
+        // so a value being typed in takes it first (to cancel the typing)
+        self.popup_escape_first(id, popup_id, false);
         let mut r = self.interact(field, id, Sense::CLICK);
         if r.clicked {
             let open = self.ctx.memory.open_popup == Some(popup_id);
@@ -31,32 +38,65 @@ impl Ui<'_> {
         if r.hovered {
             self.set_cursor_icon(CursorIcon::PointingHand);
         }
-        if self.ctx.memory.open_popup != Some(popup_id) {
+        // (Before the picker is drawn, so the frame closing it draws none)
+        self.popup_escape(id, popup_id, false);
+        let open = self.ctx.memory.open_popup == Some(popup_id);
+        let hex = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let node = self.access(&r, Role::ColorWell, text);
+        node.value = Some(format!("#{:02x}{:02x}{:02x}{:02x}", hex(rgba[0]), hex(rgba[1]), hex(rgba[2]), hex(rgba[3])));
+        node.expanded = Some(open);
+        if !open {
             return r;
         }
         let mut st = *self.ctx.state::<HsvState>(id);
         if st.from != *rgba {
-            st.hsv = rgb_to_hsv([rgba[0], rgba[1], rgba[2]]);
+            // (From the app's colour with what isn't a finite number taken as 0: a hue of NaN
+            // would make every colour picked NaN)
+            let c = rgba.map(|v| finite_or(v, 0.0));
+            st.hsv = rgb_to_hsv([c[0], c[1], c[2]]);
             if st.from == [0.0; 4] && st.hsv[1] == 0.0 {
                 st.hsv[0] = 0.0;
             }
         }
         let w = field.width().max(180.0);
-        let rect = Rect::from_min_size(vec2(field.max.x - w, field.max.y + 2.0), vec2(w, 0.0));
+        // Below the swatch, or above it when it doesn't fit below and there's more room there
+        // (2026-12-03: as a dropdown, kept inside the window); taller than the room, it scrolls,
+        // as a dropdown's list does (2026-12-03: in a short window its Alpha slider was past the
+        // window's bottom, out of reach)
+        let (pad, margin) = (super::popup::POPUP_PAD, 4.0);
+        let content = if st.content > 0.0 { st.content } else { 120.0 + theme.item_spacing.y + theme.row_height };
+        // (From the window's top or bottom when the swatch is scrolled out of it there)
+        let window = self.ctx.window_rect().unwrap_or(Rect::EVERYTHING);
+        let (from_below, from_above) = super::popup::popup_anchors(field, window);
+        let below = window.max.y - margin - from_below - pad * 2.0;
+        let above = from_above - margin - window.min.y - pad * 2.0;
+        let down = content <= below || below >= above;
+        let height = content.min(if down { below } else { above }).max(theme.row_height);
+        let scrolls = content > height + 0.5;
+        let top = if down { from_below } else { from_above - height - pad * 2.0 };
+        // (Right-aligned to the swatch, kept in the window across too: in a narrow pane at its
+        // left, it would start past the window's left edge)
+        let x = (field.max.x - w).min(window.max.x - w).max(window.min.x);
+        let rect = Rect::from_min_size(vec2(x, top), vec2(w, 0.0));
         let mut changed = false;
-        let (_, frame) = self.popup_ui(rect, |ui| {
+        let stops = self.ctx.memory.focus_order.len();
+        // (Its parts keep their ids whether it scrolls or not, so focus on one stays)
+        let opened = r.clicked;
+        let ((_, measured), frame) = self.with_access_parent(id, |ui| ui.popup_ui(popup_id, rect, |ui| super::dialog::scroll_capped(ui, popup_id.with("scroll"), height, scrolls, opened, |ui| {
             let full = ui.available_width();
             let sv_rect = ui.allocate(vec2(full - 28.0, 120.0));
             let hue_rect = Rect::from_min_size(vec2(sv_rect.max.x + 8.0, sv_rect.min.y), vec2(20.0, 120.0));
             let sv = ui.interact(sv_rect, id.with("sv"), Sense::DRAG);
             let hue = ui.interact(hue_rect, id.with("hue"), Sense::DRAG);
             if let Some(p) = ui.ctx.input.pointer {
-                if sv.is_pointer_down || sv.pressed {
+                // (Let go too: the pointer can move in the frame it's let go. Only the primary
+                // button picks: a right click on them chooses nothing)
+                if sv.primary_held() {
                     st.hsv[1] = ((p.x - sv_rect.min.x) / sv_rect.width()).clamp(0.0, 1.0);
                     st.hsv[2] = 1.0 - ((p.y - sv_rect.min.y) / sv_rect.height()).clamp(0.0, 1.0);
                     changed = true;
                 }
-                if hue.is_pointer_down || hue.pressed {
+                if hue.primary_held() {
                     st.hsv[0] = ((p.y - hue_rect.min.y) / hue_rect.height()).clamp(0.0, 0.9999);
                     changed = true;
                 }
@@ -86,10 +126,16 @@ impl Ui<'_> {
                 rgba[3] = a;
                 changed = true;
             }
-        });
+        })));
+        // (Drawn again when it's another height than it was placed by, or should start or stop
+        // scrolling)
+        self.ctx.output.needs_repaint |= (measured - content).abs() > 0.5;
+        st.content = measured;
+        self.popup_escape(id, popup_id, true);
+        self.keep_popup_focus(popup_id.with("focus"), id, stops);
         if changed {
             let [rr, gg, bb] = hsv_to_rgb(st.hsv[0], st.hsv[1], st.hsv[2]);
-            *rgba = [rr, gg, bb, rgba[3]];
+            *rgba = [rr, gg, bb, finite_or(rgba[3], 1.0)];
             r.changed = true;
         }
         st.from = *rgba;
@@ -109,6 +155,26 @@ mod tests {
     use crate::geom::vec2;
     use crate::testing::Driver;
 
+    /// The secondary button on the picker's square or hue bar chooses nothing.
+    #[test]
+    fn a_right_click_in_the_picker_leaves_the_colour() {
+        use crate::input::{ButtonState, UiInput};
+        let mut d = Driver::new();
+        let mut rgba = [1.0, 0.0, 0.0, 1.0];
+        let swatch = d.idle(|ui| ui.color_edit(&mut rgba, "Colour"));
+        d.click(swatch.rect.center(), |ui| ui.color_edit(&mut rgba, "Colour"));
+        let picker = d.ctx.memory.popup_rects.first().copied().unwrap().1;
+        // Near the square's bottom left (black), then on the hue bar at the picker's right
+        for p in [vec2(picker.min.x + 10.0, picker.min.y + 115.0), vec2(picker.max.x - 18.0, picker.min.y + 80.0)] {
+            d.hover(p, |ui| ui.color_edit(&mut rgba, "Colour"));
+            d.frame(UiInput { pointer: Some(p), secondary: ButtonState { down: true, pressed: true, released: false }, ..Default::default() }, |ui| ui.color_edit(&mut rgba, "Colour"));
+            d.frame(UiInput { pointer: Some(p + vec2(0.0, -20.0)), secondary: ButtonState { down: true, pressed: false, released: false }, ..Default::default() }, |ui| ui.color_edit(&mut rgba, "Colour"));
+            d.frame(UiInput { pointer: Some(p + vec2(0.0, -20.0)), secondary: ButtonState { down: false, pressed: false, released: true }, ..Default::default() }, |ui| ui.color_edit(&mut rgba, "Colour"));
+            assert_eq!(rgba, [1.0, 0.0, 0.0, 1.0], "at {p:?}");
+        }
+        assert!(d.ctx.memory.open_popup.is_some(), "still open");
+    }
+
     #[test]
     fn the_swatch_opens_a_picker_whose_square_sets_the_colour() {
         let mut d = Driver::new();
@@ -119,7 +185,7 @@ mod tests {
         assert!(d.ctx.memory.open_popup.is_some(), "the picker is open");
         // The square is the picker's first 120 points, inside its padding: near its bottom left
         // is black
-        let picker = d.ctx.memory.popup_rects.first().copied().unwrap();
+        let picker = d.ctx.memory.popup_rects.first().copied().unwrap().1;
         // (It changes as the button goes down, as a drag does)
         d.click(vec2(picker.min.x + 10.0, picker.min.y + 115.0), |ui| ui.color_edit(&mut rgba, "Colour"));
         assert!(rgba[0] < 0.2 && rgba[1] < 0.2 && rgba[2] < 0.2, "dark: {rgba:?}");
@@ -127,5 +193,279 @@ mod tests {
         // A click elsewhere closes it
         d.click(vec2(290.0, 290.0), |ui| ui.color_edit(&mut rgba, "Colour"));
         assert!(d.ctx.memory.open_popup.is_none());
+    }
+
+    /// The pointer can move in the frame the button is let go, with no held frame since the
+    /// press: the square and the hue take where it was let go.
+    #[test]
+    fn a_picker_let_go_in_the_frame_after_its_press_takes_the_move() {
+        use crate::input::{ButtonState, UiInput};
+        let press = ButtonState { down: true, pressed: true, released: false };
+        let release = ButtonState { down: false, pressed: false, released: true };
+        let mut d = Driver::new();
+        let mut rgba = [1.0, 0.0, 0.0, 1.0];
+        let swatch = d.idle(|ui| ui.color_edit(&mut rgba, "Colour"));
+        d.click(swatch.rect.center(), |ui| ui.color_edit(&mut rgba, "Colour"));
+        let picker = d.ctx.memory.popup_rects.first().copied().unwrap().1;
+        // Pressed near the square's top right (red), let go near its bottom left (black)
+        let (top_right, bottom_left) = (vec2(picker.min.x + 100.0, picker.min.y + 10.0), vec2(picker.min.x + 10.0, picker.min.y + 115.0));
+        d.frame(UiInput { pointer: Some(top_right), primary: press, ..Default::default() }, |ui| ui.color_edit(&mut rgba, "Colour"));
+        d.frame(UiInput { pointer: Some(bottom_left), primary: release, ..Default::default() }, |ui| ui.color_edit(&mut rgba, "Colour"));
+        assert!(rgba[0] < 0.2 && rgba[1] < 0.2 && rgba[2] < 0.2, "dark: {rgba:?}");
+        // The hue strip, right of the square: pressed at its top (red), let go halfway (cyan)
+        let hue_x = picker.min.x + picker.width() - 12.0;
+        d.frame(UiInput { pointer: Some(vec2(hue_x, picker.min.y + 10.0)), primary: press, ..Default::default() }, |ui| ui.color_edit(&mut rgba, "Colour"));
+        let red = rgba;
+        d.frame(UiInput { pointer: Some(vec2(hue_x, picker.min.y + 70.0)), primary: release, ..Default::default() }, |ui| ui.color_edit(&mut rgba, "Colour"));
+        assert_ne!(rgba, red, "the hue moved");
+    }
+
+    #[test]
+    fn a_picker_whose_swatch_is_no_longer_drawn_closes() {
+        use crate::access::Role;
+        let mut h = crate::harness::Harness::new_state(
+            |ui, s: &mut ([f32; 4], bool)| {
+                if s.1 {
+                    ui.color_edit(&mut s.0, "Colour");
+                }
+            },
+            ([1.0, 0.0, 0.0, 1.0], true),
+        );
+        h.click(Role::ColorWell, "Colour");
+        assert_eq!(h.get(Role::ColorWell, "Colour").expanded, Some(true));
+        h.state_mut().1 = false;
+        h.step();
+        h.state_mut().1 = true;
+        h.step();
+        assert_eq!(h.get(Role::ColorWell, "Colour").expanded, Some(false), "it doesn't pop up again");
+    }
+
+    #[test]
+    fn a_colour_that_is_not_a_number_is_picked_as_one() {
+        let mut d = Driver::new();
+        let mut rgba = [f32::NAN, f32::INFINITY, 0.5, f32::NAN];
+        let swatch = d.idle(|ui| ui.color_edit(&mut rgba, "Colour"));
+        d.click(swatch.rect.center(), |ui| ui.color_edit(&mut rgba, "Colour"));
+        let picker = d.ctx.memory.popup_rects.first().copied().unwrap().1;
+        d.click(vec2(picker.min.x + 60.0, picker.min.y + 40.0), |ui| ui.color_edit(&mut rgba, "Colour"));
+        assert!(rgba.iter().all(|c| c.is_finite()), "{rgba:?}");
+    }
+
+    #[test]
+    fn escape_closes_the_picker_only_while_focus_is_on_it() {
+        use crate::access::Role;
+        use crate::input::{Key, Modifiers};
+        let mut h = crate::Harness::new_state(|ui, s: &mut ([f32; 4], u32)| {
+            ui.color_edit(&mut s.0, "Col");
+            ui.button("Elsewhere");
+            if ui.shortcut(Modifiers::NONE, Key::Escape) {
+                s.1 += 1;
+            }
+        }, ([1.0, 0.0, 0.0, 1.0], 0u32));
+        let open = |h: &crate::Harness<([f32; 4], u32)>| h.get(Role::ColorWell, "Col").expanded == Some(true);
+        // On the swatch
+        h.focus(Role::ColorWell, "Col").press(Key::Enter);
+        assert!(open(&h));
+        h.press(Key::Escape);
+        assert!(!open(&h));
+        assert_eq!(h.state().1, 0, "the picker had Escape");
+        // In it: it closes, focus back on the swatch
+        h.press(Key::Enter).press(Key::Tab);
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Alpha"));
+        h.press(Key::Escape);
+        assert!(!open(&h));
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Col"));
+        assert_eq!(h.state().1, 0);
+        // Opened with the pointer, nothing focused
+        h.click(Role::ColorWell, "Col");
+        assert!(open(&h));
+        h.press(Key::Escape);
+        assert!(!open(&h));
+        assert_eq!(h.state().1, 0);
+        // Focus elsewhere: Escape is for there
+        h.click(Role::ColorWell, "Col");
+        h.focus(Role::Button, "Elsewhere");
+        h.press(Key::Escape);
+        assert!(open(&h), "still open");
+        assert_eq!(h.state().1, 1, "the app had Escape");
+    }
+
+    #[test]
+    fn escape_in_a_picker_in_a_dialog_closes_only_the_picker() {
+        use crate::access::Role;
+        use crate::input::Key;
+        let app = |ui: &mut crate::ui::Ui, s: &mut (bool, [f32; 4])| {
+            if ui.button("Opener").clicked {
+                s.0 = true;
+            }
+            let mut open = s.0;
+            ui.dialog(&mut open, "D1", |ui| {
+                ui.color_edit(&mut s.1, "Col");
+            });
+            s.0 = open;
+        };
+        let picker = |h: &crate::Harness<(bool, [f32; 4])>| h.query(Role::ColorWell, "Col").and_then(|n| n.expanded) == Some(true);
+        for inside in [false, true] {
+            let mut h = crate::Harness::new_state(app, (false, [1.0, 0.0, 0.0, 1.0]));
+            h.focus(Role::Button, "Opener").press(Key::Enter);
+            h.steps(2);
+            assert!(h.state().0, "the dialog is open");
+            h.focus(Role::ColorWell, "Col").press(Key::Enter);
+            assert!(picker(&h));
+            if inside {
+                h.press(Key::Tab);
+                assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Alpha"));
+            }
+            h.press(Key::Escape);
+            h.steps(2);
+            assert!(h.state().0, "the dialog stays open (focus inside the picker: {inside})");
+            assert!(!picker(&h), "the picker closed");
+            assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Col"));
+            // Escape again closes the dialog
+            h.press(Key::Escape);
+            h.steps(2);
+            assert!(!h.state().0);
+            assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Opener"));
+        }
+    }
+
+    #[test]
+    fn escape_then_enter_in_one_frame_closes_the_picker_and_opens_it_again() {
+        use crate::access::Role;
+        use crate::input::{InputEvent, Key, Modifiers};
+        // (As the context gives them, a frame each, or all in one frame)
+        for whole in [false, true] {
+            let mut h = crate::Harness::new_state(|ui, c: &mut [f32; 4]| {
+                ui.color_edit(c, "Col");
+            }, [1.0, 0.0, 0.0, 1.0]);
+            h.focus(Role::ColorWell, "Col").press(Key::Enter);
+            assert_eq!(h.get(Role::ColorWell, "Col").expanded, Some(true));
+            h.ctx().whole_input = whole;
+            h.events(vec![InputEvent::Key(Key::Escape), InputEvent::Key(Key::Enter)], Modifiers::NONE);
+            h.steps(2);
+            assert_eq!(h.get(Role::ColorWell, "Col").expanded, Some(true), "closed, then opened again (in one frame: {whole})");
+        }
+    }
+
+    #[test]
+    fn escape_while_typing_into_the_picker_cancels_the_typing_not_the_picker() {
+        // (2026-12-03 review: the picker took Escape before its type-in could, closing it all)
+        use crate::access::Role;
+        use crate::input::Key;
+        let mut h = crate::Harness::new_state(
+            |ui, rgba: &mut [f32; 4]| {
+                ui.color_edit(rgba, "Col");
+                ui.button("After");
+            },
+            [1.0, 0.0, 0.0, 1.0],
+        );
+        h.focus(Role::ColorWell, "Col");
+        h.press(Key::Enter);
+        h.steps(1);
+        h.press(Key::Tab);
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Alpha"));
+        // Enter types a value in; Escape keeps the old one, and the picker open
+        h.press(Key::Enter);
+        h.steps(1);
+        h.type_text("0.5");
+        h.press(Key::Escape);
+        h.steps(3);
+        assert_eq!(h.get(Role::ColorWell, "Col").expanded, Some(true), "still open");
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Alpha"));
+        assert_eq!(h.state()[3], 1.0, "the old value");
+        // Escape again, on the slider: the picker closes, focus back on the swatch
+        h.press(Key::Escape);
+        h.steps(3);
+        assert_eq!(h.get(Role::ColorWell, "Col").expanded, Some(false));
+        assert_eq!(h.focused().map(|n| (n.role, n.label)), Some((Role::ColorWell, "Col".to_string())));
+    }
+
+    /// A picker opened from a swatch in a narrow pane at the window's left is kept in the
+    /// window across, not started past its left edge.
+    #[test]
+    fn a_picker_opened_in_a_narrow_left_pane_is_kept_in_the_window() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        use crate::widgets::SplitOptions;
+        let mut h = Harness::new_state(
+            |ui, c: &mut [f32; 4]| {
+                ui.split("p", SplitOptions::horizontal("Side", 150.0).height(300.0), |ui| {
+                    ui.color_edit(c, "C");
+                }, |ui| {
+                    ui.label("main");
+                });
+            },
+            [1.0, 0.0, 0.0, 1.0],
+        );
+        h.ctx().set_separate_popups(true);
+        h.set_size(vec2(600.0, 300.0));
+        h.steps(2);
+        h.click(Role::ColorWell, "C");
+        h.steps(2);
+        let picker = h.popup(h.get(Role::ColorWell, "C").id.with("popup")).rect;
+        assert!(picker.min.x >= 0.0 && picker.max.x <= 600.0, "in the window: {picker:?}");
+        h.get(Role::Slider, "Alpha");
+    }
+
+    /// A picker open from a swatch scrolled above the window's top is kept in the window
+    /// (2026-12-03: it opened above it).
+    #[test]
+    fn a_picker_open_from_a_swatch_above_the_window_is_kept_in_it() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        let mut h = Harness::new_state(
+            |ui, c: &mut [f32; 4]| {
+                ui.scroll_area("page", 300.0, |ui| {
+                    ui.add_space(100.0);
+                    ui.color_edit(c, "C");
+                    ui.allocate(vec2(1.0, 800.0));
+                });
+            },
+            [1.0, 0.0, 0.0, 1.0],
+        );
+        h.set_size(vec2(400.0, 300.0));
+        h.steps(2);
+        h.click(Role::ColorWell, "C");
+        h.steps(2);
+        // (The page wheeled at its left, beside the picker)
+        h.scroll_at(vec2(100.0, 250.0), vec2(0.0, -300.0));
+        h.steps(3);
+        assert!(h.get(Role::ColorWell, "C").rect.max.y < 0.0, "the swatch is above the window");
+        assert_eq!(h.get(Role::ColorWell, "C").expanded, Some(true));
+        let frame = h.ctx().popup_rects().first().expect("the picker is open").1;
+        assert!(frame.min.y >= -0.5 && frame.max.y <= 300.5, "in the window: {frame:?}");
+        assert!(!h.get(Role::Slider, "Alpha").offscreen);
+    }
+
+    /// In a window too short for the picker, it scrolls, so every part of it can be reached:
+    /// the Alpha slider can be scrolled into the window and changed.
+    #[test]
+    fn a_picker_in_a_short_window_can_be_scrolled_to_its_end() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        use crate::input::Key;
+        for height in [150.0, 120.0] {
+            let mut h = Harness::new_state(|ui, c: &mut [f32; 4]| {
+                ui.label("top");
+                ui.color_edit(c, "Col");
+            }, [0.5, 0.5, 0.5, 1.0]);
+            h.set_size(vec2(400.0, height));
+            h.steps(2);
+            h.click(Role::ColorWell, "Col");
+            h.steps(3);
+            // (Scrolled to its end, when it scrolls)
+            if let Some(view) = h.query(Role::ScrollView, "") {
+                h.hover_at(view.rect.center());
+                h.scroll_at(view.rect.center(), vec2(0.0, -400.0));
+                h.steps(2);
+            }
+            let alpha = h.get(Role::Slider, "Alpha");
+            assert!(!alpha.offscreen, "{height}: in view");
+            assert!(alpha.rect.min.y >= -0.5 && alpha.rect.max.y <= height + 0.5, "{height}: in the window: {:?}", alpha.rect);
+            h.focus(Role::Slider, "Alpha");
+            h.press(Key::Left);
+            h.steps(2);
+            assert!(h.state()[3] < 1.0, "{height}: Alpha changed: {:?}", h.state());
+        }
     }
 }

@@ -15,7 +15,9 @@
 #[allow(dead_code)]
 mod hello;
 
-use fabric_ui::{ButtonState, ButtonStyle, Color, Context, CursorIcon, Direction, InputEvent, Key, Modifiers, Rect, Response, Sense, TextureId, Ui, UiInput, UiRenderer, Vec2, hsv_to_rgb, vec2};
+use fabric_ui::offscreen::Layer as ImageLayer;
+use fabric_ui::{ImageFormat, OffscreenRenderer};
+use fabric_ui::{ButtonState, ButtonStyle, Color, Context, CursorIcon, Direction, InputEvent, Key, Modifiers, Rect, Response, Sense, TextureId, Ui, UiInput, Vec2, hsv_to_rgb, vec2};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -787,6 +789,10 @@ impl Player {
             modifiers: Modifiers::default(),
             events,
             time: f as f64 / FPS,
+            button_time: None,
+            popup_pointer: None,
+            key_repeats: Vec::new(),
+            other_presses: 0,
         }
     }
 }
@@ -1004,81 +1010,12 @@ fn draw_pointer(ui: &mut Ui, p: Vec2, down: bool) {
     ui.paint_corners(at(stem, Vec2::ZERO), Color::WHITE);
 }
 
-struct Canvas {
-    target: wgpu::Texture,
-    view: wgpu::TextureView,
-    readback: wgpu::Buffer,
-    width: u32,
-    height: u32,
-    bytes_per_row: u32,
-}
-
-impl Canvas {
-    fn new(gpu: &Gpu, width: u32, height: u32) -> Canvas {
-        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = target.create_view(&Default::default());
-        let bytes_per_row = (width * 4).next_multiple_of(256);
-        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (bytes_per_row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        Canvas { target, view, readback, width, height, bytes_per_row }
-    }
-
-    /// Draws the UI (and the pointer over it) and reads back the top `rows` rows as RGB.
-    fn draw(&self, gpu: &Gpu, renderers: [&mut UiRenderer; 2], ctxs: [&mut Context; 2], outs: [&fabric_ui::FrameOutput; 2], rows: u32) -> Vec<u8> {
-        let size = [self.width, self.height];
-        let [r0, r1] = renderers;
-        let [c0, c1] = ctxs;
-        r0.prepare(&gpu.device, &gpu.queue, &mut c0.fonts, outs[0], size, PPP);
-        r1.prepare(&gpu.device, &gpu.queue, &mut c1.fonts, outs[1], size, PPP);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                    depth_slice: None,
-                })],
-                ..Default::default()
-            });
-            r0.paint(&mut pass, size);
-            r1.paint(&mut pass, size);
-        }
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &self.target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &self.readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.bytes_per_row), rows_per_image: Some(self.height) } },
-            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
-        );
-        gpu.queue.submit([enc.finish()]);
-        self.readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let mut rgb = Vec::with_capacity((self.width * rows * 3) as usize);
-        {
-            let data = self.readback.slice(..).get_mapped_range();
-            for y in 0..rows.min(self.height) {
-                for x in 0..self.width {
-                    let i = (y * self.bytes_per_row + x * 4) as usize;
-                    rgb.extend_from_slice(&data[i..i + 3]);
-                }
-            }
-        }
-        self.readback.unmap();
-        rgb
-    }
+/// Draws the UI and the pointer over it, and returns the top `rows` rows as RGB.
+fn draw(canvas: &mut OffscreenRenderer, ctxs: [&mut Context; 2], outs: [&fabric_ui::FrameOutput; 2], rows: u32) -> Vec<u8> {
+    let [c0, c1] = ctxs;
+    let [width, height] = canvas.size();
+    let rgba = canvas.render_layers(&mut [ImageLayer::new(&mut c0.fonts, outs[0]), ImageLayer::new(&mut c1.fonts, outs[1])], PPP, Color::BLACK).unwrap();
+    rgba[..(width * rows.min(height) * 4) as usize].as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
 }
 
 fn write_ppm(path: &Path, width: u32, height: u32, rgb: &[u8]) {
@@ -1107,10 +1044,8 @@ fn run(gpu: &Gpu, logo: &wgpu::TextureView, shot: &Shot, out: &Path) {
 fn play(gpu: &Gpu, logo: &wgpu::TextureView, shot: &Shot, out: &Path, height: f32, measure: bool) -> f32 {
     let width = shot.width;
     let (pw, ph) = ((width * PPP) as u32, (height * PPP) as u32);
-    let canvas = Canvas::new(gpu, pw, ph);
-    let mut renderer = UiRenderer::new(&gpu.device, FORMAT);
-    let mut pointer_renderer = UiRenderer::new(&gpu.device, FORMAT);
-    let logo_id = renderer.register_texture(&gpu.device, logo);
+    let mut canvas = OffscreenRenderer::new(&gpu.device, &gpu.queue, [pw, ph], ImageFormat::Rgba8);
+    let logo_id = canvas.renderer(0).register_texture(&gpu.device, logo);
     let mut ctx = Context::new();
     ctx.set_pixels_per_point(PPP);
     (shot.setup)(&mut ctx);
@@ -1163,7 +1098,7 @@ fn play(gpu: &Gpu, logo: &wgpu::TextureView, shot: &Shot, out: &Path, height: f3
             let input = player.next(&targets);
             let out = frame(&mut ctx, input, &mut targets, &mut app, &mut used);
             let pout = pointer_frame(&mut pointer_ctx, player.pointer, player.primary);
-            last = canvas.draw(gpu, [&mut renderer, &mut pointer_renderer], [&mut ctx, &mut pointer_ctx], [&out, &pout], ph);
+            last = draw(&mut canvas, [&mut ctx, &mut pointer_ctx], [&out, &pout], ph);
             stdin.write_all(&last).unwrap();
         }
         drop(stdin);
@@ -1186,7 +1121,7 @@ fn play(gpu: &Gpu, logo: &wgpu::TextureView, shot: &Shot, out: &Path, height: f3
             Some(_) => ph,
             None => (((used.max.y + PAD) * PPP).ceil() as u32).min(ph),
         };
-        let rgb = canvas.draw(gpu, [&mut renderer, &mut pointer_renderer], [&mut ctx, &mut pointer_ctx], [&out_frame, &pout], rows);
+        let rgb = draw(&mut canvas, [&mut ctx, &mut pointer_ctx], [&out_frame, &pout], rows);
         write_ppm(&out.join("img").join(format!("{}.ppm", shot.name)), pw, rows, &rgb);
         println!("picture {} ({pw}x{rows})", shot.name);
     }
@@ -1254,9 +1189,7 @@ fn main() {
         std::fs::create_dir_all(out.join(dir)).unwrap();
     }
     write_code(&out);
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let (device, queue) = fabric_ui::offscreen::headless_device().expect("a GPU to draw with");
     let gpu = Gpu { device, queue };
     let logo = logo_texture(&gpu);
     for shot in shots() {

@@ -1,11 +1,11 @@
 [package]
 name = "fabric_unicode"
-version = "0.1.56"
+version = "0.1.57"
 # MIT or Apache 2.0 for the code; its tables are made from the Unicode Character Database
 # (LICENSE-UNICODE).
 license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 edition = "2024"
-description = "Fabric UI's Unicode character data: marks, emoji, line breaks, and (with features) bidi classes, scripts and Arabic joining."
+description = "Fabric UI's Unicode character data: marks, emoji, line breaks, and (with features) bidi classes, scripts, Arabic joining and normalisation."
 repository = "https://github.com/Wyrdloom/FabricUI"
 keywords = ["unicode", "ucd", "line-break", "emoji"]
 categories = ["text-processing", "internationalization"]
@@ -19,6 +19,8 @@ path = "src/lib.rs"
 bidi = []
 # Each character's script and Arabic joining type, for shaping scripts that need them.
 scripts = []
+# Canonical combining classes, decompositions and compositions, for normalising text.
+normalization = []
 
 # docs.rs documents every feature
 [package.metadata.docs.rs]

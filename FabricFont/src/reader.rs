@@ -1,5 +1,23 @@
 //! Reading big-endian values from font data, without panicking on short data.
 
+#[cfg(test)]
+thread_local! {
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The values this thread has read from font data: tests compare the work done reading a font
+/// with the work charged for it, whatever path the font sends it down.
+#[cfg(test)]
+pub(crate) fn reads() -> usize {
+    READS.with(|r| r.get())
+}
+
+#[inline]
+fn count_read() {
+    #[cfg(test)]
+    READS.with(|r| r.set(r.get() + 1));
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Reader<'a> {
     pub data: &'a [u8],
@@ -14,14 +32,16 @@ impl<'a> Reader<'a> {
         Reader { data, at }
     }
     pub fn skip(&mut self, n: usize) {
-        self.at += n;
+        self.at = self.at.saturating_add(n);
     }
     pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        count_read();
         let b = self.data.get(self.at..self.at.checked_add(n)?)?;
         self.at += n;
         Some(b)
     }
     pub fn u8(&mut self) -> Option<u8> {
+        count_read();
         let v = *self.data.get(self.at)?;
         self.at += 1;
         Some(v)
@@ -43,6 +63,12 @@ impl<'a> Reader<'a> {
     pub fn i32(&mut self) -> Option<i32> {
         self.u32().map(|v| v as i32)
     }
+}
+
+/// `len` bytes of `data` from `start`, if they're all there (and None rather than overflowing
+/// for a start and length a font gives that add up past what an address can hold).
+pub(crate) fn slice(data: &[u8], start: usize, len: usize) -> Option<&[u8]> {
+    data.get(start..start.checked_add(len)?)
 }
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Option<u16> {
@@ -77,5 +103,15 @@ mod tests {
         r.skip(2);
         assert_eq!((r.u16(), r.u8(), r.u8()), (None, Some(3), None));
         assert_eq!((u16_at(&data, usize::MAX), Reader::at(&data, usize::MAX).bytes(4)), (None, None));
+    }
+
+    #[test]
+    fn a_slice_past_what_an_address_holds_is_none() {
+        // As a 32-bit table record's offset 0xFFFFFFF0 and length 0x20 are
+        let data = [1, 2, 3, 4];
+        assert_eq!((slice(&data, usize::MAX - 0x0f, 0x20), slice(&data, 1, 2)), (None, Some(&data[1..3])));
+        let mut r = Reader::at(&data, usize::MAX - 1);
+        r.skip(8);
+        assert_eq!(r.u8(), None);
     }
 }

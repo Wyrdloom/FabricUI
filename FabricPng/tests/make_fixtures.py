@@ -57,3 +57,12 @@ open('palette.png', 'wb').write(png(3, 8, index, 1, palette=pal, trns=bytes(p[3]
 W, H = 4, 1
 open('grey2.png', 'wb').write(png(0, 2, lambda pts: bytes([0b00011011]), 1))
 open('grey2trns.png', 'wb').write(png(0, 2, lambda pts: bytes([0b00011011]), 1, trns=struct.pack('>H', 1)))
+# Data that inflates to more than the rows need, which libpng warns of and Pillow and browsers show:
+# 4 x 4 RGB, every pixel (200, 10, 10), then 20 bytes more
+W, H = 4, 4
+raw = b''.join(b'\0' + bytes([200, 10, 10]) * W for _ in range(H)) + bytes(20)
+open('extra.png', 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))
+                              + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
+# An index past the palette, which libpng and Pillow show as black: 2 x 1, a palette of red alone, indexes 0 and 5
+W, H = 2, 1
+open('palette_index.png', 'wb').write(png(3, 8, lambda pts: bytes([0, 5]), 1, palette=b'\xff\x00\x00'))

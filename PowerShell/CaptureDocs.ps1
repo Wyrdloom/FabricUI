@@ -19,24 +19,30 @@ Files there that no example makes any more are removed. Nothing else in the webs
 Needs ffmpeg and ImageMagick (magick). The work folder is ~/.cache/fabric-ui-docs.
 
 .PARAMETER Website
-The Wyrdloom website's repository. Default: ../../Websites/Wyrdloom from this repository.
+Where the Wyrdloom website's repository is checked out. Default: $env:WYRDLOOM_WEBSITE.
 
 .PARAMETER Only
 Only these shots (their names in examples/docs.rs); the others are left as they are.
 
 .EXAMPLE
-./PowerShell/CaptureDocs.ps1
+./PowerShell/CaptureDocs.ps1 -Website <website checkout>
 
 .EXAMPLE
-./PowerShell/CaptureDocs.ps1 -Only overview, overview-tour
+./PowerShell/CaptureDocs.ps1 -Website <website checkout> -Only overview, overview-tour
 #>
 param(
     [string]$Website,
     [string[]]$Only = @()
 )
 $ErrorActionPreference = 'Stop'
+# Exit codes are checked here, after each program: one ending non-zero on purpose (git show of a file new since the
+# last commit) mustn't throw, as it does where whatever runs this turned this on (Task Proxy's commit script does)
+$PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $Website) { $Website = Join-Path $root '../../Websites/Wyrdloom' }
+if (-not $Website) { $Website = $env:WYRDLOOM_WEBSITE }
+if (-not $Website -or -not (Test-Path (Join-Path $Website 'webapp/root_files'))) {
+    throw "Give -Website (or set WYRDLOOM_WEBSITE): where the Wyrdloom website's repository is checked out."
+}
 $Website = (Resolve-Path $Website).Path
 foreach ($tool in 'cargo', 'ffmpeg', 'magick') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool isn't installed." }

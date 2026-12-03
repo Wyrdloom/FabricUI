@@ -1,6 +1,6 @@
 [package]
 name = "fabric_font"
-version = "0.1.56"
+version = "0.1.57"
 # MIT or Apache 2.0 for the code; the fonts its tests read (tests/fonts) are Noto subsets under the
 # SIL Open Font License.
 license = "(MIT OR Apache-2.0) AND OFL-1.1"

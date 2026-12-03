@@ -8,8 +8,8 @@ use fabric_ui::{Context, Direction, Rect, Ui, UiRenderer, vec2};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 /// What the UI shows and edits. Fabric UI keeps none of it: the app owns its state.
@@ -43,6 +43,8 @@ struct App {
     input: WinitInput,
     start: Instant,
     hello: Hello,
+    /// What the event loop waits for after the last frame.
+    flow: ControlFlow,
 }
 
 impl App {
@@ -91,14 +93,28 @@ impl App {
         }
         gpu.queue.submit([encoder.finish()]);
         frame.present();
-        // A caret blinking or a tooltip waiting: draw again soon
-        if out.needs_repaint {
+        // A caret blinking or a tooltip waiting, or input waiting for a frame of its own (a key
+        // after Tab, or pressed with other modifiers): draw again soon
+        if out.needs_repaint || self.input.has_events() {
             gpu.window.request_redraw();
         }
+        // Text left out for want of room in the glyph atlas: drawn again in a while
+        self.flow = fabric_ui::winit_input::control_flow(&out, Instant::now());
     }
 }
 
 impl ApplicationHandler for App {
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        if let (StartCause::ResumeTimeReached { .. }, Some(gpu)) = (cause, &self.gpu) {
+            self.flow = ControlFlow::Wait;
+            gpu.window.request_redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(self.flow);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
@@ -150,6 +166,6 @@ impl ApplicationHandler for App {
 
 fn main() {
     let event_loop = EventLoop::new().unwrap();
-    let mut app = App { gpu: None, ctx: Context::new(), input: WinitInput::new(1.0), start: Instant::now(), hello: Hello { clicks: 0, volume: 0.5 } };
+    let mut app = App { gpu: None, ctx: Context::new(), input: WinitInput::new(1.0), start: Instant::now(), hello: Hello { clicks: 0, volume: 0.5 }, flow: ControlFlow::Wait };
     event_loop.run_app(&mut app).unwrap();
 }

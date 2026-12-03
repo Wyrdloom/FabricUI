@@ -46,7 +46,7 @@ pub enum JoiningType {
     Left,
     /// Joins on both sides.
     Dual,
-    /// Joins on both sides, without changing its own shape (tatweel, ZWJ).
+    /// Joins on both sides and makes its neighbours join (tatweel, ZWJ); shaped as a dual-joining letter.
     Causing,
 }
 

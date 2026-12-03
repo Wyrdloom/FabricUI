@@ -1,0 +1,28 @@
+[package]
+name = "fabric_gtk"
+version = "0.1.56"
+license.workspace = true
+edition = "2024"
+description = "Fabric UI in a GTK 3 window on Linux: frames drawn with wgpu into a drawing area, and GTK's input (IME too) turned into Fabric UI's."
+repository = "https://github.com/Wyrdloom/FabricUI"
+keywords = ["gui", "gtk", "wgpu", "linux", "ui"]
+categories = ["gui"]
+
+[lib]
+name = "fabric_gtk"
+path = "src/lib.rs"
+
+[dependencies]
+# Fabric UI without winit: GTK has the window.
+fabric_ui.workspace = true
+
+# GTK is only on Linux. On other systems this crate has only its conversions, so a workspace build
+# there still works; apps add the crate on Linux alone.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+wgpu = "29.0"
+
+[dev-dependencies]
+# The window example fills in what the bundled font lacks (Chinese, Japanese) from the system's
+# fonts, so text composed with an input method shows.
+fabric_ui = { workspace = true, features = ["system-fonts"] }

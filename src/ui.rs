@@ -1,11 +1,22 @@
 //! `Ui`: lays widgets out in a region and reports how the user interacts with them.
 
+use crate::access::{AccessAction, AccessNode, AccessTree, Role};
 use crate::context::{Context, CursorIcon, Id};
+use crate::input::{InputEvent, Key, Modifiers};
 use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::paint::{LayerId, TextureId};
 use crate::text::{FontId, Galley};
 use crate::theme::Theme;
 use std::hash::Hash;
+
+/// Seconds and points within which presses count as a double or triple click: one constant for
+/// every widget that counts them (`interact`, rich text, the code editor).
+pub(crate) const MULTI_CLICK_TIME: f64 = 0.35;
+pub(crate) const MULTI_CLICK_DISTANCE: f32 = 4.0;
+/// How far the pointer moves, held on a widget, before it's a drag and not a click: one
+/// constant for every widget that tells them apart (fields, the terminal, rich text, the code
+/// editor, tabs, drag and drop).
+pub(crate) const DRAG_THRESHOLD: f32 = 4.0;
 
 /// Which way widgets are placed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -21,15 +32,22 @@ pub enum Direction {
 pub struct Sense {
     pub click: bool,
     pub drag: bool,
-    /// Takes keyboard focus when clicked.
+    /// Takes keyboard focus when clicked, and the keys while it has it (a text field).
     pub focusable: bool,
+    /// In the Tab order: Tab reaches it, and Enter or Space press it when it isn't a text field.
+    pub tab: bool,
 }
 
 impl Sense {
-    pub const HOVER: Sense = Sense { click: false, drag: false, focusable: false };
-    pub const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
-    pub const DRAG: Sense = Sense { click: true, drag: true, focusable: false };
-    pub const FOCUS: Sense = Sense { click: true, drag: true, focusable: true };
+    pub const HOVER: Sense = Sense { click: false, drag: false, focusable: false, tab: false };
+    pub const CLICK: Sense = Sense { click: true, drag: false, focusable: false, tab: true };
+    /// Dragged, and not in the Tab order (a scrollbar, a picker's square).
+    pub const DRAG: Sense = Sense { click: true, drag: true, focusable: false, tab: false };
+    pub const FOCUS: Sense = Sense { click: true, drag: true, focusable: true, tab: true };
+    /// Clicked, and not in the Tab order (a part of a widget that Tab reaches another way).
+    pub const CLICK_NO_TAB: Sense = Sense { click: true, drag: false, focusable: false, tab: false };
+    /// Dragged, and in the Tab order (a slider, changed with the arrow keys).
+    pub const DRAG_TAB: Sense = Sense { click: true, drag: true, focusable: false, tab: true };
 }
 
 /// How the user interacted with a widget this frame.
@@ -43,7 +61,11 @@ pub struct Response {
     pub pressed: bool,
     /// The primary button went down and up on it.
     pub clicked: bool,
+    /// The second click of quick ones in a row at about the same place.
     pub double_clicked: bool,
+    /// The third: after it, the next click starts again, as desktop toolkits count them (a
+    /// triple click is never a second double click).
+    pub triple_clicked: bool,
     pub secondary_clicked: bool,
     /// Held down on it (it's the active widget).
     pub is_pointer_down: bool,
@@ -69,6 +91,12 @@ impl Response {
     pub fn hovered(&self) -> bool {
         self.hovered
     }
+    /// Held with the primary button, or let go of it this frame: a drag follows the pointer
+    /// in the frame it's let go too, where it may have moved (or been pressed: the press and
+    /// the release can come in one frame).
+    pub(crate) fn primary_held(&self) -> bool {
+        (self.is_pointer_down || self.drag_released) && !self.secondary_drag
+    }
     /// Combines two responses for one composite widget (e.g. a label and its field).
     pub fn union(mut self, o: Response) -> Response {
         self.rect = self.rect.union(&o.rect);
@@ -76,6 +104,7 @@ impl Response {
         self.pressed |= o.pressed;
         self.clicked |= o.clicked;
         self.double_clicked |= o.double_clicked;
+        self.triple_clicked |= o.triple_clicked;
         self.secondary_clicked |= o.secondary_clicked;
         self.is_pointer_down |= o.is_pointer_down;
         self.secondary_drag |= o.secondary_drag;
@@ -115,6 +144,15 @@ pub struct Ui<'a> {
     pub(crate) counter: u64,
     /// Panels flowing into columns (see `flow`): None, one after another down the UI.
     pub(crate) flow: Option<Flow>,
+    /// The accessibility node widgets placed here hang under.
+    pub(crate) access_parent: Id,
+    /// The focus scope widgets placed here are in (a modal dialog's), for Tab.
+    pub(crate) focus_scope: Option<Id>,
+    /// Inside a scroll area (None outside one, and in a popup): what could be seen here were
+    /// every scroll area round it scrolled to it, its clip without their tops and bottoms (cut
+    /// by the panes placed in them, as `clip` is; across, `clip` says). A widget out of sight
+    /// in it can be scrolled into view when the keyboard reaches it.
+    pub(crate) scroll_view: Option<Rect>,
 }
 
 /// Panels flowing into columns (`Ui::flow`), as they're placed.
@@ -138,6 +176,23 @@ pub(crate) struct Flow {
     heights: Vec<f32>,
 }
 
+/// Tags the automatic ids' sources (`Ui::next_id`), so a number given to `push_id` or `make_id`
+/// never makes one of them.
+pub(crate) const AUTO: &str = "\u{0}fabric-ui auto id";
+
+/// `v`, or `or` when it isn't a finite number (NaN or infinite from the app's arithmetic).
+pub(crate) fn finite_or(v: f32, or: f32) -> f32 {
+    if v.is_finite() { v } else { or }
+}
+
+/// `r` with nothing that isn't a finite number: a corner that isn't at `at`, and a far corner
+/// that isn't at the near one (no size).
+pub(crate) fn sane_rect(r: Rect, at: Vec2) -> Rect {
+    let min = vec2(finite_or(r.min.x, at.x), finite_or(r.min.y, at.y));
+    let max = vec2(finite_or(r.max.x, min.x), finite_or(r.max.y, min.y));
+    Rect::from_min_max(min, max)
+}
+
 /// What a flow keeps from frame to frame: its panels' heights.
 #[derive(Default, Clone)]
 struct FlowMemory {
@@ -146,7 +201,10 @@ struct FlowMemory {
 
 impl<'a> Ui<'a> {
     pub(crate) fn root(ctx: &'a mut Context, rect: Rect, id: Id) -> Ui<'a> {
-        Ui { ctx, id, layout: Layout::new(rect, Direction::Vertical), clip: rect, layer: LayerId::Background, enabled: true, counter: 0, flow: None }
+        let rect = sane_rect(rect, Vec2::ZERO);
+        ctx.access.node(id, AccessTree::ROOT, Role::Group, rect);
+        ctx.memory.screen_rect = ctx.memory.screen_rect.union(&rect);
+        Ui { ctx, id, layout: Layout::new(rect, Direction::Vertical), clip: rect, layer: LayerId::Background, enabled: true, counter: 0, flow: None, access_parent: id, focus_scope: None, scroll_view: None }
     }
 
     pub fn ctx(&mut self) -> &mut Context {
@@ -185,10 +243,12 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// An id for the next widget: from this UI's id and its position among its siblings.
+    /// An id for the next widget: from this UI's id and its position among its siblings. Its
+    /// source is tagged (`AUTO`), so it's never the id `push_id` or `make_id` give a number (a
+    /// list's index) in the same UI.
     pub fn next_id(&mut self) -> Id {
         self.counter += 1;
-        self.id.with(self.counter)
+        self.id.with((AUTO, self.counter))
     }
     /// An id from a source of your own (stable when the widgets around it change).
     pub fn make_id(&self, source: impl Hash) -> Id {
@@ -201,6 +261,8 @@ impl<'a> Ui<'a> {
     /// rest of the row.
     pub fn allocate(&mut self, size: Vec2) -> Rect {
         let spacing = self.ctx.theme.item_spacing;
+        // (A size that isn't a number, or is infinite other than the rest of the row, is none)
+        let size = vec2(if size.x == f32::INFINITY { size.x } else { finite_or(size.x, 0.0) }, finite_or(size.y, 0.0));
         let l = &mut self.layout;
         let w = if size.x.is_infinite() { (l.max_rect.max.x - l.cursor.x).max(0.0) } else { size.x };
         let rect = match l.dir {
@@ -227,6 +289,7 @@ impl<'a> Ui<'a> {
 
     /// Empty space along the layout direction.
     pub fn add_space(&mut self, amount: f32) {
+        let amount = finite_or(amount, 0.0);
         match self.layout.dir {
             Direction::Vertical => self.layout.cursor.y += amount,
             Direction::Horizontal { .. } => self.layout.cursor.x += amount,
@@ -309,6 +372,14 @@ impl<'a> Ui<'a> {
     /// A child UI placed in `rect` (doesn't reserve space in this one).
     pub fn child_ui(&mut self, rect: Rect, dir: Direction) -> Ui<'_> {
         let id = self.next_id();
+        self.child_ui_with_id(rect, dir, id)
+    }
+
+    /// A child UI with ids made from `id`, not from its place among this UI's widgets: a popup,
+    /// which comes and goes without changing the ids of the widgets after it (their state,
+    /// and focus on them, would otherwise be lost while it's open).
+    pub(crate) fn child_ui_with_id(&mut self, rect: Rect, dir: Direction, id: Id) -> Ui<'_> {
+        let rect = sane_rect(rect, self.layout.cursor);
         Ui {
             ctx: self.ctx,
             id,
@@ -318,20 +389,28 @@ impl<'a> Ui<'a> {
             enabled: self.enabled,
             counter: 0,
             flow: None,
+            access_parent: self.access_parent,
+            focus_scope: self.focus_scope,
+            scroll_view: self.scroll_view,
         }
     }
 
     /// A child UI placed in `rect` whose drawing is clipped to it (a card, a pane). Doesn't
     /// reserve space in this one.
     pub fn child_ui_clipped(&mut self, rect: Rect, dir: Direction) -> Ui<'_> {
+        let rect = sane_rect(rect, self.layout.cursor);
         let clip = self.clip.intersect(&rect);
         let mut child = self.child_ui(rect, dir);
         child.clip = clip;
+        child.scroll_view = child.scroll_view.map(|v| v.intersect(&rect));
         child
     }
 
     /// Reserves `rect` (anywhere: placed by hand) as used, so containers (a scroll area) count it.
     pub fn reserve(&mut self, rect: Rect) {
+        if !(rect.min.x.is_finite() && rect.min.y.is_finite() && rect.max.x.is_finite() && rect.max.y.is_finite()) {
+            return;
+        }
         self.layout.used = self.layout.used.union(&rect);
         if let Direction::Vertical = self.layout.dir {
             self.layout.cursor.y = self.layout.cursor.y.max(rect.max.y + self.ctx.theme.item_spacing.y);
@@ -430,18 +509,36 @@ impl<'a> Ui<'a> {
 
     /// Hit-tests `rect` for widget `id` and updates the shared interaction state.
     pub fn interact(&mut self, rect: Rect, id: Id, sense: Sense) -> Response {
+        let area = self.current_area();
+        let ring_area = self.ctx.painter.current_area().map(|(i, _)| i).filter(|_| self.layer != LayerId::Background);
+        // (Behind an open modal dialog nothing takes the pointer, in whichever root UI it's in)
+        let blocked = self.behind_modal() || self.ctx.input.pointer.is_some_and(|p| self.ctx.pointer_blocked(p, area));
+        // A modal dialog opened while this was held (a slider or splitter dragged, a tab):
+        // the drag ends, unreleased, so moving over the dialog changes nothing behind it
+        if self.ctx.memory.active == Some(id) && self.behind_modal() {
+            self.ctx.memory.active = None;
+            self.ctx.memory.active_dragged = false;
+        }
+        self.note_scope(id);
         let input = &self.ctx.input;
         let mem = &mut self.ctx.memory;
         let mut r = Response { id, rect, enabled: self.enabled, ..Default::default() };
         let pointer = input.pointer;
-        let blocked = self.layer == LayerId::Background
-            && pointer.is_some_and(|p| mem.popup_rects_prev.iter().any(|pr| pr.contains(p)));
         let over = pointer.is_some_and(|p| rect.contains(p) && self.clip.contains(p)) && !blocked;
         let someone_else_active = mem.active.is_some_and(|a| a != id);
         r.has_focus = mem.focus == Some(id);
+        mem.hit_rects.insert(id, rect.intersect(&self.clip));
         if !self.enabled {
+            // A widget drawn disabled gives up focus, so it takes no keys
+            if r.has_focus {
+                mem.set_focus(None);
+                r.has_focus = false;
+            }
             r.hovered = over && !someone_else_active;
             return r;
+        }
+        if r.has_focus {
+            mem.focus_ring = Some((rect, self.clip, self.layer, ring_area));
         }
         r.hovered = over && !someone_else_active;
         if r.hovered {
@@ -451,20 +548,39 @@ impl<'a> Ui<'a> {
         if r.hovered && (sense.click || sense.drag || sense.focusable) {
             self.ctx.output.wants_pointer = true;
         }
+        if sense.tab {
+            self.tab_stop(id, rect);
+        }
         if !(sense.click || sense.drag || sense.focusable) {
             return r;
         }
+        self.ctx.memory.focus_targets.insert(id);
+        // Pressed from the keyboard (Enter or Space while focused, in view and not behind a
+        // modal dialog), or by a screen reader
+        if sense.click && !sense.focusable {
+            let keyed = r.has_focus && self.keys_reach(rect) && (self.consume_plain_key(Key::Enter) || self.consume_plain_key(Key::Space));
+            let asked = self.take_access_request(id, |a| *a == AccessAction::Click).is_some();
+            if keyed || asked {
+                r.clicked = true;
+            }
+        }
+        let input = &self.ctx.input;
+        let mem = &mut self.ctx.memory;
         // Movement counts from the frame a drag starts (not from where the pointer was before)
         let mut started = false;
         if r.hovered && input.primary.pressed {
             started = true;
             mem.active = Some(id);
             mem.active_secondary = false;
+            mem.active_dragged = false;
             mem.drag_origin = pointer.unwrap_or_default();
+            mem.press_time = input.click_time();
+            mem.press_number = mem.presses;
             r.pressed = true;
             if sense.focusable {
-                mem.focus = Some(id);
+                mem.set_focus(Some(id));
                 mem.focus_claimed = true;
+                mem.reveal_focus = false;
                 r.has_focus = true;
             }
         }
@@ -473,9 +589,18 @@ impl<'a> Ui<'a> {
             started = true;
             mem.active = Some(id);
             mem.active_secondary = true;
+            mem.active_dragged = false;
             mem.drag_origin = pointer.unwrap_or_default();
         }
-        if r.hovered && input.secondary.released && !(mem.active == Some(id) && mem.active_secondary) {
+        // A secondary press held on a drag widget is a drag once the pointer goes past the
+        // threshold from where it was pressed (a slider's fine adjustment), in a frame it's held
+        // or the one it's let go: then letting go isn't a click (no context menu). Held still,
+        // it's a click as on any other widget
+        if mem.active == Some(id) && mem.active_secondary
+            && pointer.is_some_and(|p| (p - mem.drag_origin).length() > DRAG_THRESHOLD) {
+                mem.active_dragged = true;
+            }
+        if r.hovered && input.secondary.released && !(mem.active == Some(id) && mem.active_secondary && mem.active_dragged) {
             r.secondary_clicked = true;
         }
         if mem.active == Some(id) && mem.active_secondary {
@@ -493,15 +618,402 @@ impl<'a> Ui<'a> {
                 }
             if input.primary.released {
                 r.drag_released = true;
-                if r.hovered {
+                // (Not a click when it was dragged away and brought back, or the drag cancelled)
+                if r.hovered && !mem.active_dragged {
                     r.clicked = true;
-                    let now = input.time;
-                    r.double_clicked = mem.last_click.is_some_and(|(lid, t)| lid == id && now - t < 0.35);
-                    mem.last_click = Some((id, now));
+                    // (Timed from press to press, as desktop toolkits count them: a release
+                    // reaches a frame of its own or its press's by chance)
+                    let now = mem.press_time;
+                    // (Pressed again near where the first was, with no press between, and not
+                    // after a clock gone back)
+                    let (at, number) = (mem.drag_origin, mem.press_number);
+                    let again = mem.last_click.is_some_and(|(lid, t, p, _, n)| lid == id && n + 1 == number && (0.0..MULTI_CLICK_TIME).contains(&(now - t)) && (at - p).length() < MULTI_CLICK_DISTANCE);
+                    let count = match mem.last_click {
+                        Some((_, _, _, n, _)) if again => n % 3 + 1,
+                        _ => 1,
+                    };
+                    r.double_clicked = count == 2;
+                    r.triple_clicked = count == 3;
+                    mem.last_click = Some((id, now, at, count, number));
                 }
             }
         }
         r
+    }
+
+    /// Whether widget `id` is held (or let go this frame) with the secondary button, dragged
+    /// past the threshold: letting go of it is no right click.
+    pub(crate) fn secondary_dragged(&self, id: Id) -> bool {
+        let mem = &self.ctx.memory;
+        mem.active == Some(id) && mem.active_secondary && mem.active_dragged
+    }
+
+    /// Whether the primary press held on the widget of `r` became a drag: the pointer went
+    /// past `DRAG_THRESHOLD` from where it was pressed, in a frame it was held or the frame it
+    /// was let go, wherever it is now. Called each of those frames. The first time, it's marked
+    /// dragged (`active_dragged`), so letting go isn't a click; let go in the frame it went
+    /// past, the click interact counted is taken back, nor is it the first of a double click.
+    pub(crate) fn press_dragged(&mut self, r: &mut Response) -> bool {
+        let mem = &mut self.ctx.memory;
+        if !r.primary_held() || mem.active != Some(r.id) {
+            return false;
+        }
+        if self.ctx.input.pointer.is_some_and(|p| (p - mem.drag_origin).length() > DRAG_THRESHOLD) {
+            mem.active_dragged = true;
+        }
+        if mem.active_dragged && r.drag_released {
+            r.clicked = false;
+            r.double_clicked = false;
+            r.triple_clicked = false;
+            mem.last_click = None;
+        }
+        mem.active_dragged
+    }
+
+    /// Widget `id` at `rect` placed in the Tab order. One out of view that no scroll area can
+    /// bring into view is passed over by Tab; one Tab or a screen reader just focused is
+    /// scrolled into view.
+    pub(crate) fn tab_stop(&mut self, id: Id, rect: Rect) {
+        let hidden = self.hidden(rect);
+        let revealable = self.revealable(rect);
+        // (A link's stop: drawn in a toast, a screen reader may reach it over a modal dialog)
+        if self.on_top() {
+            self.ctx.memory.on_top.insert(id);
+        }
+        let mem = &mut self.ctx.memory;
+        mem.focus_order.push((id, self.focus_scope));
+        mem.focusable_now.insert(id);
+        if hidden && !revealable {
+            mem.hidden_stops.insert(id);
+        }
+        if mem.focus == Some(id) {
+            mem.focus_drawn = Some(crate::context::FocusDrawn { id, rect, clip: self.clip, sized: rect.is_positive() });
+        }
+        if mem.focus == Some(id) && mem.reveal_focus {
+            mem.reveal_focus = false;
+            if revealable {
+                self.reveal(rect);
+            }
+        }
+    }
+
+    // A scroll request (`scroll_to_rect`: focus revealed here, a tree's row or a dropdown's
+    // option moved to with a key) is taken by the innermost scroll area round the widget asking,
+    // which scrolls it into what can be seen of it (not its whole view: an area taller than the
+    // window, or partly scrolled out of the one round it) as far as it can, and asks the area
+    // round it for the rest, in the same popup or dialog: a popup, a dialog (a modal one
+    // included) and a toast drop a request made in them that no scroll area of their own took,
+    // so nothing it opened over scrolls (`popup_ui`, `popup_area_at`), and a request from in a modal dialog never
+    // scrolls what's behind it. Nothing behind an open modal dialog scrolls, whoever asks (the
+    // app's own `scroll_to_rect` there included): a scroll area behind it takes the request and
+    // drops it. A request no scroll area takes is dropped at the frame's end.
+
+    /// Whether a scroll area this UI is in can scroll `rect` into view: they scroll up and
+    /// down, so one beside what can be seen stays out of it, as does one cut off by a clip
+    /// that isn't a scroll area's (a pane shut to nothing, a table's column scrolled aside).
+    pub(crate) fn revealable(&self, rect: Rect) -> bool {
+        self.scroll_view.is_some_and(|v| {
+            let (left, right) = (self.clip.min.x.max(v.min.x), self.clip.max.x.min(v.max.x));
+            rect.min.x < right && rect.max.x > left && rect.min.y <= v.max.y && rect.max.y >= v.min.y && v.min.y < v.max.y
+        })
+    }
+
+    /// Scrolls the scroll areas this UI is in to show `rect`, when it isn't all in sight (in
+    /// this UI's clip, in the window: what every area round it, and the window, shows; a
+    /// dialog's or a popup's clip is everything).
+    fn reveal(&mut self, rect: Rect) {
+        let seen = self.seen_clip();
+        let shown = rect.min.y >= seen.min.y && rect.max.y <= seen.max.y;
+        if !shown {
+            self.scroll_to_rect(rect);
+            // (The area scrolls after drawing what's in it: drawn again where it moved to)
+            self.ctx.output.needs_repaint = true;
+        }
+    }
+
+    /// Where the focused widget was drawn so far this frame, taken before drawing what an area
+    /// that may scroll after drawing it holds: given back to `focus_scrolled` after.
+    pub(crate) fn focus_drawn_before(&mut self) -> Option<crate::context::FocusDrawn> {
+        self.ctx.memory.focus_drawn.take()
+    }
+
+    /// An area whose content was drawn seen in `clip` moved it by `d` after drawing it (the
+    /// wheel, its scrollbar, a scroll request): the focused widget, when drawn in it, is in sight
+    /// where it moved to, not where it was drawn (2026-12-03: in sight as drawn, a scrolling
+    /// dialog that grew pulled it back into view, undoing the wheel). `before` is what
+    /// `focus_drawn_before` took.
+    pub(crate) fn focus_scrolled(&mut self, before: Option<crate::context::FocusDrawn>, d: Vec2, clip: Rect) {
+        let mem = &mut self.ctx.memory;
+        let Some(f) = mem.focus_drawn.as_mut() else {
+            mem.focus_drawn = before;
+            return;
+        };
+        if f.sized {
+            // (Seen in no clip of its own inside the area, all of it moves into what the area
+            // shows; else only what was seen of it, its own clip moving with it)
+            let seen = if f.clip == clip { f.rect } else { f.rect.intersect(&f.clip) };
+            f.rect = seen.translate(d);
+            f.clip = clip;
+        }
+    }
+
+    /// Whether none of `rect` is in view in this UI (a rect with no size is never out of view).
+    pub(crate) fn hidden(&self, rect: Rect) -> bool {
+        rect.is_positive() && !rect.intersect(&self.clip).is_positive()
+    }
+
+    /// Whether keys may press a widget at `rect` placed here: it's in view, and this UI takes
+    /// keys (`takes_keys`).
+    pub(crate) fn keys_reach(&self, rect: Rect) -> bool {
+        self.takes_keys() && !self.hidden(rect)
+    }
+
+    // --- The input gate ----------------------------------------------------------------
+    //
+    // Every key, character, paste and screen reader's request a widget acts on is taken through
+    // these, never from `Context` or `input.events` directly: they give nothing to a disabled UI,
+    // or to one behind an open modal dialog, so no handler can forget to check (a menu bar behind
+    // a dialog opening on F10, a field focused behind one copying on Ctrl+C). `Context`'s own
+    // `consume_key` and `consume_shortcut` are for an app's shortcuts outside any UI.
+
+    /// Whether keys, typing and a screen reader's requests reach widgets placed here: this UI is
+    /// enabled, and no modal dialog is open or this is in the open one.
+    pub fn takes_keys(&self) -> bool {
+        self.enabled && !self.behind_modal()
+    }
+
+    /// Whether what's placed here is in a popup put over everything, an open modal dialog
+    /// included (toasts).
+    fn on_top(&self) -> bool {
+        self.layer != LayerId::Background && self.ctx.painter.in_top_area()
+    }
+
+    /// Notes the focus scope widget `id` is placed in, and whether it's on top (`on_top`): a
+    /// screen reader's requests reach it while a modal dialog is open only when it's in the
+    /// dialog's scope or on top.
+    fn note_scope(&mut self, id: Id) {
+        if let Some(s) = self.focus_scope {
+            self.ctx.memory.scopes.insert(id, s);
+        }
+        if self.on_top() {
+            self.ctx.memory.on_top.insert(id);
+        }
+    }
+
+    /// Whether a modal dialog is open and this isn't in it (or in a dialog drawn in it), nor in
+    /// a popup over it (toasts).
+    pub(crate) fn behind_modal(&self) -> bool {
+        if self.on_top() {
+            return false;
+        }
+        let m = &self.ctx.memory;
+        // (Last frame's dialog first: one open is drawn after what's behind it)
+        let modal = m.modal_scope_prev.or(m.modal_scope);
+        modal.is_some_and(|modal| !self.focus_scope.is_some_and(|s| m.in_scope(s, modal)))
+    }
+
+    /// Whether `key` was pressed this frame, whatever modifiers are held; the press is taken.
+    /// Never while this UI doesn't take keys (`takes_keys`).
+    pub fn consume_key(&mut self, key: Key) -> bool {
+        self.takes_keys() && self.ctx.consume_key(key)
+    }
+
+    /// Whether `key` was pressed with no command, Ctrl or Alt held (Shift may be); the press is
+    /// taken. Never while this UI doesn't take keys.
+    pub fn consume_plain_key(&mut self, key: Key) -> bool {
+        self.takes_keys() && self.ctx.consume_plain_key(key)
+    }
+
+    /// A screen reader's request for widget `id` this frame matching `want`, taken; never while
+    /// this UI doesn't take keys.
+    pub(crate) fn take_access_request(&mut self, id: Id, want: impl Fn(&AccessAction) -> bool) -> Option<AccessAction> {
+        if !self.takes_keys() {
+            return None;
+        }
+        self.ctx.take_access_request(id, want)
+    }
+
+    /// The first of this frame's input events `want` picks (a character typed, Alt tapped),
+    /// taken; never while this UI doesn't take keys.
+    pub(crate) fn take_event(&mut self, want: impl Fn(&InputEvent) -> bool) -> Option<InputEvent> {
+        if !self.takes_keys() {
+            return None;
+        }
+        let i = self.ctx.input.events.iter().position(want)?;
+        Some(self.ctx.input.events.remove(i))
+    }
+
+    /// Every one of this frame's input events, taken for a widget to use what it will of them
+    /// and give the rest back (`give_back_events`); none while this UI doesn't take keys.
+    pub(crate) fn take_events(&mut self) -> Vec<InputEvent> {
+        if !self.takes_keys() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.ctx.input.events)
+    }
+
+    /// Events taken with `take_events` that weren't used, back for other widgets.
+    pub(crate) fn give_back_events(&mut self, mut events: Vec<InputEvent>) {
+        events.append(&mut self.ctx.input.events);
+        self.ctx.input.events = events;
+    }
+
+    /// This frame's input events, read without taking them (letters typed for type-ahead);
+    /// none while this UI doesn't take keys.
+    pub(crate) fn events(&self) -> &[InputEvent] {
+        if !self.takes_keys() {
+            return &[];
+        }
+        &self.ctx.input.events
+    }
+
+    /// A screen reader's request to scroll widget `id` into view, taken. Seeing isn't acting,
+    /// so a disabled UI takes it too; one behind an open modal dialog doesn't.
+    pub(crate) fn take_scroll_into_view(&mut self, id: Id) -> bool {
+        !self.behind_modal() && self.ctx.take_access_request(id, |a| matches!(a, AccessAction::ScrollIntoView)).is_some()
+    }
+
+    // The wheel is the pointer's: it scrolls what the pointer reaches (`pointer_over`), and a
+    // disabled widget still scrolls to be read. Nothing behind an open modal dialog scrolls,
+    // whether or not the dialog's backdrop was drawn over it yet.
+
+    /// This frame's wheel when the pointer reaches `rect` from this UI (zero otherwise, and
+    /// behind an open modal dialog), read without taking it.
+    pub(crate) fn wheel_over(&self, rect: Rect) -> Vec2 {
+        if self.behind_modal() || !self.pointer_over(rect) {
+            return Vec2::ZERO;
+        }
+        self.ctx.input.wheel
+    }
+
+    /// The wheel's sideways turn over `rect` (`wheel_over`), taken so nothing around it
+    /// scrolls too.
+    pub(crate) fn take_wheel_x(&mut self, rect: Rect) -> f32 {
+        let x = self.wheel_over(rect).x;
+        if x != 0.0 {
+            self.ctx.input.wheel.x = 0.0;
+        }
+        x
+    }
+
+    /// The wheel's turn up or down over `rect` (`wheel_over`), taken.
+    pub(crate) fn take_wheel_y(&mut self, rect: Rect) -> f32 {
+        let y = self.wheel_over(rect).y;
+        if y != 0.0 {
+            self.ctx.input.wheel.y = 0.0;
+        }
+        y
+    }
+
+    /// The popup this UI draws in (None: the window, under every popup).
+    pub(crate) fn current_area(&self) -> Option<Id> {
+        if self.layer == LayerId::Background {
+            return None;
+        }
+        self.ctx.painter.current_area().map(|(_, id)| id)
+    }
+
+    /// Whether the pointer is over `rect` and can reach it from this UI: inside its clip, not
+    /// under a popup drawn over it, and not behind an open modal dialog.
+    pub fn pointer_over(&self, rect: Rect) -> bool {
+        !self.behind_modal() && self.ctx.input.pointer.is_some_and(|p| rect.contains(p) && self.clip.contains(p) && !self.ctx.pointer_blocked(p, self.current_area()))
+    }
+
+    // --- Accessibility and the keyboard ----------------------------------------------
+
+    /// The accessibility node of the widget `r` (added under this UI's current parent node),
+    /// with its role, label and state from the response. Widgets call it as they're drawn;
+    /// set more on what it returns (a value, toggled, expanded).
+    pub fn access(&mut self, r: &Response, role: Role, label: &str) -> &mut AccessNode {
+        let offscreen = !r.rect.intersect(&self.clip).is_positive() && r.rect.is_positive();
+        let focusable = self.ctx.memory.focusable_now.contains(&r.id);
+        // In a scroll area: a screen reader may ask to see it (scrolled to as it's drawn, the
+        // frame after the request), unless it's behind an open modal dialog
+        let revealable = self.revealable(r.rect) && !self.behind_modal();
+        if revealable {
+            self.ctx.memory.revealable.insert(r.id);
+            if self.ctx.memory.reveal_asked == Some(r.id) {
+                self.ctx.memory.reveal_asked = None;
+                self.reveal(r.rect);
+            }
+        }
+        self.note_scope(r.id);
+        let n = self.ctx.access.node(r.id, self.access_parent, role, r.rect);
+        if !label.is_empty() {
+            n.label = label.to_string();
+        }
+        n.disabled = !r.enabled;
+        n.focusable |= focusable;
+        n.offscreen = offscreen;
+        n.scrolls_into_view |= revealable;
+        n
+    }
+
+    /// An accessibility node for `id` at `rect` with no response of its own (a group, a
+    /// region), under this UI's current parent node.
+    pub fn access_node(&mut self, id: Id, rect: Rect, role: Role, label: &str) -> &mut AccessNode {
+        self.note_scope(id);
+        let n = self.ctx.access.node(id, self.access_parent, role, rect);
+        if !label.is_empty() {
+            n.label = label.to_string();
+        }
+        n
+    }
+
+    /// Sets the rect of accessibility node `id` (one made before its size was known).
+    pub fn set_access_rect(&mut self, id: Id, rect: Rect) {
+        if let Some(n) = self.ctx.access.get_mut(id) {
+            n.rect = rect;
+        }
+    }
+
+    /// The accessibility node made for `id` this frame, to change.
+    pub fn access_get(&mut self, id: Id) -> Option<&mut AccessNode> {
+        self.ctx.access.get_mut(id)
+    }
+
+    /// Runs `f` with the widgets it places hanging under accessibility node `parent` (one made
+    /// with `access` or `access_node`).
+    pub fn with_access_parent<R>(&mut self, parent: Id, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let saved = self.access_parent;
+        self.access_parent = parent;
+        let r = f(self);
+        self.access_parent = saved;
+        r
+    }
+
+    /// Runs `f` with its widgets in focus scope `scope`: while `Memory::modal_scope` is that
+    /// scope (a modal dialog sets it each frame it's open), Tab stays among them.
+    pub fn focus_scope<R>(&mut self, scope: Id, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let saved = self.focus_scope;
+        self.focus_scope = Some(scope);
+        let r = f(self);
+        self.focus_scope = saved;
+        r
+    }
+
+    /// Makes `scope` modal this frame: Tab stays among widgets placed in `focus_scope(scope, ..)`.
+    pub fn set_modal_scope(&mut self, scope: Id) {
+        self.ctx.memory.modal_scope = Some(scope);
+    }
+
+    /// Whether `key` was pressed with exactly `modifiers` held this frame (Ctrl+S is
+    /// `shortcut(Modifiers::COMMAND, Key::S)`); the press is taken, so nothing else acts on it.
+    /// Never while this UI doesn't take keys (`takes_keys`): behind an open modal dialog, or
+    /// disabled.
+    pub fn shortcut(&mut self, modifiers: Modifiers, key: Key) -> bool {
+        self.takes_keys() && self.ctx.consume_shortcut(modifiers, key)
+    }
+
+    /// Whether `key` was pressed this frame (whatever modifiers are held), without taking it;
+    /// never while this UI doesn't take keys.
+    pub fn key_pressed(&self, key: Key) -> bool {
+        self.takes_keys() && self.ctx.input.events.contains(&InputEvent::Key(key))
+    }
+
+    /// The modifiers held this frame.
+    pub fn modifiers(&self) -> Modifiers {
+        self.ctx.input.modifiers
     }
 
     /// The pointer's look this frame (the app shows it: `FrameOutput::cursor`).
@@ -543,8 +1055,28 @@ impl<'a> Ui<'a> {
     pub fn paint_galley(&mut self, pos: Vec2, galley: &Galley, color: Color) {
         self.ctx.painter.text(self.layer, self.clip, pos, galley, color);
     }
+    /// Rich text (`Fonts::layout_spans`) at `pos`, each span in its colours (see
+    /// `Painter::rich_text`).
+    pub fn paint_rich_galley(&mut self, pos: Vec2, galley: &Galley, colors: &[crate::paint::SpanColors]) {
+        self.ctx.painter.rich_text(self.layer, self.clip, pos, galley, colors);
+    }
     pub fn layout_text(&mut self, text: &str, size: f32, wrap: Option<f32>) -> Galley {
         self.ctx.fonts.layout(text, FontId::DEFAULT, size, wrap)
+    }
+    /// A heading's text laid out as `heading` draws it: in the theme's heading font and size,
+    /// and in capitals when the theme asks for them.
+    pub fn layout_heading(&mut self, text: &str) -> Galley {
+        let (font, size, caps) = (self.ctx.theme.heading_font.unwrap_or(FontId::DEFAULT), self.ctx.theme.heading_size, self.ctx.theme.heading_caps);
+        let shown = if caps { std::borrow::Cow::Owned(text.to_uppercase()) } else { std::borrow::Cow::Borrowed(text) };
+        self.ctx.fonts.layout(&shown, font, size, None)
+    }
+    /// A window's or page's background: the panel colour, and the theme's texture over it.
+    pub fn paint_background(&mut self, r: Rect) {
+        let (bg, texture, ink) = (self.ctx.theme.panel_bg, self.ctx.theme.texture, self.ctx.theme.texture_color);
+        self.paint_rect(r, bg, 0.0);
+        if let Some(t) = texture {
+            self.ctx.painter.texture_pattern(self.layer, self.clip, r, t.index(), ink, 0.0);
+        }
     }
     /// `layout_text` in font `font` (one added to the context's fonts).
     pub fn layout_text_in(&mut self, text: &str, font: FontId, size: f32, wrap: Option<f32>) -> Galley {
@@ -577,6 +1109,44 @@ impl<'a> Ui<'a> {
 mod tests {
     use super::*;
     use crate::input::{ButtonState, UiInput};
+
+    #[test]
+    fn tab_into_a_scroll_area_past_a_dialogs_window_keeps_focus_in_the_window() {
+        use crate::access::Role;
+        use crate::input::Key;
+        // The same area in a dialog and in the window, reaching below the window's bottom
+        let area = |ui: &mut Ui| {
+            ui.scroll_area("sa", 500.0, |ui| {
+                for i in 0..60 {
+                    ui.button(&format!("r{i}"));
+                }
+            });
+        };
+        for in_dialog in [true, false] {
+            let mut h = crate::harness::Harness::new_state(
+                move |ui, open: &mut bool| {
+                    if in_dialog {
+                        ui.button("Behind");
+                        ui.dialog(open, "List", area);
+                    } else {
+                        ui.add_space(56.0);
+                        area(ui);
+                    }
+                },
+                true,
+            );
+            h.set_size(vec2(400.0, 300.0));
+            h.steps(3);
+            h.focus(Role::Button, "r0");
+            h.steps(2);
+            for _ in 0..25 {
+                h.press(Key::Tab);
+                h.steps(3);
+                let f = h.focused().expect("focus");
+                assert!(f.rect.min.y >= -0.5 && f.rect.max.y <= 300.5, "{} in the window, in a dialog {in_dialog}: {:?}", f.label, f.rect);
+            }
+        }
+    }
 
     fn frame(ctx: &mut Context, pointer: Vec2, pressed: bool, released: bool, f: impl FnOnce(&mut Ui)) {
         let input = UiInput {
@@ -637,6 +1207,110 @@ mod tests {
     }
 
     #[test]
+    fn a_click_after_the_clock_went_back_is_no_double_click() {
+        let mut ctx = Context::new();
+        let r = Rect::from_min_size(vec2(10.0, 10.0), vec2(50.0, 20.0));
+        let click = |ctx: &mut Context, time: f64| {
+            let mut double = false;
+            for (pressed, released) in [(true, false), (false, true)] {
+                let input = UiInput { time, pointer: Some(vec2(20.0, 15.0)), primary: ButtonState { down: pressed, pressed, released }, ..Default::default() };
+                ctx.begin_frame(input);
+                {
+                    let mut ui = ctx.ui(Rect::from_min_size(Vec2::ZERO, vec2(300.0, 400.0)), "t");
+                    let id = ui.next_id();
+                    double |= ui.interact(r, id, Sense::CLICK).double_clicked;
+                }
+                ctx.end_frame();
+            }
+            double
+        };
+        assert!(!click(&mut ctx, 100.0));
+        assert!(click(&mut ctx, 100.1), "two clicks in quick succession");
+        assert!(!click(&mut ctx, 50.0), "a click a minute before the last, by the clock");
+        assert!(click(&mut ctx, 50.1));
+    }
+
+    #[test]
+    fn a_triple_click_is_one_double_click_then_a_triple() {
+        // (2026-12-03 review: the third click of a quick three was a second double click, so a
+        // list row or a file was opened twice)
+        let mut ctx = Context::new();
+        let r = Rect::from_min_size(vec2(10.0, 10.0), vec2(50.0, 20.0));
+        let click = |ctx: &mut Context, time: f64| {
+            let (mut double, mut triple) = (false, false);
+            for (pressed, released) in [(true, false), (false, true)] {
+                let input = UiInput { time: time + if released { 0.02 } else { 0.0 }, pointer: Some(vec2(20.0, 15.0)), primary: ButtonState { down: pressed, pressed, released }, ..Default::default() };
+                ctx.begin_frame(input);
+                {
+                    let mut ui = ctx.ui(Rect::from_min_size(Vec2::ZERO, vec2(300.0, 400.0)), "t");
+                    let id = ui.next_id();
+                    let resp = ui.interact(r, id, Sense::CLICK);
+                    double |= resp.double_clicked;
+                    triple |= resp.triple_clicked;
+                }
+                ctx.end_frame();
+            }
+            (double, triple)
+        };
+        let clicks: Vec<_> = [100.0, 100.1, 100.2, 100.3, 100.4].into_iter().map(|t| click(&mut ctx, t)).collect();
+        assert_eq!(clicks, [(false, false), (true, false), (false, true), (false, false), (true, false)], "single, double, triple, then counted again");
+    }
+
+    /// Clicks timed as an adapter gives them (`InputQueue::button_timed`), with frames taken
+    /// at times between: a press and its release share a frame or reach two by chance, and
+    /// a double click is counted from press to press either way.
+    #[test]
+    fn double_clicks_are_counted_press_to_press_however_frames_fall() {
+        // (2026-12-03 review: a click was timed from its press when its release shared the
+        // press's frame and from its release otherwise, so a quick double click was missed and
+        // a slow one counted, by chance)
+        use crate::input::{InputQueue, Modifiers};
+        enum S {
+            Take(f64),
+            B(bool, f64),
+        }
+        use S::*;
+        let run = |steps: &[S]| {
+            let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 400.0));
+            let r = Rect::from_min_size(vec2(10.0, 10.0), vec2(50.0, 20.0));
+            let p = vec2(20.0, 15.0);
+            let mut ctx = Context::new();
+            let mut q = InputQueue::new();
+            let mut held = UiInput { pointer: Some(p), ..Default::default() };
+            let mut doubles = Vec::new();
+            for s in steps {
+                match *s {
+                    B(down, t) => q.button_timed(true, down, Modifiers::NONE, Some(p), t),
+                    Take(t) => {
+                        held.time = t;
+                        ctx.begin_frame(q.take(&mut held));
+                        {
+                            let mut ui = ctx.ui(rect, "t");
+                            let id = ui.next_id();
+                            let resp = ui.interact(r, id, Sense::CLICK);
+                            if resp.clicked {
+                                doubles.push(resp.double_clicked);
+                            }
+                        }
+                        ctx.end_frame();
+                    }
+                }
+            }
+            doubles
+        };
+        // Presses 0.31 s apart: a double click, whether the first click's release shares its
+        // press's frame or not, and the second's doesn't
+        let quick = [Take(0.0), B(true, 0.05), B(false, 0.13), Take(0.15), B(true, 0.36), Take(0.37), B(false, 0.44), Take(0.45)];
+        assert_eq!(run(&quick), [false, true], "the first click in one frame");
+        let quick = [Take(0.0), B(true, 0.05), Take(0.06), B(false, 0.13), Take(0.15), B(true, 0.36), Take(0.37), B(false, 0.44), Take(0.45)];
+        assert_eq!(run(&quick), [false, true], "the first click across two frames");
+        // Presses 0.40 s apart: not a double click, though the first release and the second
+        // click's frame are close
+        let slow = [Take(0.0), B(true, 0.05), Take(0.06), B(false, 0.20), Take(0.21), B(true, 0.45), B(false, 0.60), Take(0.61)];
+        assert_eq!(run(&slow), [false, false], "the second click in one frame");
+    }
+
+    #[test]
     fn ids_are_stable_and_scoped() {
         let mut ctx = Context::new();
         ctx.begin_frame(UiInput::default());
@@ -647,5 +1321,868 @@ mod tests {
         let in_list = ui.push_id(7, |ui| ui.next_id());
         let again = ui.push_id(7, |ui| ui.next_id());
         assert_eq!(in_list, again);
+    }
+
+    #[test]
+    fn tab_scrolls_a_control_into_view_and_passes_over_one_nothing_can_show() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        let mut h = crate::Harness::new_state(
+            |ui, s: &mut u32| {
+                ui.button("Top");
+                ui.scroll_area("s", 60.0, |ui| {
+                    ui.add_space(200.0);
+                    if ui.button("Deep").clicked() {
+                        *s += 1;
+                    }
+                });
+                // Clipped by a pane that doesn't scroll
+                let pane = Rect::from_min_size(vec2(0.0, 400.0), vec2(200.0, 10.0));
+                let mut child = ui.child_ui_clipped(pane, Direction::Vertical);
+                child.add_space(50.0);
+                child.button("Hidden");
+            },
+            0,
+        );
+        let label = |h: &Harness<u32>| h.focused().map(|n| n.label).unwrap_or_default();
+        assert!(h.get(Role::Button, "Deep").offscreen);
+        h.press(Key::Tab).press(Key::Tab);
+        assert_eq!(label(&h), "Deep");
+        h.step();
+        assert!(!h.get(Role::Button, "Deep").offscreen, "scrolled into view");
+        h.press(Key::Enter);
+        assert_eq!(*h.state(), 1);
+        h.press(Key::Tab);
+        assert_eq!(label(&h), "Top", "round, past the one out of view in a pane that doesn't scroll");
+        h.hold(Modifiers::SHIFT).press(Key::Tab).hold(Modifiers::NONE);
+        assert_eq!(label(&h), "Deep", "and back the same way");
+    }
+
+    #[test]
+    fn enter_does_not_press_a_focused_button_scrolled_out_of_view() {
+        use crate::access::Role;
+        let mut h = crate::Harness::new_state(
+            |ui, s: &mut u32| {
+                ui.scroll_area("s", 60.0, |ui| {
+                    if ui.button("First").clicked() {
+                        *s += 1;
+                    }
+                    ui.add_space(300.0);
+                    ui.label("End");
+                });
+            },
+            0,
+        );
+        h.press(Key::Tab);
+        let view = h.get(Role::ScrollView, "").rect;
+        h.scroll_at(view.center(), vec2(0.0, -200.0));
+        assert!(h.get(Role::Button, "First").offscreen);
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("First"));
+        h.press(Key::Enter);
+        assert_eq!(*h.state(), 0, "pressed only once it's in view");
+    }
+
+    #[test]
+    fn a_widget_drawn_disabled_gives_up_focus() {
+        use crate::access::Role;
+        let mut h = crate::Harness::new_state(
+            |ui, on: &mut bool| {
+                ui.add_enabled(*on, |ui| ui.button("Save"));
+            },
+            true,
+        );
+        h.focus(Role::Button, "Save");
+        assert!(h.focused().is_some());
+        *h.state_mut() = false;
+        h.step();
+        assert!(h.ctx().focused().is_none());
+        assert!(!h.output().wants_keyboard, "keys are the app's");
+    }
+
+    /// Widgets that read keys, with a modal dialog over them while `dialog`, and in a disabled
+    /// UI while `disabled`.
+    #[derive(Default)]
+    struct Gated {
+        dialog: bool,
+        disabled: bool,
+        quality: usize,
+        split: f32,
+        saved: u32,
+        menu_opened: bool,
+    }
+
+    fn gated(ui: &mut Ui, s: &mut Gated) {
+        ui.add_enabled(!s.disabled, |ui| {
+            let opened = ui.menu_bar(|ui| ui.menu("File", |ui| ui.menu_item("Quit")));
+            s.menu_opened |= opened.is_some();
+            ui.combo("Quality", &mut s.quality, &["Low", "Medium", "High"]);
+            ui.rich_label(&crate::RichText::new().text("Copy me").selectable(true));
+            if ui.shortcut(Modifiers::COMMAND, Key::S) {
+                s.saved += 1;
+            }
+            let opts = crate::widgets::SplitOptions::horizontal("Panes", 200.0).height(80.0);
+            s.split = ui.split("panes", opts, |ui| ui.label("Left"), |ui| ui.label("Right")).size;
+        });
+        ui.dialog(&mut s.dialog, "Modal", |ui| {
+            ui.label("In it");
+        });
+    }
+
+    /// Each widget's keys, with focus put on it as the app might (behind a dialog, focus that
+    /// is dropped only at the frame's end): whether any of them acted.
+    fn try_every_key(h: &mut crate::Harness<'_, Gated>) {
+        let focus = |h: &mut crate::Harness<'_, Gated>, role: Role, label: &str| {
+            let id = h.get(role, label).id;
+            h.ctx().request_focus(id);
+        };
+        focus(h, Role::ComboBox, "Quality");
+        h.press(Key::Down);
+        focus(h, Role::Splitter, "Panes");
+        h.press(Key::Right);
+        focus(h, Role::Document, "Copy me");
+        h.shortcut(Modifiers::COMMAND, Key::A);
+        focus(h, Role::Document, "Copy me");
+        h.shortcut(Modifiers::COMMAND, Key::C);
+        h.shortcut(Modifiers::COMMAND, Key::S);
+        h.shortcut(Modifiers::NONE, Key::F10);
+        h.events(vec![InputEvent::AltTapped], Modifiers::NONE);
+        h.shortcut(Modifiers::ALT, Key::F);
+    }
+
+    #[test]
+    fn keys_reach_no_widget_behind_an_open_modal_dialog_or_in_a_disabled_ui() {
+        // Open, the keys work
+        let mut h = crate::Harness::new_state(gated, Gated::default());
+        let combo = h.get(Role::ComboBox, "Quality").id;
+        h.ctx().request_focus(combo);
+        h.press(Key::Down);
+        assert_eq!(h.state().quality, 1);
+        let doc = h.get(Role::Document, "Copy me").id;
+        h.ctx().request_focus(doc);
+        h.shortcut(Modifiers::COMMAND, Key::A).shortcut(Modifiers::COMMAND, Key::C);
+        assert_eq!(h.take_copied().as_deref(), Some("Copy me"));
+        h.shortcut(Modifiers::NONE, Key::F10);
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("File"), "F10 reaches the menu bar");
+        h.shortcut(Modifiers::NONE, Key::Escape);
+        // Behind a modal dialog, none of them do
+        for (dialog, disabled) in [(true, false), (false, true)] {
+            let mut h = crate::Harness::new_state(gated, Gated { dialog, disabled, ..Default::default() });
+            h.step();
+            let split = h.state().split;
+            try_every_key(&mut h);
+            let s = h.state();
+            assert_eq!((s.quality, s.split, s.saved, s.menu_opened), (0, split, 0, false), "dialog {dialog}, disabled {disabled}");
+            assert!(h.take_copied().is_none());
+            assert_ne!(h.focused().map(|n| n.label).as_deref(), Some("File"), "the menu bar isn't reached");
+        }
+    }
+
+    /// The widgets moved onto the input gate last, with a modal dialog over them while `dialog`
+    /// and in a disabled UI while `disabled`.
+    struct Converted {
+        dialog: bool,
+        disabled: bool,
+        name: String,
+        volume: f32,
+        tab: usize,
+        sel: crate::widgets::Selection,
+        sort: Option<crate::widgets::TableSort>,
+        table_sel: crate::widgets::Selection,
+        resized: bool,
+        grid: crate::widgets::TerminalGrid,
+        term: crate::widgets::TerminalViewState,
+        term_input: usize,
+        term_scrolled: i32,
+        code: crate::widgets::CodeEditor,
+    }
+
+    fn converted(dialog: bool, disabled: bool) -> Converted {
+        Converted {
+            dialog,
+            disabled,
+            name: String::new(),
+            volume: 50.0,
+            tab: 0,
+            sel: crate::widgets::Selection::new(),
+            sort: None,
+            table_sel: crate::widgets::Selection::new(),
+            resized: false,
+            grid: crate::widgets::TerminalGrid::new(20, 3),
+            term: crate::widgets::TerminalViewState::default(),
+            term_input: 0,
+            term_scrolled: 0,
+            code: crate::widgets::CodeEditor::new("fn main() {}"),
+        }
+    }
+
+    fn converted_app(ui: &mut Ui, s: &mut Converted) {
+        ui.add_enabled(!s.disabled, |ui| {
+            ui.text_edit(&mut s.name, "Name");
+            ui.slider(&mut s.volume, 0.0..=100.0, "Volume");
+            ui.tab_bar("tabs", &mut s.tab, &["One", "Two"], crate::widgets::TabBarOptions::default());
+            ui.virtual_list("files", crate::widgets::ListOptions::new("Files", 5).height(60.0), &mut s.sel, |ui, row| {
+                ui.label(&format!("Row {}", row.index));
+            });
+            ui.tree("tree", "Tree", |ui| {
+                ui.tree_node("dir", "dir", false, true, false, |ui| {
+                    ui.tree_node("inner", "inner", false, false, false, |_| {});
+                });
+            });
+            ui.collapsing("More", false, |ui| ui.label("Hidden body"));
+            let cols = [crate::widgets::Column::new("name", "Name", 200.0)];
+            s.resized |= ui.table("table", crate::widgets::ListOptions::new("Table", 2).height(60.0), &cols, &mut s.sort, &mut s.table_sel, |ui, _| {
+                ui.label("cell");
+            }).resized;
+            let rect = ui.allocate(vec2(300.0, 60.0));
+            let id = ui.make_id("terminal");
+            let r = ui.terminal_at(rect, id, &s.grid, &mut s.term);
+            s.term_input += r.input.len();
+            s.term_scrolled += r.scroll_lines;
+            let rect = ui.allocate(vec2(300.0, 60.0));
+            let id = ui.make_id("code");
+            ui.code_editor_at(rect, id, &mut s.code);
+            ui.scroll_area("scroll", 40.0, |ui| {
+                for i in 0..20 {
+                    ui.label(&format!("Line {i}"));
+                }
+            });
+        });
+        ui.dialog(&mut s.dialog, "Modal", |ui| {
+            ui.label("In it");
+        });
+    }
+
+    /// Every key, typed letter and screen reader's request the converted widgets act on, and
+    /// the wheel over the terminal (focus put on each as the app might: behind a dialog, focus
+    /// that is dropped only at the frame's end).
+    fn try_converted(h: &mut crate::Harness<'_, Converted>) {
+        let focus = |h: &mut crate::Harness<'_, Converted>, role: Role, label: &str| {
+            let id = h.get(role, label).id;
+            h.ctx().request_focus(id);
+        };
+        focus(h, Role::TextInput, "Name");
+        h.type_text("x");
+        focus(h, Role::TextInput, "Name");
+        h.paste("y");
+        h.request(Role::TextInput, "Name", AccessAction::SetValue("z".into()));
+        focus(h, Role::Slider, "Volume");
+        h.press(Key::Right);
+        h.request(Role::Slider, "Volume", AccessAction::Increment);
+        focus(h, Role::Tab, "One");
+        h.press(Key::Right);
+        focus(h, Role::ListBox, "Files");
+        h.press(Key::Down);
+        h.request(Role::ListBoxOption, "Row 2", AccessAction::Click);
+        h.request(Role::TreeItem, "dir", AccessAction::Expand);
+        h.request(Role::Button, "More", AccessAction::Expand);
+        h.request(Role::Splitter, "Resize Name", AccessAction::Increment);
+        focus(h, Role::Terminal, "Terminal");
+        h.type_text("t");
+        let term = h.get(Role::Terminal, "Terminal").rect.center();
+        h.scroll_at(term, vec2(0.0, 200.0));
+        focus(h, Role::Code, "Code");
+        h.type_text("c");
+    }
+
+    /// Navigation keys pressed with Alt, or with Ctrl or Command, are the app's shortcuts
+    /// (Alt+Left for back): no widget focused takes them (2026-12-03: trees, sliders and value
+    /// fields took them, and the app never saw them). A multi-select list's Ctrl+arrows move its
+    /// keyboard row, so only Alt is the app's there; this list isn't multi-select.
+    #[test]
+    fn navigation_keys_with_alt_ctrl_or_command_are_left_to_the_app() {
+        use crate::input::{Key, Modifiers};
+        use crate::widgets::{Column, ListOptions, Selection, SplitOptions, TabBarOptions, TableSort};
+        #[derive(Default)]
+        struct Nav {
+            volume: f32,
+            amount: f32,
+            tab: usize,
+            choice: usize,
+            sel: Selection,
+            sort: Option<TableSort>,
+            table_sel: Selection,
+            resized: bool,
+            got: Vec<(Modifiers, Key)>,
+        }
+        const KEYS: [Key; 8] = [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::PageUp, Key::PageDown];
+        let mods = [Modifiers::ALT, Modifiers::COMMAND, Modifiers { ctrl: true, ..Modifiers::NONE }];
+        let mut h = crate::Harness::new_state(
+            move |ui, s: &mut Nav| {
+                ui.slider(&mut s.volume, 0.0..=100.0, "Volume");
+                ui.drag_value(&mut s.amount, 1.0, Some(0.0..=100.0), "Amount");
+                ui.tab_bar("tabs", &mut s.tab, &["One", "Two", "Three"], TabBarOptions::default());
+                ui.combo("Kind", &mut s.choice, &["a", "b", "c"]);
+                ui.virtual_list("files", ListOptions::new("Files", 5).height(60.0), &mut s.sel, |ui, row| {
+                    ui.label(&format!("Row {}", row.index));
+                });
+                ui.tree("tree", "Tree", |ui| {
+                    ui.tree_node("dir", "dir", false, true, false, |ui| {
+                        ui.tree_node("inner", "inner", false, false, false, |_| {});
+                    });
+                    ui.tree_node("next", "next", false, false, false, |_| {});
+                });
+                ui.tree_node("alone", "alone", false, true, false, |ui| {
+                    ui.label("Alone body");
+                });
+                let cols = [Column::new("name", "Name", 200.0)];
+                s.resized |= ui.table("table", ListOptions::new("Table", 2).height(60.0), &cols, &mut s.sort, &mut s.table_sel, |ui, _| {
+                    ui.label("cell");
+                }).resized;
+                ui.split("split", SplitOptions::horizontal("Panes", 200.0), |ui| ui.label("left"), |ui| ui.label("right"));
+                for m in mods {
+                    for k in KEYS {
+                        if ui.shortcut(m, k) {
+                            s.got.push((m, k));
+                        }
+                    }
+                }
+            },
+            Nav { volume: 50.0, amount: 50.0, tab: 1, choice: 1, ..Default::default() },
+        );
+        h.set_size(vec2(800.0, 1200.0));
+        h.step();
+        let panes = h.get(Role::Splitter, "Panes").numeric.unwrap().value;
+        let targets = [(Role::Slider, "Volume"), (Role::SpinButton, "Amount"), (Role::Tab, "Two"), (Role::ComboBox, "Kind"), (Role::ListBox, "Files"), (Role::TreeItem, "dir"), (Role::TreeItem, "alone"), (Role::Splitter, "Resize Name"), (Role::Splitter, "Panes")];
+        for (role, label) in targets {
+            h.focus(role, label);
+            h.state_mut().got.clear();
+            for m in mods {
+                for k in KEYS {
+                    h.shortcut(m, k);
+                }
+            }
+            let got = h.state().got.len();
+            assert_eq!(got, mods.len() * KEYS.len(), "{label}: every key reached the app");
+            assert!(h.focused().is_some_and(|f| f.label == label), "{label}: focus stays");
+        }
+        let s = h.state();
+        assert_eq!((s.volume, s.amount, s.tab, s.choice), (50.0, 50.0, 1, 1));
+        assert!(s.sel.cursor().is_none() && !s.resized);
+        assert!(h.query(Role::TreeItem, "inner").is_none() && h.query(Role::Label, "Alone body").is_none(), "nothing opened");
+        assert_eq!(h.get(Role::Splitter, "Panes").numeric.unwrap().value, panes);
+    }
+
+    #[test]
+    fn the_converted_widgets_take_nothing_behind_a_modal_dialog_or_disabled() {
+        // Open and enabled, each of them acts
+        let mut h = crate::Harness::new_state(converted_app, converted(false, false));
+        h.set_size(vec2(800.0, 1200.0));
+        try_converted(&mut h);
+        let s = h.state();
+        assert_eq!(s.name, "z");
+        assert!(s.volume > 50.0);
+        assert_eq!(s.tab, 1);
+        assert_eq!(s.sel.selected().collect::<Vec<_>>(), vec![2]);
+        assert!(s.resized);
+        assert!(s.term_input > 0 && s.term_scrolled != 0);
+        assert_ne!(s.code.text(), "fn main() {}");
+        assert!(h.query(Role::TreeItem, "inner").is_some());
+        assert!(h.query(Role::Label, "Hidden body").is_some());
+        // Behind a modal dialog or disabled, none of them do
+        for (dialog, disabled) in [(true, false), (false, true)] {
+            let mut h = crate::Harness::new_state(converted_app, converted(dialog, disabled));
+            h.set_size(vec2(800.0, 1200.0));
+            try_converted(&mut h);
+            let s = h.state();
+            let what = format!("dialog {dialog}, disabled {disabled}");
+            assert_eq!(s.name, "", "{what}");
+            assert_eq!(s.volume, 50.0, "{what}");
+            assert_eq!(s.tab, 0, "{what}");
+            assert!(s.sel.is_empty(), "{what}");
+            assert!(!s.resized, "{what}");
+            assert_eq!((s.term_input, s.term_scrolled), (0, 0), "{what}");
+            assert_eq!(s.code.text(), "fn main() {}", "{what}");
+            assert!(h.query(Role::TreeItem, "inner").is_none(), "{what}");
+            assert!(h.query(Role::Label, "Hidden body").is_none(), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_disabled_area_but_nothing_behind_a_modal_dialog() {
+        let at_top = |dialog: bool, disabled: bool| {
+            let mut h = crate::Harness::new_state(converted_app, converted(dialog, disabled));
+            h.set_size(vec2(800.0, 1200.0));
+            h.step();
+            let view = h.get(Role::ScrollView, "").rect;
+            h.scroll_at(view.center(), vec2(0.0, -200.0));
+            !h.get(Role::Label, "Line 0").offscreen
+        };
+        assert!(!at_top(false, false), "open, it scrolls");
+        assert!(!at_top(false, true), "disabled, it still scrolls to be read");
+        assert!(at_top(true, false), "behind a modal dialog it doesn't");
+    }
+
+    #[test]
+    fn a_screen_reader_cannot_scroll_what_is_behind_a_modal_dialog() {
+        let mut h = crate::Harness::new_state(converted_app, converted(true, false));
+        h.set_size(vec2(800.0, 1200.0));
+        h.step();
+        assert!(h.get(Role::Label, "Line 10").offscreen);
+        assert!(!h.get(Role::Label, "Line 10").scrolls_into_view);
+        h.request(Role::Label, "Line 10", AccessAction::ScrollIntoView);
+        h.steps(3);
+        assert!(h.get(Role::Label, "Line 10").offscreen);
+    }
+
+    #[test]
+    fn the_terminal_and_the_code_editor_say_they_scroll_into_view() {
+        let h = crate::Harness::new_state(converted_app, converted(false, false));
+        assert!(h.get(Role::Terminal, "Terminal").scrolls_into_view);
+        assert!(h.get(Role::Code, "Code").scrolls_into_view);
+    }
+
+    /// Every widget takes keys, typing, a screen reader's requests and the wheel through the
+    /// input gate (`Ui::consume_key`, `Ui::take_wheel_y` and the rest), never from `Context` or
+    /// the frame's input directly. Every file under `src/widgets` is read, so a new one is too.
+    #[test]
+    fn widgets_take_input_only_through_the_gate() {
+        const BANNED: [&str; 12] = ["ctx.consume_key(", "ctx.consume_plain_key(", "ctx.consume_shortcut(", "ctx.take_access_request(", "ctx.input.events.remove(", "ctx.input.events.retain(", "ctx.input.events.drain(", "ctx.input.events = ", "ctx.input.events.iter(", "ctx.input.events.contains(", "mem::take(&mut self.ctx.input.events)", "ctx.input.wheel"];
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root.join("widgets"), &mut files);
+        assert!(files.len() > 20, "the widgets were found: {files:?}");
+        /// The lines of `source` outside items gated to tests (tests drive the context
+        /// directly): after `#[cfg(test)]`, the item it gates, one line or to where its braces
+        /// close. (Everything after the first `#[cfg(test)]` was passed over, so a test counter
+        /// near a file's top hid the rest of it, 2026-12-03.)
+        fn outside_tests(source: &str) -> Vec<(usize, &str)> {
+            let mut out = Vec::new();
+            let mut lines = source.lines().enumerate();
+            while let Some((i, line)) = lines.next() {
+                if line.trim() != "#[cfg(test)]" {
+                    out.push((i, line));
+                    continue;
+                }
+                let mut depth = 0i64;
+                for (_, l) in lines.by_ref() {
+                    depth += l.matches('{').count() as i64 - l.matches('}').count() as i64;
+                    if depth <= 0 && (l.contains('}') || l.trim_end().ends_with([';', ','])) {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        let mut found = Vec::new();
+        let mut scanned = std::collections::HashMap::new();
+        for path in files {
+            let name = path.strip_prefix(&root).unwrap().display().to_string();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let code = outside_tests(&source);
+            found.extend(code.iter().filter(|(_, l)| !l.contains("input gate: exempt") && BANNED.iter().any(|b| l.contains(b))).map(|(i, l)| format!("{name}:{}: {}", i + 1, l.trim())));
+            scanned.insert(name, code.iter().map(|(_, l)| *l).collect::<Vec<_>>().join("\n"));
+        }
+        // Each file is read to its end past its test counters and helpers: the last function
+        // before its tests, in files that gate something to tests before it
+        let late = [
+            ("widgets/basic.rs", "fn paint_checker("),
+            ("widgets/code_editor/mod.rs", "pub fn changed(&self)"),
+            ("widgets/list.rs", "fn choose(selection"),
+            ("widgets/icon.rs", "pub fn icon_button("),
+            ("widgets/code_editor/view.rs", "pub fn code_editor_at("),
+            ("widgets/rich_text.rs", "pub fn selectable_label("),
+            ("widgets/terminal.rs", "fn word_cells("),
+            ("widgets/code_editor/text.rs", "pub fn find_all("),
+            ("widgets/code_editor/history.rs", "pub fn can_redo("),
+        ];
+        for (file, line) in late {
+            assert!(scanned.get(file).is_some_and(|code| code.contains(line)), "{file} was read as far as {line}");
+        }
+        assert!(scanned.values().all(|code| !code.contains("mod tests {")), "test modules are passed over");
+        assert!(found.is_empty(), "input taken round the gate:\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn a_screen_reader_asking_to_see_a_widget_scrolls_it_into_view() {
+        let mut h = crate::Harness::new(|ui| {
+            ui.scroll_area("list", 100.0, |ui| {
+                for i in 0..40 {
+                    ui.label(&format!("Row {i}"));
+                }
+            });
+        });
+        assert!(h.get(Role::Label, "Row 30").offscreen);
+        assert!(h.get(Role::Label, "Row 30").scrolls_into_view);
+        h.request(Role::Label, "Row 30", AccessAction::ScrollIntoView);
+        h.wait_for(|t| t.find(Role::Label, "Row 30").is_some_and(|n| !n.offscreen)).unwrap();
+        assert!(h.get(Role::Label, "Row 0").offscreen, "scrolled down to it");
+    }
+
+    #[test]
+    fn a_drag_ends_when_a_modal_dialog_opens_over_it() {
+        let mut h = crate::Harness::new_state(
+            |ui, s: &mut (f32, bool)| {
+                ui.slider(&mut s.0, 0.0..=1.0, "");
+                ui.dialog(&mut s.1, "Saved", |ui| ui.label("Done"));
+            },
+            (0.0, false),
+        );
+        let r = h.get(Role::Slider, "").rect;
+        h.drag_hold(vec2(r.min.x + 2.0, r.center().y), vec2(r.center().x, r.center().y));
+        let held = h.state().0;
+        assert!(held > 0.2, "dragged: {held}");
+        // (The app opens a dialog while the slider is held)
+        h.state_mut().1 = true;
+        h.steps(2);
+        let at = h.state().0;
+        h.release_at(vec2(r.max.x - 2.0, r.center().y));
+        assert_eq!(h.state().0, at, "moving over the dialog doesn't change what's behind it");
+    }
+
+    #[test]
+    fn automatic_ids_never_match_a_numbered_push_id() {
+        let names = ["One", "Two", "Three"];
+        let mut h = crate::Harness::new(move |ui| {
+            ui.horizontal(|ui| {
+                ui.button("A");
+            });
+            for (i, n) in names.iter().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui.button(n);
+                });
+            }
+            ui.button("Last");
+        });
+        h.step();
+        let ids: std::collections::HashSet<Id> = h.all(Role::Button).iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), 5, "every button its own id");
+        assert_eq!(h.get(Role::Button, "A").label, "A");
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            h.press(Key::Tab);
+            seen.push(h.focused().map(|n| n.label).unwrap_or_default());
+        }
+        assert_eq!(seen, ["A", "One", "Two", "Three", "Last"]);
+        // (Nor `make_id` of a number: a widget's own id from a list's index)
+        let mut ctx = Context::new();
+        ctx.begin_frame(crate::input::UiInput::default());
+        let mut ui = ctx.ui(Rect::from_min_size(Vec2::ZERO, vec2(100.0, 100.0)), "t");
+        let made = ui.make_id(1usize);
+        assert_ne!(ui.next_id(), made);
+    }
+
+    #[test]
+    fn layout_sizes_that_are_not_numbers_place_nothing_and_panic_nowhere() {
+        let mut h = crate::Harness::new_state(
+            |ui, v: &mut f32| {
+                ui.horizontal(|ui| {
+                    ui.add_space(f32::INFINITY);
+                    ui.slider(v, 0.0..=1.0, "Level");
+                });
+                ui.add_space(f32::NAN);
+                ui.allocate(vec2(f32::NAN, f32::NEG_INFINITY));
+                ui.vertical_sized(f32::NAN, |ui| ui.slider(v, 0.0..=1.0, "Narrow"));
+                let mut child = ui.child_ui(Rect::from_min_max(vec2(f32::NAN, 0.0), vec2(f32::INFINITY, f32::NAN)), Direction::Vertical);
+                child.slider(v, 0.0..=1.0, "Child");
+                ui.scroll_area("s", f32::NAN, |ui| ui.button("Scrolled"));
+                ui.button("After");
+            },
+            0.5,
+        );
+        h.step();
+        for (role, label) in [(Role::Slider, "Level"), (Role::Slider, "Narrow"), (Role::Slider, "Child"), (Role::ScrollView, ""), (Role::Button, "Scrolled"), (Role::Button, "After")] {
+            let r = h.get(role, label).rect;
+            assert!(r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite(), "{label}: {r:?}");
+        }
+        // A root UI given a rect that isn't one
+        let mut ctx = Context::new();
+        let out = ctx.run(crate::input::UiInput::default(), Rect::from_min_max(vec2(f32::NAN, f32::NAN), vec2(f32::NAN, f32::INFINITY)), |ui| {
+            let mut v = 0.5;
+            ui.slider(&mut v, 0.0..=1.0, "Root");
+        });
+        let r = out.access.find(Role::Slider, "Root").unwrap().rect;
+        assert!(r.min.x.is_finite() && r.max.y.is_finite(), "{r:?}");
+        ctx.set_pixels_per_point(f32::INFINITY);
+        ctx.set_pixels_per_point(f32::NAN);
+        assert_eq!(ctx.pixels_per_point(), 1.0);
+    }
+
+    /// Two root UIs: "main" with a modal dialog in it, and "side", begun after it, with a
+    /// slider and a button with a context menu.
+    struct Roots {
+        open: bool,
+        v: f32,
+        menu: bool,
+        clicked: u32,
+        /// The context menu's item chosen, and the pointer over it (`pointer_over`).
+        deleted: bool,
+        over_item: bool,
+    }
+
+    fn roots(ctx: &mut Context, input: crate::input::UiInput, s: &mut Roots) -> crate::context::FrameOutput {
+        ctx.begin_frame(input);
+        {
+            let mut ui = ctx.ui(Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 400.0)), "main");
+            ui.label("Main");
+            ui.dialog(&mut s.open, "Modal", |ui| ui.button("OK"));
+        }
+        {
+            let mut ui = ctx.ui(Rect::from_min_size(vec2(400.0, 0.0), vec2(300.0, 400.0)), "side");
+            ui.slider(&mut s.v, 0.0..=1.0, "");
+            let r = ui.button("Side");
+            s.clicked += r.clicked as u32;
+            let mut chosen = false;
+            let mut over = false;
+            s.menu |= ui
+                .context_menu(&r, |ui| {
+                    let d = ui.menu_item("Delete");
+                    chosen = d.clicked();
+                    over = ui.pointer_over(d.rect);
+                })
+                .is_some();
+            s.deleted |= chosen;
+            s.over_item = over;
+        }
+        ctx.end_frame()
+    }
+
+    #[test]
+    fn a_modal_dialog_keeps_the_pointer_from_every_root_ui_behind_it() {
+        use crate::input::{ButtonState, UiInput};
+        let mut ctx = Context::new();
+        let mut s = Roots { open: true, v: 0.0, menu: false, clicked: 0, deleted: false, over_item: false };
+        let mut out = crate::context::FrameOutput::default();
+        for _ in 0..3 {
+            out = roots(&mut ctx, UiInput::default(), &mut s);
+        }
+        let ok = out.access.find(Role::Button, "OK").unwrap().id;
+        assert_eq!(ctx.focused(), Some(ok));
+        // (What it covers, for a host showing it in a surface of its own: the whole window)
+        let dialog = out.access.find(Role::Dialog, "Modal").unwrap().id;
+        let covers = ctx.popup_rects().iter().find(|(id, _)| *id == dialog).unwrap().1;
+        assert!(covers.contains(vec2(650.0, 300.0)), "{covers:?}");
+        let (slider, side) = (out.access.find(Role::Slider, "").unwrap().rect, out.access.find(Role::Button, "Side").unwrap().rect);
+        let down = ButtonState { down: true, pressed: true, released: false };
+        let up = ButtonState { down: false, pressed: false, released: true };
+        let at = |p: Vec2, primary, secondary| UiInput { pointer: Some(p), primary, secondary, ..Default::default() };
+        let p = side.center();
+        let hovered = roots(&mut ctx, at(p, ButtonState::default(), ButtonState::default()), &mut s);
+        assert_eq!(hovered.cursor, crate::context::CursorIcon::Default, "the button behind it isn't hovered");
+        assert!(!hovered.wants_pointer);
+        roots(&mut ctx, at(p, ButtonState::default(), down), &mut s);
+        roots(&mut ctx, at(p, ButtonState::default(), up), &mut s);
+        roots(&mut ctx, UiInput::default(), &mut s);
+        assert!(!s.menu, "nor its context menu opened");
+        assert_eq!(ctx.focused(), Some(ok), "focus stays in the dialog");
+        roots(&mut ctx, at(p, down, ButtonState::default()), &mut s);
+        roots(&mut ctx, at(p, up, ButtonState::default()), &mut s);
+        assert_eq!(s.clicked, 0, "nor clicked");
+        let p = vec2(slider.max.x - 4.0, slider.center().y);
+        roots(&mut ctx, at(p, down, ButtonState::default()), &mut s);
+        roots(&mut ctx, at(p, up, ButtonState::default()), &mut s);
+        assert_eq!(s.v, 0.0, "the slider behind it isn't pressed");
+        // Closed, the side takes the pointer again
+        s.open = false;
+        roots(&mut ctx, UiInput::default(), &mut s);
+        roots(&mut ctx, UiInput::default(), &mut s);
+        let p = side.center();
+        roots(&mut ctx, at(p, down, ButtonState::default()), &mut s);
+        roots(&mut ctx, at(p, up, ButtonState::default()), &mut s);
+        assert_eq!(s.clicked, 1);
+    }
+
+    #[test]
+    fn a_menu_open_behind_a_modal_dialog_takes_no_pointer() {
+        use crate::input::{ButtonState, UiInput};
+        let mut ctx = Context::new();
+        let mut s = Roots { open: false, v: 0.0, menu: false, clicked: 0, deleted: false, over_item: false };
+        let mut out = crate::context::FrameOutput::default();
+        for _ in 0..2 {
+            out = roots(&mut ctx, UiInput::default(), &mut s);
+        }
+        let side = out.access.find(Role::Button, "Side").unwrap().rect.center();
+        let down = ButtonState { down: true, pressed: true, released: false };
+        let up = ButtonState { down: false, pressed: false, released: true };
+        let at = |p: Vec2, primary, secondary| UiInput { pointer: Some(p), primary, secondary, ..Default::default() };
+        roots(&mut ctx, at(side, ButtonState::default(), down), &mut s);
+        roots(&mut ctx, at(side, ButtonState::default(), up), &mut s);
+        let out = roots(&mut ctx, UiInput::default(), &mut s);
+        let item = out.access.find(Role::MenuItem, "Delete").expect("its menu open").rect.center();
+        // The app opens a dialog with the menu open: focus goes to the dialog, so the menu,
+        // which closes when it loses focus, closes; the dialog is drawn and hit on top
+        s.open = true;
+        ctx.set_separate_popups(true);
+        roots(&mut ctx, UiInput::default(), &mut s);
+        let out = roots(&mut ctx, UiInput::default(), &mut s);
+        let dialog = out.access.find(Role::Dialog, "Modal").unwrap().id;
+        assert!(out.access.find(Role::MenuItem, "Delete").is_none(), "the menu behind closed");
+        assert_eq!(out.popups.last().unwrap().id, dialog, "the dialog is drawn on top");
+        assert_eq!(ctx.popup_rects().last().unwrap().0, dialog, "and hit on top");
+        roots(&mut ctx, at(item, ButtonState::default(), ButtonState::default()), &mut s);
+        assert!(!s.over_item, "the pointer doesn't reach the menu behind the dialog");
+        roots(&mut ctx, at(item, down, ButtonState::default()), &mut s);
+        roots(&mut ctx, at(item, up, ButtonState::default()), &mut s);
+        assert!(!s.deleted, "nor is its item chosen");
+    }
+
+    #[test]
+    fn a_picker_open_behind_a_modal_dialog_is_not_pressed() {
+        use crate::input::{ButtonState, UiInput};
+        let frame = |ctx: &mut Context, input: UiInput, open: &mut bool, rgba: &mut [f32; 4]| {
+            ctx.begin_frame(input);
+            {
+                let mut ui = ctx.ui(Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 400.0)), "main");
+                ui.dialog(open, "Modal", |ui| ui.button("OK"));
+            }
+            {
+                let mut ui = ctx.ui(Rect::from_min_size(vec2(400.0, 0.0), vec2(300.0, 400.0)), "side");
+                ui.color_edit(rgba, "Colour");
+            }
+            ctx.end_frame()
+        };
+        let mut ctx = Context::new();
+        let (mut open, mut rgba) = (false, [1.0, 0.0, 0.0, 1.0]);
+        let out = frame(&mut ctx, UiInput::default(), &mut open, &mut rgba);
+        let swatch = out.access.find(Role::ColorWell, "Colour").unwrap().rect.center();
+        let down = ButtonState { down: true, pressed: true, released: false };
+        let up = ButtonState { down: false, pressed: false, released: true };
+        frame(&mut ctx, UiInput { pointer: Some(swatch), primary: down, ..Default::default() }, &mut open, &mut rgba);
+        frame(&mut ctx, UiInput { pointer: Some(swatch), primary: up, ..Default::default() }, &mut open, &mut rgba);
+        let picker = ctx.popup_rects().last().copied().unwrap().1;
+        // The app opens a dialog with the picker open: a modal dialog closes it (as it does a
+        // menu or a dropdown), so it isn't left drawn under the dialog, out of reach (it was
+        // until 2026-12-03, drawn after the dialog and hit under it)
+        open = true;
+        ctx.set_separate_popups(true);
+        frame(&mut ctx, UiInput::default(), &mut open, &mut rgba);
+        let out = frame(&mut ctx, UiInput::default(), &mut open, &mut rgba);
+        let dialog = out.access.find(Role::Dialog, "Modal").unwrap().id;
+        assert_eq!(out.popups.len(), 1, "the dialog only");
+        assert_eq!(out.popups.last().unwrap().id, dialog);
+        assert_eq!(out.access.find(Role::ColorWell, "Colour").unwrap().expanded, Some(false), "the picker closed");
+        assert_eq!(ctx.popup_rects().last().unwrap().0, dialog, "and the dialog is hit");
+        let p = vec2(picker.min.x + 20.0, picker.min.y + 100.0);
+        frame(&mut ctx, UiInput { pointer: Some(p), primary: down, ..Default::default() }, &mut open, &mut rgba);
+        frame(&mut ctx, UiInput { pointer: Some(p), primary: up, ..Default::default() }, &mut open, &mut rgba);
+        assert_eq!(rgba, [1.0, 0.0, 0.0, 1.0], "where its square was isn't pressed");
+    }
+
+    #[test]
+    fn a_double_click_needs_the_second_press_near_the_first() {
+        let mut ctx = Context::new();
+        let r = Rect::from_min_size(vec2(10.0, 10.0), vec2(200.0, 20.0));
+        let click = |ctx: &mut Context, p: Vec2| {
+            let mut double = false;
+            for (pressed, released) in [(true, false), (false, true)] {
+                frame(ctx, p, pressed, released, |ui| {
+                    let id = ui.next_id();
+                    double |= ui.interact(r, id, Sense::CLICK).double_clicked;
+                });
+            }
+            double
+        };
+        assert!(!click(&mut ctx, vec2(20.0, 15.0)));
+        // Soon after, but far along the widget: a click of its own
+        assert!(!click(&mut ctx, vec2(150.0, 15.0)), "far from the first press");
+        // Again at about the same place: a double click
+        assert!(click(&mut ctx, vec2(151.0, 16.0)), "near the first press");
+    }
+
+    /// In a scroll area, a measured table narrower than the area lays out the cells of columns
+    /// out of its sight, clipped to nothing: their buttons are passed over by Tab though they
+    /// sit across from the area's view. (Only being beside the area's view counted, so Tab
+    /// reached buttons no one could see.)
+    #[test]
+    fn tab_passes_over_widgets_clipped_to_nothing_in_a_scroll_area() {
+        use crate::access::Role;
+        use crate::input::Key;
+        use crate::widgets::{Column, ListOptions, Selection};
+        let mut h = crate::harness::Harness::new_state(
+            |ui, s: &mut (Option<crate::widgets::TableSort>, Selection)| {
+                ui.button("Before");
+                ui.scroll_area("sa", 300.0, |ui| {
+                    let at = ui.cursor();
+                    let mut narrow = ui.child_ui(Rect::from_min_size(at, vec2(250.0, 200.0)), Direction::Vertical);
+                    let cols = [Column::new("a", "A", 300.0), Column::new("b", "B", 200.0)];
+                    narrow.table("t", ListOptions::new("Table", 2).height(150.0).measured(), &cols, &mut s.0, &mut s.1, |ui, c| {
+                        ui.button(&format!("r{}c{}", c.row, c.column));
+                    });
+                    let used = narrow.used_rect();
+                    ui.allocate(used.size());
+                });
+                ui.button("After");
+            },
+            (None, Selection::new()),
+        );
+        h.set_size(vec2(800.0, 600.0));
+        h.steps(2);
+        h.focus(Role::Button, "Before");
+        // (Column B's buttons, out of sight, aren't given to a screen reader: focus on one is on
+        // nothing it knows of)
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            h.press(Key::Tab);
+            let f = h.focused().map(|n| (n.role, n.label));
+            if f == Some((Role::Button, "After".to_string())) {
+                break;
+            }
+            seen.push(f);
+        }
+        // (Tab goes on through the columns' headers and edges past the table's view, each
+        // scrolled to: once column B is, column A's buttons are the ones out of its sight)
+        let stop = |role: Role, label: &str| Some((role, label.to_string()));
+        assert_eq!(
+            seen,
+            [stop(Role::ColumnHeader, "A"), stop(Role::Splitter, "Resize A"), stop(Role::ColumnHeader, "B"), stop(Role::Splitter, "Resize B"), stop(Role::Button, "r0c1"), stop(Role::Button, "r1c1"), stop(Role::Group, "")],
+            "column A is out of the table's sight"
+        );
+    }
+
+    /// A right click is one on a widget that's dragged too (a field, a slider) as on a button,
+    /// unless it was dragged: a slider's fine adjustment with the secondary button isn't one.
+    #[test]
+    fn a_right_click_is_a_secondary_click_on_widgets_that_are_dragged_too() {
+        let mut h = crate::harness::Harness::new_state(
+            |ui, s: &mut (String, f32, [bool; 3], [Rect; 3])| {
+                let responses = [ui.text_edit(&mut s.0, "Name"), ui.slider(&mut s.1, 0.0..=10.0, "Size"), ui.button("Go")];
+                for (k, r) in responses.iter().enumerate() {
+                    s.2[k] |= r.secondary_clicked;
+                    s.3[k] = r.rect;
+                }
+            },
+            (String::from("hello"), 5.0, [false; 3], [Rect::NOTHING; 3]),
+        );
+        h.step();
+        let (sec, press, held, up) = (
+            |b: ButtonState| UiInput { secondary: b, ..Default::default() },
+            ButtonState { down: true, pressed: true, released: false },
+            ButtonState { down: true, pressed: false, released: false },
+            ButtonState { down: false, pressed: false, released: true },
+        );
+        for k in 0..3 {
+            let at = h.state().3[k].center();
+            h.hover_at(at);
+            h.run(sec(press));
+            h.run(sec(up));
+            h.step();
+        }
+        assert_eq!(h.state().2, [true; 3], "the field, the slider and the button");
+        // Dragged with it (the slider's fine adjustment), and let go over it: no click
+        h.state_mut().2 = [false; 3];
+        let at = h.state().3[1].center();
+        h.hover_at(at);
+        h.run(sec(press));
+        h.run(UiInput { pointer: Some(at + vec2(30.0, 0.0)), ..sec(held) });
+        h.run(UiInput { pointer: Some(at + vec2(30.0, 0.0)), ..sec(up) });
+        h.step();
+        assert!(!h.state().2[1], "a drag isn't a click");
+        // A tremor under the threshold is still a click
+        let at = h.state().3[1].center();
+        h.hover_at(at);
+        h.run(sec(press));
+        h.run(UiInput { pointer: Some(at + vec2(2.0, 0.0)), ..sec(held) });
+        h.run(UiInput { pointer: Some(at + vec2(2.0, 0.0)), ..sec(up) });
+        h.step();
+        assert!(h.state().2[1], "a click");
     }
 }

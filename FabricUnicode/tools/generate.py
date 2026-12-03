@@ -4,9 +4,10 @@
 
 The files (from https://www.unicode.org/Public/16.0.0/ucd/): UnicodeData.txt, Scripts.txt,
 PropertyValueAliases.txt, ArabicShaping.txt, BidiBrackets.txt, BidiMirroring.txt,
-extracted/DerivedBidiClass.txt, emoji/emoji-data.txt, LineBreak.txt.
-Each table is a sorted list of ranges, merged where neighbours share a value."""
-import os, re, sys
+extracted/DerivedBidiClass.txt, emoji/emoji-data.txt, LineBreak.txt, CompositionExclusions.txt.
+Without CompositionExclusions.txt, Python's own copy of the same UCD version (unicodedata) says
+which characters are excluded from composition. Each table is a sorted list of ranges, merged where neighbours share a value."""
+import os, re, sys, unicodedata
 
 UCD = sys.argv[1]
 VERSION = '16.0.0'
@@ -47,8 +48,10 @@ def fill(values, a, b, v):
     for cp in range(a, b + 1):
         values[cp] = v
 
-# General category, for marks
+# General category, for marks; canonical combining classes and decompositions, for normalising
 gc = {}
+ccc = {}
+decomposition = {}
 first = None
 for f in lines('UnicodeData.txt'):
     cp = int(f[0], 16)
@@ -59,6 +62,20 @@ for f in lines('UnicodeData.txt'):
         fill(gc, first, cp, f[2])
     else:
         gc[cp] = f[2]
+    ccc[cp] = int(f[3])
+    if f[5] and not f[5].startswith('<'):
+        decomposition[cp] = [int(x, 16) for x in f[5].split()]
+
+# Compositions: each two-character decomposition, unless its character is excluded from
+# composition (Full_Composition_Exclusion) or isn't a starter. Hangul is worked out, not listed.
+try:
+    excluded = {cps(f[0])[0] for f in lines('CompositionExclusions.txt')}
+except FileNotFoundError:
+    if unicodedata.unidata_version != VERSION:
+        sys.exit(f'CompositionExclusions.txt is needed (Python has UCD {unicodedata.unidata_version}, not {VERSION})')
+    excluded = {cp for cp, d in decomposition.items() if len(d) == 2 and not unicodedata.is_normalized('NFC', chr(cp))}
+compositions = sorted((d[0], d[1], cp) for cp, d in decomposition.items()
+                      if len(d) == 2 and cp not in excluded and ccc[cp] == 0 and ccc.get(d[0], 0) == 0)
 
 # Bidi classes: the @missing defaults, then each listed code point
 BIDI = ['L', 'R', 'AL', 'EN', 'ES', 'ET', 'AN', 'CS', 'NSM', 'BN', 'B', 'S', 'WS', 'ON', 'LRE', 'LRO', 'RLE', 'RLO', 'PDF', 'LRI', 'RLI', 'FSI', 'PDI']
@@ -102,7 +119,9 @@ for cp, cat in gc.items():
 for f in lines('ArabicShaping.txt'):
     joining[int(f[0], 16)] = f[2]
 
-marks = {cp: 1 for cp, cat in gc.items() if cat in ('Mn', 'Mc', 'Me')}
+# Each mark's category: 1 Mn, 2 Mc, 3 Me
+MARK_CATS = ['Mn', 'Mc', 'Me']
+marks = {cp: MARK_CATS.index(cat) + 1 for cp, cat in gc.items() if cat in MARK_CATS}
 
 EMOJI_PROPS = ['Emoji', 'Emoji_Presentation', 'Emoji_Modifier', 'Emoji_Modifier_Base', 'Emoji_Component', 'Extended_Pictographic']
 emoji = {}
@@ -138,5 +157,8 @@ out += '#[cfg(feature = "bidi")]\npub(crate) static MIRROR: &[(u32, u32)] = &[\n
 out += '#[cfg(feature = "scripts")]\n' + table('SCRIPTS', ranges(script, 'Zzzz'), 'u8', lambda v: str(script_names.index(v)))
 JT = ['U', 'T', 'R', 'L', 'D', 'C']
 out += '#[cfg(feature = "scripts")]\n' + table('JOINING', ranges(joining, 'U'), 'u8', lambda v: str(JT.index(v)))
+out += '#[cfg(feature = "normalization")]\n' + table('COMBINING_CLASS', ranges(ccc, 0), 'u8', str)
+out += '#[cfg(feature = "normalization")]\npub(crate) static DECOMPOSITIONS: &[(u32, u32, u32)] = &[\n' + ''.join(f'    ({cp:#x}, {d[0]:#x}, {d[1] if len(d) > 1 else 0:#x}),\n' for cp, d in sorted(decomposition.items())) + '];\n\n'
+out += '#[cfg(feature = "normalization")]\npub(crate) static COMPOSITIONS: &[(u32, u32, u32)] = &[\n' + ''.join(f'    ({a:#x}, {b:#x}, {ab:#x}),\n' for a, b, ab in compositions) + '];\n\n'
 open(OUT, 'w').write(out)
 print(f'wrote {OUT}: {len(out) // 1024} KB')

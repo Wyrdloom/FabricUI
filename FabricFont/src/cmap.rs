@@ -105,7 +105,7 @@ impl Cmap {
                 let (mut lo, mut hi) = (0, groups);
                 while lo < hi {
                     let mid = (lo + hi) / 2;
-                    let end = u32_at(t, base + mid * 12 + 4)?;
+                    let end = u32_at(t, base.checked_add(mid.checked_mul(12)?)? + 4)?;
                     if end < c {
                         lo = mid + 1;
                     } else {
@@ -115,11 +115,12 @@ impl Cmap {
                 if lo >= groups {
                     return None;
                 }
-                let start = u32_at(t, base + lo * 12)?;
+                let group = base.checked_add(lo.checked_mul(12)?)?;
+                let start = u32_at(t, group)?;
                 if c < start {
                     return None;
                 }
-                let glyph = u32_at(t, base + lo * 12 + 8)?.checked_add(c - start)?;
+                let glyph = u32_at(t, group + 8)?.checked_add(c - start)?;
                 u16::try_from(glyph).ok()
             }
             _ => None,

@@ -1,0 +1,150 @@
+//! Task Proxy's 48 themes (with the `themes` feature): eight categories, each with three light
+//! and three dark themes, every one with its own colours, heading font, texture, mark, heading
+//! style and segment look.
+//!
+//! ```
+//! # use fabric_ui::{Context, Theme};
+//! let mut ctx = Context::new();
+//! ctx.theme = Theme::named("Nocturne").unwrap();
+//! assert_eq!(fabric_ui::themes::ALL.len(), 48);
+//! ```
+//!
+//! The table (`table.rs`) is written by `tools/themes/generate.mjs` from Task Proxy's own, and
+//! every colour drawn is worked out from each theme's seven by `Theme::from_palette`. Heading
+//! fonts are the system's, so they show with the `system-fonts` feature.
+
+mod table;
+
+use crate::theme::{Look, Palette, Theme};
+pub use table::ALL;
+
+/// The groups Task Proxy's theme picker shows its themes in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Category {
+    Classic,
+    Colors,
+    Organic,
+    Electric,
+    Earth,
+    Sky,
+    Space,
+    Ocean,
+}
+
+impl Category {
+    /// Every category, in the order Task Proxy shows them.
+    pub const ALL: [Category; 8] = [Category::Classic, Category::Colors, Category::Organic, Category::Electric, Category::Earth, Category::Sky, Category::Space, Category::Ocean];
+}
+
+/// One of Task Proxy's themes, as data: `theme()` makes the `Theme`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ThemeEntry {
+    /// The name Task Proxy saves it by (`nocturne`, `deep-sea`; `task-proxy` for the default).
+    pub id: &'static str,
+    /// The name shown (`Pastel Velvet`).
+    pub name: &'static str,
+    pub category: Category,
+    pub dark: bool,
+    /// Background, title, primary, secondary, tertiary, active and button, as `0xrrggbb`.
+    pub colors: [u32; 7],
+    pub look: Look,
+}
+
+impl ThemeEntry {
+    /// The theme.
+    pub fn theme(&self) -> Theme {
+        Theme::from_palette(&Palette::from_hex(self.dark, self.colors), &self.look)
+    }
+}
+
+/// The theme entry with this name or id, ignoring case.
+pub fn entry(name: &str) -> Option<&'static ThemeEntry> {
+    let name = name.trim();
+    ALL.iter().find(|t| t.name.eq_ignore_ascii_case(name) || t.id.eq_ignore_ascii_case(name))
+}
+
+/// The themes in `category`, light then dark, each in the order listed.
+pub fn in_category(category: Category) -> impl Iterator<Item = &'static ThemeEntry> {
+    let of = move |dark: bool| ALL.iter().filter(move |t| t.category == category && t.dark == dark);
+    of(false).chain(of(true))
+}
+
+impl Theme {
+    /// One of Task Proxy's themes by its name or id, ignoring case (`"Deep Sea"`,
+    /// `"deep-sea"`).
+    pub fn named(name: &str) -> Option<Theme> {
+        entry(name).map(ThemeEntry::theme)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::look::{HeadingStyle, SegmentLook};
+    use crate::theme::tests::unreadable;
+    use std::collections::HashSet;
+
+    #[test]
+    fn there_are_48_themes_with_names_of_their_own() {
+        assert_eq!(ALL.len(), 48);
+        let names: HashSet<String> = ALL.iter().map(|t| t.name.to_lowercase()).collect();
+        let ids: HashSet<&str> = ALL.iter().map(|t| t.id).collect();
+        assert_eq!(names.len(), 48);
+        assert_eq!(ids.len(), 48);
+    }
+
+    #[test]
+    fn each_category_has_three_light_and_three_dark_themes() {
+        for c in Category::ALL {
+            let dark = in_category(c).filter(|t| t.dark).count();
+            let light = in_category(c).filter(|t| !t.dark).count();
+            assert_eq!((light, dark), (3, 3), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn categories_list_their_light_themes_before_their_dark_ones() {
+        for c in Category::ALL {
+            let dark: Vec<bool> = in_category(c).map(|t| t.dark).collect();
+            assert_eq!(dark, [false, false, false, true, true, true], "{c:?}");
+            // Each half keeps the table's order
+            let listed: Vec<&str> = ALL.iter().filter(|t| t.category == c && t.dark).map(|t| t.id).collect();
+            let shown: Vec<&str> = in_category(c).filter(|t| t.dark).map(|t| t.id).collect();
+            assert_eq!(shown, listed, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn themes_are_found_by_name_or_id() {
+        assert_eq!(entry("Pastel Velvet").unwrap().id, "velvet");
+        assert_eq!(entry("deep-sea").unwrap().name, "Deep Sea");
+        assert_eq!(entry("  NOCTURNE ").unwrap().id, "nocturne");
+        assert!(entry("No Such Theme").is_none());
+        let t = Theme::named("Nocturne").unwrap();
+        assert_eq!(t, entry("nocturne").unwrap().theme());
+        assert!(t.is_dark());
+        assert!(!Theme::named("Daylight").unwrap().is_dark());
+        // Each one's look is carried into its theme
+        let neon = Theme::named("Neon").unwrap();
+        assert_eq!((neon.segment, neon.heading_style, neon.heading_caps), (SegmentLook::Neon, HeadingStyle::Glow, true));
+        assert!(!neon.heading_family.is_empty() && neon.mark.is_some() && neon.texture.is_some());
+        // The default is Web UI's own look: nothing beyond its colours
+        let plain = Theme::named("Task Proxy").unwrap();
+        assert_eq!((plain.segment, plain.heading_style, plain.mark, plain.texture), (SegmentLook::Plain, HeadingStyle::Plain, None, None));
+    }
+
+    #[test]
+    fn text_is_readable_in_every_theme() {
+        let bad: Vec<String> = ALL.iter().flat_map(|t| unreadable(&t.theme()).into_iter().map(move |b| format!("{}: {b}", t.name))).collect();
+        assert_eq!(bad, Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_theme_keeps_its_colours_readable_when_scaled_and_made_accessible() {
+        let a = crate::theme::Accessibility { text_scale: 1.6, strong_focus: true, ..Default::default() };
+        for t in &ALL {
+            let theme = t.theme().with_accessibility(&a);
+            assert_eq!(unreadable(&theme), Vec::<String>::new(), "{}", t.name);
+        }
+    }
+}

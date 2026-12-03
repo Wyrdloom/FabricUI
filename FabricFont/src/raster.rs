@@ -18,11 +18,20 @@ struct Accumulator {
     w: usize,
     h: usize,
     a: Vec<f32>,
+    /// Steps taken: one for each line, and for each row a line crosses, one for each pixel it
+    /// crosses there. Past `budget`, lines are no longer drawn.
+    steps: usize,
+    budget: usize,
 }
 
 impl Accumulator {
+    fn over(&self) -> bool {
+        self.steps > self.budget
+    }
+
     fn line(&mut self, p0: (f32, f32), p1: (f32, f32)) {
-        if (p0.1 - p1.1).abs() <= f32::EPSILON {
+        self.steps += 1;
+        if self.over() || (p0.1 - p1.1).abs() <= f32::EPSILON {
             return;
         }
         let (dir, p0, p1) = if p0.1 < p1.1 { (1.0, p0, p1) } else { (-1.0, p1, p0) };
@@ -43,6 +52,10 @@ impl Accumulator {
             let x0i = x0_floor as usize;
             let x1_ceil = x1.ceil();
             let x1i = (x1_ceil as usize).min(self.w);
+            self.steps += 1 + x1i.saturating_sub(x0i);
+            if self.over() {
+                return;
+            }
             if x1i <= x0i + 1 {
                 let xmf = 0.5 * (x + x_next) - x0_floor;
                 self.add(row + x0i, d - d * xmf);
@@ -82,6 +95,9 @@ impl Accumulator {
         let n = 1 + (dev * 3.0).sqrt().floor() as usize;
         let mut prev = p0;
         for i in 1..=n {
+            if self.over() {
+                return;
+            }
             let t = i as f32 / n as f32;
             let u = 1.0 - t;
             let p = (u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0, u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1);
@@ -96,6 +112,9 @@ impl Accumulator {
         let n = 1 + (d * 4.0).sqrt().floor() as usize;
         let mut prev = p0;
         for i in 1..=n {
+            if self.over() {
+                return;
+            }
             let t = i as f32 / n as f32;
             let u = 1.0 - t;
             let (a, b, c, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
@@ -109,8 +128,14 @@ impl Accumulator {
 /// The most pixels a glyph is rasterized with (as 2048 x 2048), whatever its font or size asks.
 pub const MAX_PIXELS: u64 = 1 << 22;
 
-/// Rasterizes `outline` at `scale` pixels per font unit, its origin moved right by `x_shift`
-/// pixels (a fraction, for text placed between pixels).
+/// The steps drawing a glyph's edges may take: four for each pixel of its mask, and 65,536 more
+/// for a small glyph's many short edges. An ordinary glyph's edges take far fewer, as each
+/// crosses a row about once per pixel across; a font's edges zigzagging across a wide mask,
+/// thousands of pixels each, are cut off, and the glyph draws nothing.
+fn edge_budget(w: usize, h: usize) -> usize {
+    4 * w * h + (1 << 16)
+}
+
 /// Where `outline`'s mask would go, as `rasterize` makes it: its left and top (as a `Mask`'s), width
 /// and height. None when it would be empty, or past `MAX_PIXELS`.
 pub fn mask_bounds(outline: &Outline, scale: f32, x_shift: f32) -> Option<(i32, i32, u32, u32)> {
@@ -128,10 +153,17 @@ pub fn mask_bounds(outline: &Outline, scale: f32, x_shift: f32) -> Option<(i32, 
     Some((edges[0] as i32, edges[2] as i32, w as u32, h as u32))
 }
 
+/// Rasterizes `outline` at `scale` pixels per font unit, its origin moved right by `x_shift`
+/// pixels (a fraction, for text placed between pixels).
 pub fn rasterize(outline: &Outline, scale: f32, x_shift: f32) -> Mask {
-    let Some((left, top, w, h)) = mask_bounds(outline, scale, x_shift) else { return Mask::default() };
+    rasterize_counted(outline, scale, x_shift).0
+}
+
+/// `rasterize`, and the steps its edges took.
+fn rasterize_counted(outline: &Outline, scale: f32, x_shift: f32) -> (Mask, usize) {
+    let Some((left, top, w, h)) = mask_bounds(outline, scale, x_shift) else { return (Mask::default(), 0) };
     let (w, h) = (w as usize, h as usize);
-    let mut acc = Accumulator { w, h, a: vec![0.0; w * h + w + 2] };
+    let mut acc = Accumulator { w, h, a: vec![0.0; w * h + w + 2], steps: 0, budget: edge_budget(w, h) };
     // Font units (y up) to pixels from the mask's top-left (y down)
     let p = |x: f32, y: f32| (x * scale + x_shift - left as f32, top as f32 - y * scale);
     let (mut start, mut cur) = ((0.0, 0.0), (0.0, 0.0));
@@ -170,13 +202,16 @@ pub fn rasterize(outline: &Outline, scale: f32, x_shift: f32) -> Mask {
     if cur != start {
         acc.line(cur, start);
     }
+    if acc.over() {
+        return (Mask::default(), acc.steps);
+    }
     let mut data = Vec::with_capacity(w * h);
     let mut sum = 0.0;
     for v in &acc.a[..w * h] {
         sum += v;
         data.push((sum.abs().min(1.0) * 255.0 + 0.5) as u8);
     }
-    Mask { left, top, width: w as u32, height: h as u32, data }
+    (Mask { left, top, width: w as u32, height: h as u32, data }, acc.steps)
 }
 
 #[cfg(test)]
@@ -239,5 +274,33 @@ mod tests {
         assert_eq!(rasterize(&o, f32::INFINITY, 0.0), Mask::default());
         assert_eq!(rasterize(&o, f32::NAN, 0.0), Mask::default());
         assert!(rasterize(&o, 2.0, 0.0).width > 0, "2000 x 2000 is drawn");
+    }
+
+    #[test]
+    fn edges_zigzagging_across_a_wide_mask_are_cut_off() {
+        // A mask 1,000,000 pixels wide and 2 high is within the pixel limit, but each of these
+        // edges crosses all of it
+        let mut segments = vec![Segment::MoveTo(0.0, 0.0)];
+        for k in 0..400 {
+            segments.push(if k % 2 == 0 { Segment::LineTo(1.0e6, 2.0) } else { Segment::LineTo(0.0, 0.0) });
+        }
+        segments.push(Segment::Close);
+        let o = Outline { segments };
+        let (mask, steps) = rasterize_counted(&o, 1.0, 0.0);
+        let (_, _, w, h) = mask_bounds(&o, 1.0, 0.0).unwrap();
+        assert!(steps <= edge_budget(w as usize, h as usize) + 2 * w as usize, "{steps} steps");
+        assert_eq!(mask, Mask::default());
+    }
+
+    #[test]
+    fn an_ordinary_glyph_is_drawn_well_within_its_steps() {
+        // A glyph of many curves, large: its edges take a small part of what it may
+        let mut o = square(0.0, 0.0, 1000.0, 1000.0);
+        for k in 0..100 {
+            let x = k as f32 * 10.0;
+            o.segments.extend([Segment::MoveTo(x, 0.0), Segment::QuadTo(x + 5.0, 2000.0, x + 9.0, 0.0), Segment::Close]);
+        }
+        let (mask, steps) = rasterize_counted(&o, 1.0, 0.0);
+        assert!(mask.width > 0 && steps < edge_budget(mask.width as usize, mask.height as usize) / 4, "{steps} steps");
     }
 }

@@ -4,7 +4,8 @@
 //! Database by `tools/generate.py` (see [`UNICODE_VERSION`]). Always: which characters are
 //! combining marks, emoji properties, and where lines may break between characters. With the
 //! `bidi` feature: bidi classes, bracket pairs and mirrored characters. With `scripts`: each
-//! character's script and Arabic joining type.
+//! character's script and Arabic joining type. With `normalization`: canonical combining classes,
+//! decompositions and compositions.
 
 mod tables;
 
@@ -21,6 +22,12 @@ fn find<T: Copy>(table: &[(u32, u32, T)], c: char) -> Option<T> {
 /// before it.
 pub fn is_mark(c: char) -> bool {
     find(tables::MARKS, c).is_some()
+}
+
+/// Whether `c` is a nonspacing mark (general category Mn), the marks HarfBuzz takes for marks in
+/// a font that doesn't class its glyphs.
+pub fn is_nonspacing_mark(c: char) -> bool {
+    find(tables::MARKS, c) == Some(1)
 }
 
 /// A character's emoji properties (from emoji-data.txt).
@@ -83,6 +90,11 @@ mod scripts;
 #[cfg(feature = "scripts")]
 pub use scripts::*;
 
+#[cfg(feature = "normalization")]
+mod normalization;
+#[cfg(feature = "normalization")]
+pub use normalization::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +102,10 @@ mod tests {
     #[test]
     fn marks_emoji_and_line_breaks() {
         assert!(is_mark('\u{0301}') && is_mark('\u{064E}') && !is_mark('a'));
+        // Spacing (Mc) and enclosing (Me) marks are marks, but not nonspacing ones
+        assert!(is_nonspacing_mark('\u{0301}') && is_nonspacing_mark('\u{0731}') && !is_nonspacing_mark('a'));
+        assert!(is_mark('\u{093E}') && !is_nonspacing_mark('\u{093E}'));
+        assert!(is_mark('\u{0489}') && is_mark('\u{20DD}') && !is_nonspacing_mark('\u{0489}') && !is_nonspacing_mark('\u{20DD}'));
         assert!(emoji('😀').is_presentation() && emoji('😀').is_extended_pictographic());
         assert!(emoji('©').is_emoji() && !emoji('©').is_presentation());
         assert!(emoji('\u{1F3FB}').is_modifier() && emoji('👍').is_modifier_base());

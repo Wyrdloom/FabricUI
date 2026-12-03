@@ -21,30 +21,45 @@
 //! - [`Context`] holds the theme, fonts and the state widgets keep between frames (focus,
 //!   scroll offsets, open sections).
 //! - [`Ui`] places widgets (vertical, horizontal, wrapped, columns) and hit-tests them.
-//! - [`UiRenderer`] draws a frame's [`FrameOutput`] in one render pass.
+//! - [`UiRenderer`] draws a frame's [`FrameOutput`] in one render pass; [`OffscreenRenderer`]
+//!   draws it into an image in memory, without a window.
 //! - Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default. Text is
 //!   shaped, and characters Noto Sans lacks come from other fonts (see [`Fonts`], and the
 //!   features for right-to-left text, Arabic, colour emoji and the system's fonts).
 
+pub mod access;
 mod context;
 mod geom;
+pub mod harness;
+pub mod images;
 mod input;
+mod look;
+pub mod offscreen;
 mod paint;
+mod path;
 mod render;
 #[cfg(test)]
 mod testing;
 mod text;
 mod theme;
+#[cfg(feature = "themes")]
+pub mod themes;
 mod ui;
 pub mod widgets;
 #[cfg(feature = "winit")]
 pub mod winit_input;
 
-pub use context::{Context, CursorIcon, FrameOutput, Id};
+pub use access::{AccessAction, AccessNode, AccessRequest, AccessTree, Role, SortDirection, Toggled};
+pub use context::{Context, CursorIcon, FrameOutput, Id, ImeOutput, TabOut};
+pub use harness::Harness;
 pub use geom::{Color, Rect, Vec2, hsv_to_rgb, rgb_to_hsv, vec2};
-pub use input::{ButtonState, InputEvent, Key, Modifiers, UiInput};
-pub use paint::{DrawCmd, LayerId, Painter, Quad, TextureId};
+pub use input::{AltTap, ButtonState, Ime, ImeChange, ImeFocus, ImeGuard, InputEvent, InputQueue, Key, MAX_ACCESS_REQUESTS, MAX_HELD_FRAMES, MAX_HELD_KEYS, Modifiers, PasteId, UiInput, is_paste_shortcut};
+pub use offscreen::{ImageFormat, OffscreenError, OffscreenRenderer};
+pub use paint::{DrawCmd, LayerId, Painter, PopupOutput, Quad, SpanColors, TextureId};
+pub use path::PathError;
 pub use render::UiRenderer;
-pub use text::{Atlas, AtlasUpdate, DEFAULT_FONT, FontId, Fonts, Galley, PlacedGlyph, Row};
-pub use theme::{ButtonStyle, Theme, WidgetVisuals};
+pub use text::{Atlas, AtlasHeld, AtlasUpdate, DEFAULT_FONT, Decoration, DecorationKind, FontId, Fonts, Galley, PlacedGlyph, Row, SharedGalley, SpanStyle};
+pub use look::{HeadingStyle, Mark, SegmentLook, Texture};
+pub use theme::{Accessibility, ButtonStyle, Look, Palette, Theme, Variant, WidgetVisuals, contrast, hex, luminance, readable};
 pub use ui::{Direction, Response, Sense, Ui};
+pub use widgets::{RichResponse, RichSpan, RichText};

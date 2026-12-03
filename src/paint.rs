@@ -1,8 +1,32 @@
 //! What a frame draws: quads in layers, each run of quads with its clip rect and texture.
 
-use crate::geom::{Color, Rect, Vec2};
-use crate::text::Galley;
+use crate::context::Id;
+use crate::geom::{Color, Rect, Vec2, vec2};
+use crate::text::{Decoration, DecorationKind, Galley, PlacedGlyph};
 use std::ops::Range;
+
+#[cfg(test)]
+thread_local! {
+    /// Glyphs and decorations gone through to draw text, on this thread (for tests that drawing
+    /// costs what's in view, not the text's length).
+    static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Glyphs and decorations gone through to draw text on this thread since last taken.
+#[cfg(test)]
+pub(crate) fn take_walked() -> usize {
+    WALKED.with(|w| w.replace(0))
+}
+
+/// The glyphs and decorations of `galley`, drawn at `pos`, that may be inside `clip`: those of
+/// the rows in view, found without going through the rest.
+fn in_view(galley: &Galley, pos: Vec2, clip: Rect) -> (&[PlacedGlyph], &[Decoration]) {
+    let (top, bottom) = (clip.min.y - pos.y, clip.max.y - pos.y);
+    let (g, d) = (galley.glyphs_between(top, bottom), galley.decorations_between(top, bottom));
+    #[cfg(test)]
+    WALKED.with(|w| w.set(w.get() + g.len() + d.len()));
+    (g, d)
+}
 
 /// A texture quads can sample: `TextureId::FONT` is the glyph atlas; others are registered
 /// with the renderer (`UiRenderer::register_texture`).
@@ -35,6 +59,18 @@ pub mod kind {
     /// A colour glyph (an emoji): the atlas's colours (uv in atlas pixels), with the colour's
     /// alpha.
     pub const COLOR_GLYPH: u32 = 8;
+    /// A rectangle with a radius for each corner, in `uv` (top left, top right, bottom right,
+    /// bottom left); a negative one cuts the corner off straight instead. With `border` > 0
+    /// only its outline that wide.
+    pub const BOX: u32 = 9;
+    /// A `BOX`'s outline, `border` wide, in dashes.
+    pub const DASHED_BOX: u32 = 10;
+    /// A soft shadow: a rounded rectangle (`radius`) inset by `border` in the quad, fading out
+    /// over `border` each way across its edge.
+    pub const SHADOW: u32 = 11;
+    /// A pattern (`uv[0]`: a `Texture`'s index) in the colour, tiled across the window, inside
+    /// a rounded rectangle (`radius`).
+    pub const TEXTURE: u32 = 12;
 }
 
 /// One quad for the renderer. Positions are in UI points.
@@ -58,6 +94,19 @@ pub struct DrawCmd {
     pub clip: Rect,
     pub texture: TextureId,
     pub quads: Range<u32>,
+}
+
+/// One popup (a menu, a dropdown's list, a tooltip, a dialog) drawn on its own, for an app that
+/// shows popups in a surface of their own (`Context::set_separate_popups`): a child window or a
+/// layer over a webview that covers the main surface. Its quads and clip rects are relative to
+/// `rect`'s top left, so it's drawn into a surface `rect.size()` big placed at `rect.min`.
+#[derive(Clone, Debug)]
+pub struct PopupOutput {
+    pub id: Id,
+    /// Where the popup goes, in the frame's points.
+    pub rect: Rect,
+    pub quads: Vec<Quad>,
+    pub cmds: Vec<DrawCmd>,
 }
 
 /// Drawing order: everything in `Background`, then `Popup` on top, then `Tooltip`.
@@ -102,10 +151,45 @@ impl Layer {
     }
 }
 
+/// The colours of a span of rich text (see `Painter::rich_text`): its text, underline and
+/// strikethrough, and the box behind it when it has one (inline code).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SpanColors {
+    pub text: Color,
+    pub background: Color,
+}
+
+/// A popup's own drawing: what's drawn in the `Popup` and `Tooltip` layers while it's open
+/// (`Painter::begin_area`), kept apart so a popup opened inside another (a submenu) is drawn
+/// above all of it, and so it can be given to the app on its own.
+struct Area {
+    id: Id,
+    rect: Rect,
+    tooltip: bool,
+    /// The focus scope of the UI it was opened from (`set_area_scope`).
+    scope: Option<Id>,
+    /// Over an open modal dialog, and drawn over every other popup (toasts).
+    top: bool,
+    /// Behind the open modal dialog (`rank_areas`): drawn under it.
+    behind: bool,
+    layer: Layer,
+}
+
+impl Area {
+    /// Where it's drawn, bottom to top (with its index after): popups behind the modal dialog,
+    /// other popups, those on top, then tooltips.
+    fn order(&self) -> (u8, bool) {
+        if self.behind { (0, false) } else { (1 + self.tooltip as u8, self.top) }
+    }
+}
+
 /// Collects a frame's drawing.
 #[derive(Default)]
 pub struct Painter {
     pub(crate) layers: [Layer; 3],
+    areas: Vec<Area>,
+    /// The areas being drawn, innermost last.
+    stack: Vec<usize>,
 }
 
 fn layer_index(l: LayerId) -> usize {
@@ -117,8 +201,91 @@ fn layer_index(l: LayerId) -> usize {
 }
 
 impl Painter {
+    /// Where drawing in `layer` goes: the innermost open area's own layer for the popup and
+    /// tooltip layers, the shared layer otherwise.
+    fn target(&mut self, layer: LayerId) -> &mut Layer {
+        match self.stack.last() {
+            Some(&i) if layer != LayerId::Background => &mut self.areas[i].layer,
+            _ => &mut self.layers[layer_index(layer)],
+        }
+    }
+
     pub fn quad(&mut self, layer: LayerId, clip: Rect, texture: TextureId, q: Quad) {
-        self.layers[layer_index(layer)].push(clip, texture, q);
+        self.target(layer).push(clip, texture, q);
+    }
+
+    /// Starts popup `id`'s own drawing: what's drawn in the popup and tooltip layers until
+    /// `end_area` is its. A tooltip's area is drawn above every other. Returns its index.
+    pub(crate) fn begin_area(&mut self, id: Id, tooltip: bool) -> usize {
+        let i = self.areas.len();
+        self.areas.push(Area { id, rect: Rect::NOTHING, tooltip, scope: None, top: false, behind: false, layer: Layer::default() });
+        self.stack.push(i);
+        i
+    }
+
+    /// Ends the area `begin_area` started, placed at `rect`.
+    pub(crate) fn end_area(&mut self, index: usize, rect: Rect) {
+        if let Some(a) = self.areas.get_mut(index) {
+            a.rect = rect;
+        }
+        if let Some(p) = self.stack.iter().rposition(|&i| i == index) {
+            self.stack.truncate(p);
+        }
+    }
+
+    /// Records the focus scope of the UI area `index` is opened from (whether it's in the open
+    /// modal dialog, `rank_areas`).
+    pub(crate) fn set_area_scope(&mut self, index: usize, scope: Option<Id>) {
+        if let Some(a) = self.areas.get_mut(index) {
+            a.scope = scope;
+        }
+    }
+
+    /// Puts area `index` over every other popup, an open modal dialog included (toasts).
+    pub(crate) fn set_area_top(&mut self, index: usize) {
+        if let Some(a) = self.areas.get_mut(index) {
+            a.top = true;
+        }
+    }
+
+    /// Whether what's drawn now is in an area put on top (`set_area_top`).
+    pub(crate) fn in_top_area(&self) -> bool {
+        self.stack.iter().any(|&i| self.areas[i].top)
+    }
+
+    /// Once the frame's popups are drawn: those `behind` says are behind the open modal dialog
+    /// (given each one's id and scope; never one on top) are drawn under it, wherever they were
+    /// drawn in the frame.
+    pub(crate) fn rank_areas(&mut self, behind: impl Fn(Id, Option<Id>) -> bool) {
+        for a in &mut self.areas {
+            a.behind = !a.top && behind(a.id, a.scope);
+        }
+    }
+
+    /// The innermost area being drawn: its index and id.
+    pub(crate) fn current_area(&self) -> Option<(usize, Id)> {
+        self.stack.last().map(|&i| (i, self.areas[i].id))
+    }
+
+    /// Where popup `id`'s area is in the order the frame draws them, bottom to top (popups'
+    /// areas behind the modal dialog, then other popups', then those on top, then tooltips',
+    /// each in the order they were opened); None when it has none this frame.
+    pub(crate) fn area_rank(&self, id: Id) -> Option<usize> {
+        let i = self.areas.iter().position(|a| a.id == id)?;
+        let a = &self.areas[i];
+        let below = self.areas.iter().enumerate().filter(|(j, b)| (b.order(), *j) < (a.order(), i)).count();
+        Some(below)
+    }
+
+    /// Runs `f` drawing into area `index` again (None: the shared layers), as when it was open
+    /// (the focus ring, drawn once the frame's widgets are done).
+    pub(crate) fn in_area(&mut self, index: Option<usize>, f: impl FnOnce(&mut Painter)) {
+        let saved = std::mem::take(&mut self.stack);
+        if let Some(i) = index.filter(|&i| i < self.areas.len()) {
+            self.stack.push(i);
+        }
+        f(self);
+        self.stack = saved;
     }
 
     /// A solid shape with these four corners, round in order (a rectangle seen in perspective,
@@ -164,9 +331,9 @@ impl Painter {
         });
     }
 
-    /// Laid-out text with its top-left at `pos`.
+    /// Laid-out text with its top-left at `pos` (only what's in `clip` is gone through).
     pub fn text(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, color: Color) {
-        for g in &galley.glyphs {
+        for g in in_view(galley, pos, clip).0 {
             let r = g.rect.translate(pos);
             self.quad(layer, clip, TextureId::FONT, Quad {
                 rect: [r.min.x, r.min.y, r.max.x, r.max.y],
@@ -175,6 +342,101 @@ impl Painter {
                 kind: if g.color { kind::COLOR_GLYPH } else { kind::GLYPH },
                 ..Default::default()
             });
+        }
+    }
+
+    /// Laid-out text in a colour running from `from` at its left to `to` at its right, glyph by
+    /// glyph (a heading drawn in a gradient).
+    pub fn text_gradient(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, from: Color, to: Color) {
+        let w = galley.size.x.max(1.0);
+        for g in in_view(galley, pos, clip).0 {
+            let r = g.rect.translate(pos);
+            let color = if g.color { [1.0, 1.0, 1.0, from.0[3]] } else { from.lerp(to, (g.rect.center().x / w).clamp(0.0, 1.0)).0 };
+            self.quad(layer, clip, TextureId::FONT, Quad {
+                rect: [r.min.x, r.min.y, r.max.x, r.max.y],
+                uv: [g.atlas[0] as f32, g.atlas[1] as f32, g.atlas[2] as f32, g.atlas[3] as f32],
+                color,
+                kind: if g.color { kind::COLOR_GLYPH } else { kind::GLYPH },
+                ..Default::default()
+            });
+        }
+    }
+
+    /// A rectangle with a radius for each corner (top left, top right, bottom right, bottom
+    /// left; a negative one cuts the corner off straight), filled, or its outline `border` wide
+    /// (dashed when `dashed`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn box_corners(&mut self, layer: LayerId, clip: Rect, r: Rect, color: Color, radii: [f32; 4], border: f32, dashed: bool) {
+        if color.0[3] <= 0.0 {
+            return;
+        }
+        self.quad(layer, clip, TextureId::FONT, Quad {
+            rect: [r.min.x, r.min.y, r.max.x, r.max.y],
+            uv: radii,
+            color: color.0,
+            border,
+            kind: if dashed && border > 0.0 { kind::DASHED_BOX } else { kind::BOX },
+            ..Default::default()
+        });
+    }
+
+    /// A soft shadow of a rounded rectangle `r`, fading out over `blur` across its edge.
+    pub fn shadow(&mut self, layer: LayerId, clip: Rect, r: Rect, color: Color, radius: f32, blur: f32) {
+        if color.0[3] <= 0.0 {
+            return;
+        }
+        let b = blur.max(0.5);
+        let q = r.expand(b);
+        self.quad(layer, clip, TextureId::FONT, Quad {
+            rect: [q.min.x, q.min.y, q.max.x, q.max.y],
+            color: color.0,
+            radius,
+            border: b,
+            kind: kind::SHADOW,
+            ..Default::default()
+        });
+    }
+
+    /// Pattern `pattern` (a `Texture`'s index) in `color` over `r`, rounded by `radius`.
+    pub fn texture_pattern(&mut self, layer: LayerId, clip: Rect, r: Rect, pattern: u32, color: Color, radius: f32) {
+        if color.0[3] <= 0.0 {
+            return;
+        }
+        self.quad(layer, clip, TextureId::FONT, Quad {
+            rect: [r.min.x, r.min.y, r.max.x, r.max.y],
+            uv: [pattern as f32, 0.0, 0.0, 0.0],
+            color: color.0,
+            radius,
+            kind: kind::TEXTURE,
+            ..Default::default()
+        });
+    }
+
+    /// Rich text (`Fonts::layout_spans`) with its top-left at `pos`, each span in its colours
+    /// (`colors[span]`; the last for spans past the end): backgrounds first, a little wider than
+    /// their text and rounded, then the glyphs, then underlines and strikethroughs.
+    pub fn rich_text(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, colors: &[SpanColors]) {
+        let Some(&last) = colors.last() else { return };
+        let of = |span: u32| colors.get(span as usize).copied().unwrap_or(last);
+        let (glyphs, decorations) = in_view(galley, pos, clip);
+        for d in decorations.iter().filter(|d| d.kind == DecorationKind::Background) {
+            let r = d.rect.translate(pos);
+            let r = Rect::from_min_max(r.min - crate::geom::vec2(2.0, 0.0), r.max + crate::geom::vec2(2.0, 0.0));
+            self.rect(layer, clip, r, of(d.span).background, 3.0);
+        }
+        for g in glyphs {
+            let r = g.rect.translate(pos);
+            let color = of(g.span).text;
+            self.quad(layer, clip, TextureId::FONT, Quad {
+                rect: [r.min.x, r.min.y, r.max.x, r.max.y],
+                uv: [g.atlas[0] as f32, g.atlas[1] as f32, g.atlas[2] as f32, g.atlas[3] as f32],
+                color: if g.color { [1.0, 1.0, 1.0, color.0[3]] } else { color.0 },
+                kind: if g.color { kind::COLOR_GLYPH } else { kind::GLYPH },
+                ..Default::default()
+            });
+        }
+        for d in decorations.iter().filter(|d| d.kind != DecorationKind::Background) {
+            self.rect(layer, clip, d.rect.translate(pos), of(d.span).text, 0.0);
         }
     }
 
@@ -207,7 +469,7 @@ impl Painter {
     /// Reserves a quad to fill in later (a frame drawn behind content whose size isn't known
     /// yet). Returns its index, or None when `clip` is empty.
     pub(crate) fn placeholder(&mut self, layer: LayerId, clip: Rect) -> Option<usize> {
-        let l = &mut self.layers[layer_index(layer)];
+        let l = self.target(layer);
         let before = l.quads.len();
         l.push(clip, TextureId::FONT, Quad { rect: [clip.min.x, clip.min.y, clip.max.x, clip.max.y], ..Default::default() });
         (l.quads.len() > before).then_some(before)
@@ -215,7 +477,7 @@ impl Painter {
 
     pub(crate) fn fill_placeholder(&mut self, layer: LayerId, index: Option<usize>, r: Rect, color: Color, radius: f32) {
         if let Some(i) = index {
-            self.layers[layer_index(layer)].quads[i] = Quad {
+            self.target(layer).quads[i] = Quad {
                 rect: [r.min.x, r.min.y, r.max.x, r.max.y],
                 color: color.0,
                 radius,
@@ -225,10 +487,25 @@ impl Painter {
         }
     }
 
+    /// Puts `q` in a quad reserved by `placeholder` (an empty one, `Quad::default()`, draws
+    /// nothing).
+    pub(crate) fn fill_placeholder_quad(&mut self, layer: LayerId, index: Option<usize>, q: Quad) {
+        if let Some(i) = index {
+            self.target(layer).quads[i] = q;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn finish(&mut self) -> (Vec<Quad>, Vec<DrawCmd>) {
-        let mut quads = Vec::new();
-        let mut cmds = Vec::new();
-        for l in self.layers.iter_mut() {
+        let (quads, cmds, _) = self.finish_with(false);
+        (quads, cmds)
+    }
+
+    /// The frame's drawing, in order: the background, the popup layer, popups' areas (by
+    /// `area_rank`), the tooltip layer, tooltips' areas. With `separate`, the areas are left out of it and given
+    /// on their own, each relative to its rect.
+    pub(crate) fn finish_with(&mut self, separate: bool) -> (Vec<Quad>, Vec<DrawCmd>, Vec<PopupOutput>) {
+        fn append(quads: &mut Vec<Quad>, cmds: &mut Vec<DrawCmd>, l: &mut Layer) {
             let base = quads.len() as u32;
             quads.append(&mut l.quads);
             for mut c in l.cmds.drain(..) {
@@ -236,7 +513,39 @@ impl Painter {
                 cmds.push(c);
             }
         }
-        (quads, cmds)
+        let mut quads = Vec::new();
+        let mut cmds = Vec::new();
+        let mut popups = Vec::new();
+        let mut areas = std::mem::take(&mut self.areas);
+        self.stack.clear();
+        // (Behind the modal dialog, then other popups', on top, and tooltips', each in the order
+        // they were opened)
+        areas.sort_by_key(|a| a.order());
+        let [bg, popup, tooltip] = &mut self.layers;
+        append(&mut quads, &mut cmds, bg);
+        append(&mut quads, &mut cmds, popup);
+        for tooltips in [false, true] {
+            if tooltips {
+                append(&mut quads, &mut cmds, tooltip);
+            }
+            for a in areas.iter_mut().filter(|a| (a.order().0 == 2) == tooltips) {
+                if !separate {
+                    append(&mut quads, &mut cmds, &mut a.layer);
+                } else if a.rect.is_positive() {
+                    let d = vec2(-a.rect.min.x, -a.rect.min.y);
+                    let mut q = std::mem::take(&mut a.layer.quads);
+                    for q in &mut q {
+                        q.rect = [q.rect[0] + d.x, q.rect[1] + d.y, q.rect[2] + d.x, q.rect[3] + d.y];
+                        if q.kind == kind::CORNERS {
+                            q.uv = [q.uv[0] + d.x, q.uv[1] + d.y, q.uv[2] + d.x, q.uv[3] + d.y];
+                        }
+                    }
+                    let c = a.layer.cmds.drain(..).map(|c| DrawCmd { clip: c.clip.translate(d), ..c }).collect();
+                    popups.push(PopupOutput { id: a.id, rect: a.rect, quads: q, cmds: c });
+                }
+            }
+        }
+        (quads, cmds, popups)
     }
 }
 
@@ -244,6 +553,136 @@ impl Painter {
 mod tests {
     use super::*;
     use crate::geom::vec2;
+
+    #[test]
+    fn a_popup_opened_in_another_is_drawn_above_all_of_it_and_can_come_out_on_its_own() {
+        let mut p = Painter::default();
+        let all = Rect::EVERYTHING;
+        let at = |x: f32| Rect::from_min_size(vec2(x, 10.0), vec2(5.0, 5.0));
+        let menu = p.begin_area(Id(1), false);
+        p.rect(LayerId::Popup, all, at(1.0), Color::WHITE, 0.0);
+        let sub = p.begin_area(Id(2), false);
+        p.rect(LayerId::Popup, all, at(2.0), Color::WHITE, 0.0);
+        p.end_area(sub, Rect::from_min_size(vec2(2.0, 10.0), vec2(50.0, 50.0)));
+        // (The menu's own, drawn after its submenu opened)
+        p.rect(LayerId::Popup, all, at(3.0), Color::WHITE, 0.0);
+        p.end_area(menu, Rect::from_min_size(vec2(0.0, 0.0), vec2(50.0, 50.0)));
+        p.rect(LayerId::Background, all, at(4.0), Color::WHITE, 0.0);
+        let (quads, _) = p.finish();
+        let xs: Vec<f32> = quads.iter().map(|q| q.rect[0]).collect();
+        assert_eq!(xs, [4.0, 1.0, 3.0, 2.0]);
+        // Apart: each relative to its own rect, the frame left with the rest
+        let menu = p.begin_area(Id(1), false);
+        p.rect(LayerId::Popup, all, at(12.0), Color::WHITE, 0.0);
+        p.end_area(menu, Rect::from_min_size(vec2(10.0, 10.0), vec2(50.0, 50.0)));
+        p.rect(LayerId::Background, all, at(4.0), Color::WHITE, 0.0);
+        let (quads, _, popups) = p.finish_with(true);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(popups.len(), 1);
+        assert_eq!((popups[0].id, popups[0].quads[0].rect[0], popups[0].quads[0].rect[1]), (Id(1), 2.0, 0.0));
+        assert_eq!(popups[0].cmds[0].quads, 0..1);
+    }
+
+    #[test]
+    fn popups_behind_a_modal_dialog_are_drawn_under_it_and_toasts_over_it() {
+        let mut p = Painter::default();
+        let all = Rect::EVERYTHING;
+        let at = |x: f32| Rect::from_min_size(vec2(x, 10.0), vec2(5.0, 5.0));
+        let place = Rect::from_min_size(vec2(0.0, 0.0), vec2(50.0, 50.0));
+        let area = |p: &mut Painter, id: u64, x: f32, tooltip: bool| {
+            let a = p.begin_area(Id(id), tooltip);
+            p.rect(if tooltip { LayerId::Tooltip } else { LayerId::Popup }, all, at(x), Color::WHITE, 0.0);
+            p.end_area(a, place);
+        };
+        // Toasts first, then the modal dialog, a menu behind it, and a tooltip
+        let toasts = p.begin_area(Id(1), false);
+        p.set_area_top(toasts);
+        p.rect(LayerId::Popup, all, at(1.0), Color::WHITE, 0.0);
+        p.end_area(toasts, place);
+        area(&mut p, 2, 2.0, false);
+        area(&mut p, 3, 3.0, false);
+        area(&mut p, 4, 4.0, true);
+        p.rank_areas(|id, _| id == Id(3) || id == Id(1));
+        let ranks: Vec<_> = (1..=4).map(|i| p.area_rank(Id(i))).collect();
+        assert_eq!(ranks, [Some(2), Some(1), Some(0), Some(3)], "the menu, the dialog, toasts, the tooltip");
+        let (quads, _) = p.finish();
+        let xs: Vec<f32> = quads.iter().map(|q| q.rect[0]).collect();
+        assert_eq!(xs, [3.0, 2.0, 1.0, 4.0]);
+    }
+
+    #[test]
+    fn a_placeholder_in_a_popup_is_filled_in_the_popup() {
+        let mut p = Painter::default();
+        let all = Rect::EVERYTHING;
+        let at = |x: f32| Rect::from_min_size(vec2(x, 10.0), vec2(5.0, 5.0));
+        // (Something in the shared popup layer, whose first quad the slot's index also names)
+        p.rect(LayerId::Popup, all, at(1.0), Color::WHITE, 0.0);
+        let area = p.begin_area(Id(1), false);
+        let a = p.placeholder(LayerId::Popup, all);
+        let b = p.placeholder(LayerId::Popup, all);
+        p.fill_placeholder_quad(LayerId::Popup, a, Quad { rect: [2.0, 10.0, 7.0, 15.0], kind: kind::SOLID, ..Default::default() });
+        p.fill_placeholder_quad(LayerId::Popup, b, Quad { rect: [3.0, 10.0, 8.0, 15.0], kind: kind::SOLID, ..Default::default() });
+        p.end_area(area, Rect::from_min_size(vec2(0.0, 0.0), vec2(50.0, 50.0)));
+        let (quads, _) = p.finish();
+        let xs: Vec<f32> = quads.iter().map(|q| q.rect[0]).collect();
+        assert_eq!(xs, [1.0, 2.0, 3.0], "the shared layer's quad is left alone");
+    }
+
+    #[test]
+    fn a_framed_panel_inside_a_popup_draws_its_frame_there() {
+        use crate::access::Role;
+        use crate::testing::Driver;
+        let mut d = Driver::new();
+        let ui = |ui: &mut crate::Ui| {
+            ui.label("Under");
+            let id = ui.make_id("popup");
+            ui.popup_area(id, Rect::from_min_size(vec2(10.0, 10.0), vec2(200.0, 200.0)), true, |ui| {
+                ui.panel("Inside", |ui| ui.label("Text"));
+                ((), Rect::from_min_size(vec2(10.0, 10.0), vec2(200.0, 200.0)))
+            });
+        };
+        d.idle(ui);
+        let (_, out) = d.frame(Default::default(), ui);
+        assert!(out.access.find(Role::Region, "Inside").is_some());
+        d.ctx.set_separate_popups(true);
+        let (_, apart) = d.frame(Default::default(), ui);
+        let (_, under) = Driver::new().frame(Default::default(), |ui| ui.label("Under"));
+        assert_eq!(apart.quads.len(), under.quads.len(), "nothing of the panel is drawn under the popup");
+        assert!(!apart.popups[0].quads.is_empty());
+    }
+
+    #[test]
+    fn text_taller_than_its_clip_is_gone_through_only_where_its_in_view() {
+        use crate::text::{FontId, Fonts, SpanStyle};
+        let mut fonts = Fonts::new();
+        fonts.set_system_fonts(false);
+        let text = (0..3000).map(|i| format!("row {i} of the text")).collect::<Vec<_>>().join("\n");
+        let style = SpanStyle { underline: true, background: true, ..SpanStyle::new(FontId::DEFAULT, 14.0) };
+        let g = fonts.layout_spans(&[(&text, style)], None);
+        let clip = Rect::from_min_size(vec2(0.0, 0.0), vec2(300.0, 200.0));
+        let shows = |r: Rect| r.intersect(&clip).is_positive();
+        let colors = [SpanColors { text: Color::WHITE, background: Color::BLACK }];
+        for pos in [vec2(5.0, 0.0), vec2(5.0, -20_000.0), vec2(5.0, 150.0 - g.size.y)] {
+            let glyphs = g.glyphs.iter().filter(|x| shows(x.rect.translate(pos))).count();
+            let lines = g.decorations.iter().filter(|d| d.kind != DecorationKind::Background && shows(d.rect.translate(pos))).count();
+            let boxes = g.decorations.iter().filter(|d| d.kind == DecorationKind::Background && shows({ let r = d.rect.translate(pos); Rect::from_min_max(r.min - vec2(2.0, 0.0), r.max + vec2(2.0, 0.0)) })).count();
+            assert!(glyphs > 50);
+            type Draw<'a> = &'a dyn Fn(&mut Painter);
+            let draws: [(Draw, usize); 3] = [
+                (&|p| p.text(LayerId::Background, clip, pos, &g, Color::WHITE), glyphs),
+                (&|p| p.text_gradient(LayerId::Background, clip, pos, &g, Color::WHITE, Color::BLACK), glyphs),
+                (&|p| p.rich_text(LayerId::Background, clip, pos, &g, &colors), glyphs + lines + boxes),
+            ];
+            for (draw, drawn) in draws {
+                let mut p = Painter::default();
+                take_walked();
+                draw(&mut p);
+                let walked = take_walked();
+                assert!(walked < 2_000, "{walked} of {} glyphs gone through", g.glyphs.len());
+                assert_eq!(p.finish().0.len(), drawn, "every one in view drawn");
+            }
+        }
+    }
 
     #[test]
     fn runs_merge_and_layers_order() {
@@ -261,5 +700,17 @@ mod tests {
             DrawCmd { clip, texture: TextureId::FONT, quads: 0..2 },
             DrawCmd { clip, texture: TextureId::FONT, quads: 2..3 },
         ]);
+    }
+
+    #[test]
+    fn a_galley_the_app_cut_short_is_drawn_as_it_now_is() {
+        // An app writing a note letter by letter draws the first few of its glyphs
+        let mut h = crate::Harness::new(|ui| {
+            let mut g = ui.layout_text("Hello, world", 14.0, None);
+            g.glyphs.truncate(3);
+            ui.paint_galley(vec2(10.0, 10.0), &g, Color::WHITE);
+        });
+        h.step();
+        assert_eq!(h.output().quads.iter().filter(|q| q.kind == kind::GLYPH).count(), 3);
     }
 }

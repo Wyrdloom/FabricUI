@@ -1,21 +1,107 @@
 //! Text, buttons and toggles.
 
+use crate::access::Role;
 use crate::context::CursorIcon;
 use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::paint::{TextureId, kind};
+use crate::text::{FontId, Galley, SharedGalley};
 use crate::theme::{ButtonStyle, WidgetVisuals};
 use crate::ui::{Response, Sense, Ui};
+
+/// Labels longer than this (in bytes) keep their own layout, and tell screen readers the part
+/// in view rather than all of it (as a text field tells them the part round its caret).
+const LONG_LABEL: usize = 10_000;
+/// A long label notes where every this many characters start, to find the part in view.
+const MARK_EVERY: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes of long labels' texts copied, and times one was laid out (asked of the fonts).
+    static LONG_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LONG_LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A long label's text and its layout, kept while the layout stays what laying it out gives
+/// (`SharedGalley::is_current`): a frame drawing it unchanged compares the text, without laying
+/// it out, hashing or copying it.
+#[derive(Default)]
+struct LongLabel {
+    text: String,
+    laid: Option<SharedGalley>,
+    size: u32,
+    wrap: Option<u32>,
+    /// Where every `MARK_EVERY`th character starts, in bytes.
+    marks: Vec<usize>,
+}
+
+impl LongLabel {
+    /// The layout of `text` at `size`, wrapped at `wrap`: this one's, when it's of them still.
+    fn galley(&mut self, fonts: &mut crate::text::Fonts, text: &str, size: f32, wrap: Option<f32>) -> std::sync::Arc<Galley> {
+        let current = self.laid.as_ref().is_some_and(|l| l.is_current(fonts));
+        if !(current && self.size == size.to_bits() && self.wrap == wrap.map(f32::to_bits) && self.text == text) {
+            #[cfg(test)]
+            LONG_LAID.with(|n| n.set(n.get() + 1));
+            let laid = fonts.layout_shared(text, FontId::DEFAULT, size, wrap);
+            if self.text != text {
+                #[cfg(test)]
+                LONG_COPIED.with(|n| n.set(n.get() + text.len()));
+                self.text.clear();
+                self.text.push_str(text);
+                self.marks = text.char_indices().step_by(MARK_EVERY).map(|(b, _)| b).collect();
+            }
+            (self.laid, self.size, self.wrap) = (Some(laid), size.to_bits(), wrap.map(f32::to_bits));
+        }
+        self.laid.as_ref().map(|l| l.galley.clone()).expect("laid out")
+    }
+
+    /// Where character `c` of the text starts, in bytes.
+    fn byte_of(&self, c: usize) -> usize {
+        let Some(&from) = self.marks.get(c / MARK_EVERY) else { return self.text.len() };
+        self.text[from..].char_indices().nth(c % MARK_EVERY).map_or(self.text.len(), |(b, _)| from + b)
+    }
+
+    /// The part of the text screen readers are told, by bytes: the rows of `galley` (drawn at
+    /// `origin`) in `clip`, or the start when none is, at most `LONG_LABEL` bytes.
+    fn spoken(&self, galley: &Galley, origin: Vec2, clip: Rect) -> (usize, usize) {
+        let (top, bottom) = (clip.min.y - origin.y, clip.max.y - origin.y);
+        let a = galley.rows.partition_point(|r| r.y + r.height <= top);
+        let b = galley.rows.partition_point(|r| r.y < bottom);
+        let from = if a < b { self.byte_of(galley.rows[a].char_start) } else { 0 };
+        let to = if a < b { self.byte_of(galley.rows[b - 1].char_start + galley.rows[b - 1].spans.len()) } else { self.text.len() };
+        let mut to = to.min(from + LONG_LABEL).max(from);
+        while !self.text.is_char_boundary(to) {
+            to -= 1;
+        }
+        (from, to)
+    }
+}
 
 impl Ui<'_> {
     // --- Text -------------------------------------------------------------------------
 
     fn text_widget(&mut self, text: &str, size: f32, color: Color, wrap: bool) -> Response {
+        self.text_widget_as(text, size, color, wrap, Role::Label)
+    }
+
+    fn text_widget_as(&mut self, text: &str, size: f32, color: Color, wrap: bool, role: Role) -> Response {
         let wrap_w = if wrap { Some(self.available_width()) } else { None };
-        let galley = self.layout_text(text, size, wrap_w);
+        let id = self.next_id();
+        // (Shared with the layout kept, not copied; a long text's layout is kept here too, so an
+        // unchanged frame costs what's in view)
+        let long = text.len() > LONG_LABEL;
+        let mut kept = if long { self.ctx.take_state::<LongLabel>(id) } else { LongLabel::default() };
+        let galley = if long { kept.galley(&mut self.ctx.fonts, text, size, wrap_w) } else { self.ctx.fonts.layout_shared(text, FontId::DEFAULT, size, wrap_w).galley };
         let rect = self.allocate(galley.size);
         self.paint_galley(rect.min, &galley, color);
-        let id = self.next_id();
-        self.interact(rect, id, Sense::HOVER)
+        let r = self.interact(rect, id, Sense::HOVER);
+        if long {
+            let (a, b) = kept.spoken(&galley, rect.min, self.clip);
+            self.access(&r, role, &text[a..b]);
+            *self.ctx.state::<LongLabel>(id) = kept;
+        } else {
+            self.access(&r, role, text);
+        }
+        r
     }
 
     /// Text in the normal colour, on one line.
@@ -32,9 +118,25 @@ impl Ui<'_> {
         let s = self.theme().text_size;
         self.text_widget(text, s, color, false)
     }
+    /// A heading, drawn in the theme's heading font and style, after its mark if it has one.
     pub fn heading(&mut self, text: &str) -> Response {
-        let (s, c) = (self.theme().heading_size, self.theme().strong_text);
-        self.text_widget(text, s, c, false)
+        let galley = self.layout_heading(text);
+        let (mark, mark_colors) = (self.theme().mark, self.theme().mark_colors);
+        // The mark is a square as tall as a capital, before the text
+        let side = (galley.line_height * 0.8).round();
+        let gap = (side * 0.4).round();
+        let lead = if mark.is_some() { side + gap } else { 0.0 };
+        let rect = self.allocate(vec2(lead + galley.size.x, galley.size.y));
+        if let Some(m) = mark {
+            let square = Rect::from_min_size(vec2(rect.min.x, rect.min.y + (galley.line_height - side) * 0.5), vec2(side, side));
+            crate::look::paint_mark(&mut self.ctx.painter, self.layer, self.clip, square, m, mark_colors);
+        }
+        let theme = self.ctx.theme.clone();
+        crate::look::paint_heading(&mut self.ctx.painter, self.layer, self.clip, vec2(rect.min.x + lead, rect.min.y), &galley, &theme);
+        let id = self.next_id();
+        let r = self.interact(rect, id, Sense::HOVER);
+        self.access(&r, Role::Heading, text).level = Some(2);
+        r
     }
     /// Smaller, dimmer text (hints, units, captions).
     pub fn small(&mut self, text: &str) -> Response {
@@ -51,6 +153,8 @@ impl Ui<'_> {
     pub fn separator(&mut self) {
         let c = self.theme().separator;
         let r = self.allocate(vec2(f32::INFINITY, 5.0));
+        let id = self.next_id();
+        self.access_node(id, r, Role::Separator, "");
         let y = r.center().y.floor();
         self.paint_rect(Rect::from_min_max(vec2(r.min.x, y), vec2(r.max.x, y + 1.0)), c, 0.0);
     }
@@ -87,6 +191,7 @@ impl Ui<'_> {
         if r.hovered && r.enabled {
             self.set_cursor_icon(CursorIcon::PointingHand);
         }
+        self.access(&r, Role::Button, text);
         r
     }
 
@@ -95,12 +200,13 @@ impl Ui<'_> {
         self.button_with(text, &style, None)
     }
 
-    /// A button with smaller text and padding.
+    /// A button with smaller text and padding (in proportion to the theme's, so they scale
+    /// with it).
     pub fn small_button(&mut self, text: &str) -> Response {
         let saved = (self.ctx.theme.text_size, self.ctx.theme.button_padding, self.ctx.theme.row_height);
-        self.ctx.theme.text_size = saved.0 - 2.0;
-        self.ctx.theme.button_padding = vec2(5.0, 2.0);
-        self.ctx.theme.row_height = saved.2 - 4.0;
+        self.ctx.theme.text_size = self.ctx.theme.small_text_size;
+        self.ctx.theme.button_padding = vec2(saved.1.x * 0.625, saved.1.y * 0.5);
+        self.ctx.theme.row_height = saved.2 * (5.0 / 6.0);
         let r = self.button(text);
         (self.ctx.theme.text_size, self.ctx.theme.button_padding, self.ctx.theme.row_height) = saved;
         r
@@ -109,25 +215,44 @@ impl Ui<'_> {
     /// A button drawn as switched on or off (tabs, segments, list rows).
     pub fn selectable(&mut self, selected: bool, text: &str) -> Response {
         let style = if selected { self.theme().button_on } else { self.theme().button };
-        self.button_with(text, &style, None)
+        let r = self.button_with(text, &style, None);
+        self.access(&r, Role::ToggleButton, text).selected = Some(selected);
+        r
     }
 
     /// One of `options` as a row of joined buttons; sets `selected` when one is clicked.
     pub fn segmented(&mut self, selected: &mut usize, options: &[&str]) -> Response {
         let mut out: Option<Response> = None;
-        self.horizontal_wrapped(|ui| {
+        let mut ids = Vec::with_capacity(options.len());
+        let group = self.next_id();
+        let start = Rect::from_min_size(self.cursor(), vec2(0.0, 0.0));
+        self.access_node(group, start, Role::RadioGroup, "");
+        self.with_access_parent(group, |ui| ui.horizontal_wrapped(|ui| {
             for (i, o) in options.iter().enumerate() {
                 let mut r = ui.selectable(*selected == i, o);
+                ui.access(&r, Role::RadioButton, o).position = Some((i as u32 + 1, options.len() as u32));
                 if r.clicked && *selected != i {
                     *selected = i;
                     r.changed = true;
                 }
+                ids.push(r.id);
                 out = Some(match out {
                     Some(prev) => prev.union(r),
                     None => r,
                 });
             }
-        });
+        }));
+        if let Some(o) = &out {
+            self.set_access_rect(group, o.rect);
+        }
+        // Each option's state from the choice as it is after this frame's click (one clicked after
+        // the old choice was drawn would otherwise still say it's on)
+        for (i, id) in ids.into_iter().enumerate() {
+            if let Some(n) = self.access_get(id) {
+                n.toggled = Some((*selected == i).into());
+                n.selected = Some(*selected == i);
+            }
+        }
         out.unwrap_or_default()
     }
 
@@ -168,6 +293,7 @@ impl Ui<'_> {
         if hover {
             self.set_cursor_icon(CursorIcon::PointingHand);
         }
+        self.access(&r, if switch { Role::Switch } else { Role::CheckBox }, text).toggled = Some((*value).into());
         r
     }
 
@@ -198,6 +324,7 @@ impl Ui<'_> {
             self.paint_rect(c.expand(-d * 0.27), theme.accent, d);
         }
         self.paint_galley(vec2(c.max.x + theme.item_spacing.x, cy - galley.size.y * 0.5), &galley, theme.text);
+        self.access(&r, Role::RadioButton, text).toggled = Some(selected.into());
         r
     }
 
@@ -207,6 +334,10 @@ impl Ui<'_> {
         if r.clicked && *current != value {
             *current = value;
             r.changed = true;
+            // (Drawn as it was before the click: it says it's on from now)
+            if let Some(n) = self.access_get(r.id) {
+                n.toggled = Some(true.into());
+            }
         }
         r
     }
@@ -216,7 +347,9 @@ impl Ui<'_> {
         let rect = self.allocate(size);
         self.ctx.painter.image(self.layer, self.clip, texture, rect, Rect::from_min_max(vec2(0.0, 0.0), vec2(1.0, 1.0)), Color::WHITE);
         let id = self.next_id();
-        self.interact(rect, id, Sense::HOVER)
+        let r = self.interact(rect, id, Sense::HOVER);
+        self.access(&r, Role::Image, "");
+        r
     }
 
     /// A checkerboard behind see-through colours (used by colour swatches).
@@ -292,6 +425,39 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_made_says_so_to_a_screen_reader_on_the_frame_it_is_made() {
+        use crate::access::{AccessAction, AccessRequest, Role, Toggled};
+        use crate::input::{InputEvent, UiInput};
+        let mut h = crate::Harness::new_state(
+            |ui, s: &mut (usize, u32, bool)| {
+                ui.segmented(&mut s.0, &["Size", "Move", "Rotate"]);
+                ui.radio_value(&mut s.1, 0, "Small");
+                ui.radio_value(&mut s.1, 1, "Large");
+                ui.menu_bar(|ui| {
+                    ui.menu("View", |ui| {
+                        ui.menu_check(&mut s.2, "Wrap");
+                    })
+                });
+            },
+            (0, 0, false),
+        );
+        // The click's own frame: the tree sent then is what a screen reader reads out
+        let act = |h: &mut crate::Harness<(usize, u32, bool)>, role: Role, label: &str| {
+            let target = h.get(role, label).id;
+            h.run(UiInput { events: vec![InputEvent::Access(AccessRequest { target, action: AccessAction::Click })], ..Default::default() }).access.clone()
+        };
+        let tree = act(&mut h, Role::RadioButton, "Rotate");
+        let state = |label: &str| tree.find(Role::RadioButton, label).map(|n| (n.toggled, n.selected));
+        assert_eq!(state("Rotate"), Some((Some(Toggled::True), Some(true))), "the option chosen is on");
+        assert_eq!(state("Size"), Some((Some(Toggled::False), Some(false))), "the one before is off");
+        let tree = act(&mut h, Role::RadioButton, "Large");
+        assert_eq!(tree.find(Role::RadioButton, "Large").and_then(|n| n.toggled), Some(Toggled::True));
+        h.click(Role::MenuItem, "View");
+        let tree = act(&mut h, Role::MenuItemCheckBox, "Wrap");
+        assert_eq!(tree.find(Role::MenuItemCheckBox, "Wrap").and_then(|n| n.toggled), Some(Toggled::True));
+    }
+
+    #[test]
     fn labels_take_their_texts_room_and_wrap_to_the_width() {
         let mut d = Driver::new();
         let long = "Proportional text from a real font, wrapped to the panel's width";
@@ -302,5 +468,47 @@ mod tests {
         let heading = d.idle(|ui| ui.heading("Lights"));
         let small = d.idle(|ui| ui.small("Lights"));
         assert!(heading.rect.height() > small.rect.height());
+    }
+
+    #[test]
+    fn an_unchanged_frame_of_a_long_label_costs_what_is_in_view_not_its_length() {
+        use crate::access::Role;
+        let take = |c: &'static std::thread::LocalKey<std::cell::Cell<usize>>| c.with(|n| n.replace(0));
+        let text: Vec<String> = (0..4000).map(|i| format!("Line {i}: the quick brown fox jumps over the lazy dog.")).collect();
+        let text = text.join("\n");
+        let mut h = crate::Harness::new_state(
+            |ui, t: &mut String| {
+                ui.scroll_area("doc", 400.0, |ui| ui.label(t));
+            },
+            text.clone(),
+        );
+        h.step();
+        let spoken = |h: &crate::Harness<String>| h.tree().iter().find(|n| n.role == Role::Label).map(|n| n.label.clone()).unwrap();
+        for start in ["Line 0:", "Line 3"] {
+            take(&super::LONG_LAID);
+            take(&super::LONG_COPIED);
+            crate::paint::take_walked();
+            let quads = h.step().quads.len();
+            assert!(quads > 100, "the rows in view are drawn: {quads}");
+            let walked = crate::paint::take_walked();
+            assert!(walked < 2_000, "and only those gone through: {walked} of {} glyphs", text.len());
+            assert_eq!(take(&super::LONG_LAID), 0, "nothing laid out or looked for again");
+            assert_eq!(take(&super::LONG_COPIED), 0, "nor copied");
+            // Screen readers are told the part in view
+            let said = spoken(&h);
+            assert!(said.starts_with(start) && said.len() < super::LONG_LABEL && text.contains(&said), "{:?}", &said[..said.len().min(40)]);
+            // ... wherever it's scrolled to
+            h.scroll_at(vec2(100.0, 100.0), vec2(0.0, -60_000.0));
+        }
+        h.scroll_at(vec2(100.0, 100.0), vec2(0.0, -1e7));
+        let said = spoken(&h);
+        assert!(!said.is_empty() && text.ends_with(&said), "the end is in view: {said:?}");
+        // A text changed is laid out and copied once
+        h.state_mut().push('!');
+        h.step();
+        h.step();
+        assert_eq!(take(&super::LONG_LAID), 1);
+        assert_eq!(take(&super::LONG_COPIED), text.len() + 1);
+        assert!(spoken(&h).ends_with('!'));
     }
 }
