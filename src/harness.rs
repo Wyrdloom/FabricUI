@@ -99,6 +99,12 @@ impl<'a, S> Harness<'a, S> {
         &self.last
     }
 
+    /// The fonts and the last frame's output together, to draw the frame (`OffscreenRenderer::render`): a
+    /// recording of an app driven by a harness.
+    pub fn frame_to_draw(&mut self) -> (&mut crate::text::Fonts, &FrameOutput) {
+        (&mut self.ctx.fonts, &self.last)
+    }
+
     /// The last frame's widgets.
     pub fn tree(&self) -> &AccessTree {
         &self.last.access
