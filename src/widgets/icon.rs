@@ -77,6 +77,11 @@ struct IconPath {
     shade: Shade,
     /// Its width was its own (a `.webui` line's), which `Icon::default_stroke` leaves.
     own_width: bool,
+    /// An SVG's own colours for its fill and its stroke (RGBA, not premultiplied), for
+    /// `Icon::rasterize_rgba`; None where it gave none it reads (`currentColor`, a gradient),
+    /// which takes the colour it's drawn in.
+    fill_color: Option<[u8; 4]>,
+    stroke_color: Option<[u8; 4]>,
 }
 
 /// Which of an icon's shades a path is drawn in: `webui-icon` draws `bi`/`duo` lines in its
@@ -91,7 +96,7 @@ pub enum Shade {
 
 /// What an SVG element's children take from it: its paint, stroke width and fill rule, and
 /// whether it shows (none of it is SVG's `style`, which isn't read).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct SvgStyle {
     /// `fill`, `stroke`: None when not said (filled, not stroked).
     fill: Option<String>,
@@ -105,6 +110,76 @@ struct SvgStyle {
     stroke_clear: bool,
     /// `opacity` of 0 here or above: nothing inside shows.
     gone: bool,
+    /// `fill-opacity` and `stroke-opacity` (1 when not said), and every `opacity` here and above
+    /// multiplied, for the colours `Icon::rasterize_rgba` paints in.
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    alpha: f32,
+}
+
+/// An SVG colour (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()`, or a common name),
+/// RGBA; None for one it doesn't read (`currentColor`, `url(#gradient)`).
+fn svg_color(v: &str) -> Option<[u8; 4]> {
+    let v = v.trim().to_ascii_lowercase();
+    if let Some(hex) = v.strip_prefix('#') {
+        let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        let b = hex.as_bytes();
+        let n: Option<Vec<u8>> = b.iter().map(|c| digit(*c)).collect();
+        let n = n?;
+        return match n.len() {
+            3 | 4 => Some([n[0] * 17, n[1] * 17, n[2] * 17, if n.len() == 4 { n[3] * 17 } else { 255 }]),
+            6 | 8 => Some([n[0] * 16 + n[1], n[2] * 16 + n[3], n[4] * 16 + n[5], if n.len() == 8 { n[6] * 16 + n[7] } else { 255 }]),
+            _ => None,
+        };
+    }
+    if let Some(inner) = v.strip_prefix("rgba(").or_else(|| v.strip_prefix("rgb(")).and_then(|r| r.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
+        if parts.len() < 3 {
+            return None;
+        }
+        let channel = |p: &str| -> Option<u8> {
+            let x: f32 = match p.strip_suffix('%') {
+                Some(pc) => pc.parse::<f32>().ok()? * 2.55,
+                None => p.parse().ok()?,
+            };
+            Some(x.clamp(0.0, 255.0).round() as u8)
+        };
+        let alpha = match parts.get(3) {
+            Some(a) => match a.strip_suffix('%') {
+                Some(pc) => pc.parse::<f32>().ok()? / 100.0,
+                None => a.parse::<f32>().ok()?,
+            },
+            None => 1.0,
+        };
+        return Some([channel(parts[0])?, channel(parts[1])?, channel(parts[2])?, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]);
+    }
+    let named = match v.as_str() {
+        "black" => [0, 0, 0],
+        "white" => [255, 255, 255],
+        "red" => [255, 0, 0],
+        "green" => [0, 128, 0],
+        "lime" => [0, 255, 0],
+        "blue" => [0, 0, 255],
+        "yellow" => [255, 255, 0],
+        "orange" => [255, 165, 0],
+        "purple" => [128, 0, 128],
+        "gray" | "grey" => [128, 128, 128],
+        "silver" => [192, 192, 192],
+        "navy" => [0, 0, 128],
+        "teal" => [0, 128, 128],
+        "maroon" => [128, 0, 0],
+        "olive" => [128, 128, 0],
+        "aqua" | "cyan" => [0, 255, 255],
+        "fuchsia" | "magenta" => [255, 0, 255],
+        _ => return None,
+    };
+    Some([named[0], named[1], named[2], 255])
+}
+
+impl Default for SvgStyle {
+    fn default() -> Self {
+        SvgStyle { fill: None, stroke: None, width: None, even_odd: false, hidden: false, fill_clear: false, stroke_clear: false, gone: false, fill_alpha: 1.0, stroke_alpha: 1.0, alpha: 1.0 }
+    }
 }
 
 /// A paint that draws nothing.
@@ -146,11 +221,16 @@ impl SvgStyle {
         let opacity = |n: &str| svg_number(attr(n).map(|v| v.trim().trim_end_matches('%').to_string())).filter(|o| !o.is_nan());
         if let Some(o) = opacity("fill-opacity") {
             s.fill_clear = o <= 0.0;
+            s.fill_alpha = o;
         }
         if let Some(o) = opacity("stroke-opacity") {
             s.stroke_clear = o <= 0.0;
+            s.stroke_alpha = o;
         }
         s.gone |= opacity("opacity").is_some_and(|o| o <= 0.0);
+        if let Some(o) = opacity("opacity") {
+            s.alpha *= o.clamp(0.0, 1.0);
+        }
         s
     }
 }
@@ -181,7 +261,7 @@ impl Icon {
         }
         let paths = paths.iter().enumerate().map(|(i, d)| {
             let segs = parse(d).map_err(|error| IconError::BadPath { path: i, error })?;
-            Ok(IconPath { d: d.to_string(), segs, fill: true, even_odd: false, stroke: None, shade: Shade::Primary, own_width: false })
+            Ok(IconPath { d: d.to_string(), segs, fill: true, even_odd: false, stroke: None, shade: Shade::Primary, own_width: false, fill_color: None, stroke_color: None })
         }).collect::<Result<Vec<_>, IconError>>()?;
         Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
@@ -209,7 +289,7 @@ impl Icon {
                 _ => None,
             }).next_back().unwrap_or_default();
             let segs = parse(d).map_err(|error| IconError::BadPath { path: paths.len(), error })?;
-            paths.push(IconPath { d: d.to_string(), segs, fill: false, even_odd: false, stroke: Some(width), shade, own_width: own.is_some() });
+            paths.push(IconPath { d: d.to_string(), segs, fill: false, even_odd: false, stroke: Some(width), shade, own_width: own.is_some(), fill_color: None, stroke_color: None });
         }
         Ok(Icon { viewbox: WEBUI_VIEWBOX, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
@@ -363,7 +443,17 @@ impl Icon {
                 continue;
             }
             let segs = parse(&d).map_err(|error| IconError::BadPath { path: paths.len(), error })?;
-            paths.push(IconPath { d, segs, fill, even_odd: style.even_odd, stroke, shade: Shade::Primary, own_width: false });
+            // Its colours, as SVG paints them: a fill not given is black; each with its opacities
+            let paint = |given: Option<&str>, default: Option<[u8; 4]>, alpha: f32| {
+                let base = match given {
+                    Some(v) => svg_color(v),
+                    None => default,
+                }?;
+                Some([base[0], base[1], base[2], (f32::from(base[3]) * alpha.clamp(0.0, 1.0)).round() as u8])
+            };
+            let fill_color = paint(style.fill.as_deref(), Some([0, 0, 0, 255]), style.fill_alpha * style.alpha);
+            let stroke_color = paint(style.stroke.as_deref(), None, style.stroke_alpha * style.alpha);
+            paths.push(IconPath { d, segs, fill, even_odd: style.even_odd, stroke, shade: Shade::Primary, own_width: false, fill_color, stroke_color });
         }
         Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
@@ -465,6 +555,48 @@ impl Icon {
         }
         self.key = h.finish();
         self
+    }
+
+    /// Whether it has colours of its own (an SVG's fills and strokes), which `rasterize_rgba`
+    /// paints, rather than being drawn in one.
+    pub fn has_colors(&self) -> bool {
+        self.paths.iter().any(|p| (p.fill && p.fill_color.is_some()) || (p.stroke.is_some() && p.stroke_color.is_some()))
+    }
+
+    /// Its picture in its own colours, `px` by `px` pixels (the view box fitted in, centered),
+    /// RGBA, not premultiplied, rows from the top, as `Context::load_image` takes them: each
+    /// path's fill, then its stroke, painted over what's below in its SVG colour, or in `tint`
+    /// where it has none (a `.webui` icon's paths, `currentColor`). For a picture such as a
+    /// project's logo, where `paint_icon` draws one colour.
+    pub fn rasterize_rgba(&self, px: u32, tint: crate::Color) -> Vec<u8> {
+        let n = px as usize;
+        let mut out = vec![0u8; n * n * 4];
+        let tint = tint.0.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        for path in &self.paths {
+            let parts = [(path.fill, None, path.fill_color), (path.stroke.is_some(), path.stroke, path.stroke_color)];
+            for (on, stroke, color) in parts {
+                if !on {
+                    continue;
+                }
+                let one = IconPath { fill: stroke.is_none(), stroke, ..path.clone() };
+                let mask = Icon { viewbox: self.viewbox, paths: vec![one], transform: self.transform, cuts: self.cuts.clone(), key: 0 }.rasterize(px);
+                let [r, g, b, a] = color.unwrap_or(tint);
+                for (i, &cover) in mask.iter().enumerate() {
+                    let sa = f32::from(cover) / 255.0 * f32::from(a) / 255.0;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let d = &mut out[i * 4..i * 4 + 4];
+                    let da = f32::from(d[3]) / 255.0;
+                    let oa = sa + da * (1.0 - sa);
+                    for (c, s) in d.iter_mut().take(3).zip([r, g, b]) {
+                        *c = ((f32::from(s) * sa + f32::from(*c) * da * (1.0 - sa)) / oa).round() as u8;
+                    }
+                    d[3] = (oa * 255.0).round() as u8;
+                }
+            }
+        }
+        out
     }
 
     /// Its coverage, `px` by `px` pixels (the view box fitted in, centered), a byte a pixel,
@@ -823,6 +955,41 @@ fn svg_attr(tag: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_colours_are_read_as_svg_writes_them() {
+        assert_eq!(svg_color("#0f766e"), Some([0x0f, 0x76, 0x6e, 255]));
+        assert_eq!(svg_color("#FFF"), Some([255, 255, 255, 255]));
+        assert_eq!(svg_color("#11223380"), Some([0x11, 0x22, 0x33, 0x80]));
+        assert_eq!(svg_color("rgb(10, 20, 30)"), Some([10, 20, 30, 255]));
+        assert_eq!(svg_color("rgba(255,0,0,0.5)"), Some([255, 0, 0, 128]));
+        assert_eq!(svg_color(" White "), Some([255, 255, 255, 255]));
+        assert_eq!((svg_color("currentColor"), svg_color("url(#g)"), svg_color("#12")), (None, None, None));
+    }
+
+    /// A logo's shapes keep their own colours: a teal square under a white stroke and a
+    /// half-clear yellow dot, and a shape with no fill given is black, as SVG paints them.
+    #[test]
+    fn a_coloured_svg_is_painted_in_its_own_colours() {
+        let icon = Icon::from_svg(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#0f766e"/><path d="M8 32H56" stroke="#fff" stroke-width="8" fill="none"/><circle cx="32" cy="52" r="6" fill="#fbbf24" fill-opacity=".5"/><rect x="0" y="0" width="8" height="8"/></svg>"##,
+        )
+        .unwrap();
+        assert!(icon.has_colors());
+        let px = 64usize;
+        let rgba = icon.rasterize_rgba(px as u32, crate::Color::rgb(1.0, 0.0, 0.0));
+        let at = |x: usize, y: usize| -> [u8; 4] { rgba[(y * px + x) * 4..(y * px + x) * 4 + 4].try_into().unwrap() };
+        assert_eq!(at(32, 12), [0x0f, 0x76, 0x6e, 255], "the square");
+        assert_eq!(at(32, 32), [255, 255, 255, 255], "the stroke over it");
+        let dot = at(32, 52);
+        assert_eq!(dot[3], 255, "half-clear yellow over teal is opaque");
+        assert!(dot[0] > 0x80 && dot[0] < 0xfb && dot[2] > 0x24 && dot[2] < 0x6e, "yellow mixed with teal: {dot:?}");
+        assert_eq!(at(3, 3), [0, 0, 0, 255], "no fill given is black");
+        // A .webui icon has no colours of its own: drawn in the tint
+        let plain = Icon::from_path_data([0.0, 0.0, 10.0, 10.0], &["M0 0H10V10H0Z"]).unwrap();
+        assert!(!plain.has_colors());
+        assert_eq!(plain.rasterize_rgba(10, crate::Color::rgb(0.0, 0.0, 1.0))[(5 * 10 + 5) * 4..(5 * 10 + 5) * 4 + 4], [0, 0, 255, 255]);
+    }
     use crate::harness::Harness;
 
     /// A filled polyline (2026-12-03) was never filled, so drew nothing without a stroke.

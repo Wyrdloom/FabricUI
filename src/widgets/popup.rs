@@ -148,7 +148,7 @@ impl Ui<'_> {
     }
 
     /// One option in a list: the row's width, its text left `lead` points after the padding.
-    fn option_row(&mut self, text: &str, style: &crate::theme::ButtonStyle, lead: f32) -> Response {
+    fn option_row(&mut self, text: &str, style: &crate::theme::ButtonStyle, lead: f32, decorate: &mut dyn FnMut(&mut Ui, Rect) -> f32) -> Response {
         let theme = self.theme();
         let (pad, h, size, radius) = (theme.button_padding, theme.row_height, theme.text_size, theme.radius);
         let galley = self.layout_text(text, size, None);
@@ -159,7 +159,12 @@ impl Ui<'_> {
         let v = self.visuals_for(style, &r);
         self.paint_rect(rect, v.bg, radius);
         self.paint_stroke(rect, v.border, radius, 1.0);
+        // What's drawn at its end first, and the text stopping before it
+        let trail = decorate(self, rect).max(0.0);
+        let saved = self.clip;
+        self.clip = self.clip.intersect(&Rect::from_min_max(rect.min, vec2((rect.max.x - trail - 2.0).max(rect.min.x), rect.max.y)));
         self.paint_galley(vec2(rect.min.x + pad.x + lead, rect.center().y - galley.size.y * 0.5), &galley, v.text);
+        self.clip = saved;
         if r.hovered && r.enabled {
             self.set_cursor_icon(crate::context::CursorIcon::PointingHand);
         }
@@ -167,17 +172,41 @@ impl Ui<'_> {
         r
     }
 
+    /// A combo's label and field in a horizontal row: as wide as its label and its widest option
+    /// (with its padding and arrow), as Web UI's selects in a row are, never wider than the row; the
+    /// field's rect. (In a row, the rest of the row left the widgets after it no room;
+    /// 2026-12-04: the Task Manager's filter rules lost their tests and Save Filter.)
+    fn fitted_combo_row(&mut self, text: &str, options: &[&str], lead: f32) -> Rect {
+        let theme = self.theme().clone();
+        let widest = options.iter().map(|o| self.layout_text(o, theme.text_size, None).size.x).fold(0.0f32, f32::max);
+        let field_w = widest + lead + theme.button_padding.x * 2.0 + theme.text_size + 8.0;
+        let label = (!text.is_empty()).then(|| self.layout_text(text, theme.text_size, None));
+        let label_w = label.as_ref().map_or(0.0, |g| g.size.x + theme.item_spacing.x * 2.0);
+        // (A wrapping row moves it to the next line when it doesn't fit; never wider than the row)
+        let row = self.allocate(vec2((label_w + field_w).min(self.layout.max_rect.width().max(0.0)), theme.row_height));
+        if let Some(galley) = label {
+            let color = if self.enabled { theme.text } else { theme.weak_text };
+            let saved = self.clip;
+            self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2((row.min.x + label_w - 4.0).min(row.max.x), row.max.y)));
+            self.paint_galley(vec2(row.min.x, row.center().y - galley.size.y * 0.5), &galley, color);
+            self.clip = saved;
+        }
+        Rect::from_min_max(vec2((row.min.x + label_w).min(row.max.x), row.min.y), row.max)
+    }
+
     /// A dropdown choosing one of `options`; sets `selected` when one is picked.
     pub fn combo(&mut self, text: &str, selected: &mut usize, options: &[&str]) -> Response {
-        self.combo_decorated(text, selected, options, 0.0, |_, _, _| ())
+        self.combo_decorated(text, selected, options, 0.0, |_, _, _| 0.0)
     }
 
     /// `combo`, each option (and the field, for the one chosen) left `lead` points before its
     /// text, and `decorate` called with the option's index and its row to draw more in it (an
-    /// icon in the lead, badges at its end), as Web UI's select draws options with pictures.
-    pub fn combo_decorated(&mut self, text: &str, selected: &mut usize, options: &[&str], lead: f32, mut decorate: impl FnMut(&mut Ui, usize, Rect)) -> Response {
+    /// icon in the lead, badges at its end), as Web UI's select draws options with pictures. It
+    /// returns how wide what it drew at the row's end is, which the text stops before (2026-12-04:
+    /// a long name ran under its badges).
+    pub fn combo_decorated(&mut self, text: &str, selected: &mut usize, options: &[&str], lead: f32, mut decorate: impl FnMut(&mut Ui, usize, Rect) -> f32) -> Response {
         let theme = self.theme().clone();
-        let field = self.labeled_row(text);
+        let field = if matches!(self.layout.dir, crate::ui::Direction::Horizontal { .. }) { self.fitted_combo_row(text, options, lead) } else { self.labeled_row(text) };
         let id = self.next_id();
         let popup_id: Id = id.with("popup");
         let shown_id = popup_id.with("focus");
@@ -213,12 +242,11 @@ impl Ui<'_> {
         let g = self.layout_text(current, theme.text_size, None);
         let saved = self.clip;
         self.clip = self.clip.intersect(&field.expand(-2.0));
+        // (Its end left for the arrow; what's drawn at the row's end first, and the text stopping before it)
+        let row = Rect::from_min_max(field.min, vec2(field.max.x - theme.text_size, field.max.y));
+        let trail = if *selected < options.len() { decorate(self, *selected, row).max(0.0) } else { 0.0 };
+        self.clip = self.clip.intersect(&Rect::from_min_max(field.min, vec2((row.max.x - trail - 2.0).max(field.min.x), field.max.y)));
         self.paint_galley(vec2(field.min.x + theme.button_padding.x + lead, field.center().y - g.size.y * 0.5), &g, v.text);
-        if *selected < options.len() {
-            // (Its end left for the arrow)
-            let row = Rect::from_min_max(field.min, vec2(field.max.x - theme.text_size, field.max.y));
-            decorate(self, *selected, row);
-        }
         self.clip = saved;
         let a = theme.text_size * 0.45;
         let tri = Rect::from_min_size(vec2(field.max.x - a - 8.0, field.center().y - a * 0.5), vec2(a, a));
@@ -264,8 +292,7 @@ impl Ui<'_> {
             let rows = |ui: &mut Ui| {
                 for (i, o) in options.iter().enumerate() {
                     let style = if i == current_i { ui.theme().button_on } else { ui.theme().button };
-                    let b = ui.option_row(o, &style, lead);
-                    decorate(ui, i, b.rect);
+                    let b = ui.option_row(o, &style, lead, &mut |ui, rect| decorate(ui, i, rect));
                     let n = ui.access(&b, Role::ListBoxOption, o);
                     n.selected = Some(i == current_i);
                     n.position = Some((i as u32 + 1, options.len() as u32));
@@ -546,6 +573,31 @@ mod tests {
         let mut closed = false;
         d.click(vec2(280.0, 280.0), |ui| closed |= ui.choice_popup("outside", anchor, &OPTIONS, None, false).closed);
         assert!(closed, "a press outside closes it");
+    }
+
+    /// In a row, a combo is as wide as its label and widest option, so what follows it in the row
+    /// shows beside it; alone, it still takes the whole width. (It took the whole row, leaving the
+    /// widgets after it no room.)
+    #[test]
+    fn a_combo_in_a_row_leaves_room_for_what_follows() {
+        let mut h = Harness::new(|ui: &mut Ui| {
+            let mut a = 0;
+            let mut b = 1;
+            ui.horizontal(|ui| {
+                ui.combo("Field", &mut a, &OPTIONS);
+                ui.combo("", &mut b, &OPTIONS);
+                ui.button("Save");
+            });
+            ui.combo("Alone", &mut a, &OPTIONS);
+        });
+        h.set_size(vec2(400.0, 300.0)).step();
+        let first = h.get(Role::ComboBox, "Field").rect;
+        let second = h.all(Role::ComboBox).into_iter().find(|n| n.label.is_empty()).expect("the unlabelled combo").rect;
+        let save = h.get(Role::Button, "Save").rect;
+        assert!(first.width() > 40.0 && second.width() > 40.0, "{first:?} {second:?}");
+        assert!(first.max.x <= second.min.x && second.max.x <= save.min.x && save.max.x <= 400.0, "{first:?} {second:?} {save:?}");
+        assert_eq!(first.min.y, save.min.y, "on one row");
+        assert!(h.get(Role::ComboBox, "Alone").rect.max.x > 380.0, "alone it takes the width");
     }
 
     #[test]
@@ -1096,6 +1148,7 @@ mod tests {
             ui.combo_decorated("Project", &mut s.0, &["Alpha", "Beta"], 20.0, |_, i, row| {
                 assert!(row.width() > 20.0);
                 seen.push(i);
+                0.0
             });
             s.1 = seen;
         };
