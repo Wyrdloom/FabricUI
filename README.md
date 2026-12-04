@@ -112,9 +112,13 @@ Every crate here is licensed under either of, at your option:
 
 Some hold others' work under their own licences as well: `fabric_text` bundles Noto Sans (SIL Open
 Font License 1.1, `FabricText/fonts/OFL-1.1.txt`); `fabric_ui`, `fabric_text`, `fabric_font` and
-`fabric_shape` ship test fonts under the same licence (`OFL-1.1.txt` beside them); and
+`fabric_shape` ship test fonts under the same licence (`OFL-1.1.txt` beside them);
 `fabric_unicode`'s and `fabric_bidi`'s tables are made from the Unicode Character Database (Unicode
-License v3, their `LICENSE-UNICODE`).
+License v3, their `LICENSE-UNICODE`); and `fabric_shape`'s Indic, Khmer, Myanmar and Universal
+shapers follow HarfBuzz (MIT-Modern-Variant, `FabricShape/tools/harfbuzz/COPYING`), with tables made
+from HarfBuzz's generators, Microsoft's Universal Shaping Engine data (MIT,
+`FabricShape/tools/harfbuzz/ms-use/COPYING`) and the Unicode Character Database (its
+`LICENSE-UNICODE`).
 
 Unless you say otherwise, any contribution you submit for inclusion in this work, as defined in the
 Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.

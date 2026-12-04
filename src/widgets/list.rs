@@ -354,14 +354,16 @@ impl ListMemory {
     /// Scrolled to its top and kept at no row, as it starts (heights measured are only what
     /// drawing it measures again).
     pub(crate) fn at_rest(&self) -> bool {
-        self.offset == 0.0 && self.follow.is_none() && self.paging.is_none()
+        // (Nor while it keeps the row it was at: 2026-12-03, dropped, it lost its place)
+        self.offset == 0.0 && self.follow.is_none() && self.paging.is_none() && self.anchor.is_none()
     }
 
     /// Not drawn for a while: its measured heights go (a list per file previewed would keep
     /// every one), and where it was scrolled to is kept as the row at its top.
     pub(crate) fn trim(&mut self) {
         let n = self.heights.heights.len();
-        if n > 0 {
+        // (A list at its top keeps nothing: it comes back there anyway)
+        if n > 0 && self.offset > 0.0 {
             let row = self.heights.rows_above(self.offset + 0.5);
             self.anchor = Some((row, (self.offset - self.heights.top(row)).max(0.0)));
         }
@@ -592,8 +594,12 @@ impl Ui<'_> {
         }
         let top_of = |st: &ListMemory, i: usize| if measured { st.heights.top(i) } else { i as f64 * est as f64 };
         let height_of = |st: &ListMemory, i: usize| if measured { st.heights.get(i) } else { est };
-        // (Back after its heights were forgotten: at the row that was at its top)
-        if let Some((row, into)) = st.anchor.take() {
+        // (Back after its heights were forgotten: at the row that was at its top. Kept while it
+        // comes back with no rows, as a list does while it's loaded, 2026-12-03: it went to the
+        // top then)
+        if total > 0
+            && let Some((row, into)) = st.anchor.take()
+        {
             st.offset = top_of(&st, row.min(total)) + into;
         }
         // The row at `y` down the list (the last when past its end)
@@ -1942,6 +1948,39 @@ mod tests {
         h.state_mut().0 = true;
         h.step();
         assert_eq!(first_drawn_from(&h), at, "it comes back at the row it was scrolled to");
+    }
+
+    /// A list back with no rows for a while (loading) keeps the row it was at for when they
+    /// come (2026-12-03: it went back to its top).
+    #[test]
+    fn a_list_back_with_no_rows_keeps_its_place_for_when_they_come() {
+        let mut h = Harness::new_state(
+            |ui, s: &mut (bool, usize)| {
+                if s.0 {
+                    let mut sel = Selection::new();
+                    ui.virtual_list(0, ListOptions::new("Log", s.1).height(240.0).measured().not_selectable(), &mut sel, |ui, row| {
+                        ui.label(&format!("Line {}", row.index));
+                    });
+                }
+            },
+            (true, 5_000),
+        );
+        h.ctx().memory.forget_after = 8;
+        let view = h.get(Role::List, "Log").rect;
+        h.scroll_at(view.center(), vec2(0.0, -2_000.0));
+        h.steps(2);
+        let at = first_drawn_from(&h);
+        assert!(at > 1);
+        h.state_mut().0 = false;
+        h.steps(40);
+        *h.state_mut() = (true, 0);
+        h.steps(3);
+        // (Not drawn again for a while, empty: still kept)
+        h.state_mut().0 = false;
+        h.steps(40);
+        *h.state_mut() = (true, 5_000);
+        h.step();
+        assert_eq!(first_drawn_from(&h), at, "back at the row it was at");
     }
 
     fn first_drawn_from(h: &Harness<(bool, usize)>) -> u32 {

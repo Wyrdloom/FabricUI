@@ -1,7 +1,7 @@
 //! Decoding images for file previews: PNG, JPEG, GIF and WebP, each decoded by a crate of our own
 //! and each behind its own feature (`png`, `jpeg`, `gif`, `webp`, or all as `images`). The
 //! format is told from the file's first bytes, not its name. Decoded pixels go to the GPU with
-//! the app's renderer (`UiRenderer::register_texture`).
+//! the context (`Context::load_image`), or the app's renderer (`UiRenderer::register_texture`).
 
 /// A decoded image: RGBA, 8 bits a channel, not premultiplied, rows top to bottom.
 #[derive(Clone, Debug, PartialEq, Eq)]

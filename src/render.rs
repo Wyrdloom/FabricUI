@@ -1,10 +1,11 @@
 //! Draws a frame's quads with wgpu in one render pass.
 
-use crate::context::FrameOutput;
+use crate::context::{FrameOutput, ImageData, LoadedImages};
 use crate::geom::Rect;
 use crate::paint::{DrawCmd, Quad, TextureId};
 use crate::text::Fonts;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -53,6 +54,8 @@ pub struct UiRenderer {
     blank: wgpu::BindGroup,
     textures: HashMap<u32, wgpu::BindGroup>,
     next_texture: u32,
+    /// The images loaded with `Context::load_image` that are uploaded, as they were given.
+    loaded: HashMap<u32, Arc<ImageData>>,
     quads: wgpu::Buffer,
     quad_capacity: u64,
     /// How many of the frame's quads are in `quads` (all of them, unless there were more than
@@ -185,6 +188,7 @@ impl UiRenderer {
             blank,
             textures: HashMap::new(),
             next_texture: 1,
+            loaded: HashMap::new(),
             quads,
             quad_capacity,
             quad_count: 0,
@@ -238,7 +242,57 @@ impl UiRenderer {
         self.prepare_frame(device, queue, out, screen_px, ppp);
     }
 
+    /// Uploads the images loaded since the last frame, and drops those freed.
+    fn sync_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &LoadedImages) {
+        let textures = &mut self.textures;
+        self.loaded.retain(|id, _| {
+            let kept = images.contains_key(id);
+            if !kept {
+                textures.remove(id);
+            }
+            kept
+        });
+        let most = device.limits().max_texture_dimension_2d;
+        // (Only the ids images are loaded under: those below are textures of the app's own
+        // (`register_texture`), never replaced nor dropped by a frame's images, as one made by
+        // hand under such an id did, 2026-12-03)
+        for (&id, image) in images.range(crate::context::LOADED_IMAGE_IDS..) {
+            if self.loaded.get(&id).is_some_and(|had| Arc::ptr_eq(had, image)) {
+                continue;
+            }
+            // (Too large for this device, or not what it says it is: no width or height, or
+            // fewer bytes than its size needs, as image data made by hand can be: left out,
+            // drawing nothing, not what was there before. It went to wgpu, which panicked,
+            // 2026-12-03)
+            // (Counted only once the sides are known to fit, and checked: sides past u32's reach
+            // overflowed counting their bytes, 2026-12-03)
+            let fits = image.width <= most && image.height <= most && image.width > 0 && image.height > 0;
+            let need = u64::from(image.width).checked_mul(u64::from(image.height)).and_then(|n| n.checked_mul(4));
+            if !fits || need.is_none_or(|need| (image.rgba.len() as u64) < need) {
+                self.textures.remove(&id);
+                self.loaded.insert(id, image.clone());
+                continue;
+            }
+            let size = wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("FabricUI image"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(texture.as_image_copy(), &image.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(image.width * 4), rows_per_image: Some(image.height) }, size);
+            let bg = self.texture_bind_group(device, &texture.create_view(&Default::default()));
+            self.textures.insert(id, bg);
+            self.loaded.insert(id, image.clone());
+        }
+    }
+
     fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, out: &FrameOutput, screen_px: [u32; 2], ppp: f32) {
+        self.sync_images(device, queue, &out.images);
         let capacity = quad_capacity(self.quad_capacity, out.quads.len() as u64, device.limits().max_buffer_size);
         if capacity != self.quad_capacity {
             self.quad_capacity = capacity;

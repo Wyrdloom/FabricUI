@@ -451,6 +451,59 @@ impl Ui<'_> {
         r
     }
 
+    /// A value along a track with a thumb, as a web page's range input is drawn: pressed or
+    /// dragged anywhere on it, or moved by the keys (the arrows a `step`, Page Up and Down ten,
+    /// Home and End to the ends), landing on multiples of `step` from the range's start. It
+    /// shows no text: `label` names it for a screen reader, so a label beside it says what it
+    /// is. As wide as `width` (or the room left, when less).
+    pub fn range_slider(&mut self, value: &mut f32, range: RangeInclusive<f32>, step: f32, width: f32, label: &str) -> Response {
+        let theme = self.theme().clone();
+        let (lo, hi) = (finite_or(*range.start(), 0.0), finite_or(*range.end(), 1.0));
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let step = if step.is_finite() && step > 0.0 { step } else { ((hi - lo) / 100.0).max(f32::MIN_POSITIVE) };
+        let w = finite_or(width, 200.0).max(0.0).min(self.available_width().max(0.0));
+        let rect = self.allocate(vec2(w, theme.row_height));
+        let id = self.next_id();
+        // Lands on the steps from the start, within the range
+        let land = |v: f32| clamp_to(lo + ((v - lo) / step).round() * step, lo, hi);
+        let (keyed, _) = self.value_keys(id, self.ctx.has_focus(id), *value, step, lo, hi);
+        let mut r = self.interact(rect, id, Sense::DRAG_TAB);
+        if let Some(v) = keyed.map(land).filter(|v| v != value) {
+            *value = v;
+            r.changed = true;
+        }
+        let radius = (theme.row_height * 0.32).round();
+        let (left, right) = (rect.min.x + radius, rect.max.x - radius);
+        if r.primary_held()
+            && let Some(p) = self.ctx.input.pointer
+        {
+            let t = ((p.x - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
+            let v = land(lo + (hi - lo) * t);
+            if v != *value {
+                *value = v;
+                r.changed = true;
+            }
+        }
+        if r.hovered && r.enabled {
+            self.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let fill = fraction(*value, lo, hi);
+        let y = rect.center().y;
+        let track_h = (radius * 0.5).max(2.0);
+        let accent = if r.enabled { theme.accent } else { theme.weak_text };
+        self.paint_rect(Rect::from_min_max(vec2(left, y - track_h / 2.0), vec2(right, y + track_h / 2.0)), theme.field_bg, track_h / 2.0);
+        let x = left + (right - left) * fill;
+        self.paint_rect(Rect::from_min_max(vec2(left, y - track_h / 2.0), vec2(x, y + track_h / 2.0)), accent, track_h / 2.0);
+        let thumb = Rect::from_min_max(vec2(x - radius, y - radius), vec2(x + radius, y + radius));
+        self.paint_rect(thumb, accent, radius);
+        self.paint_stroke(thumb, theme.panel_bg, radius, 1.0);
+        let decimals = decimals_for(step);
+        let node = self.access(&r, Role::Slider, label);
+        node.value = Some(format_value(*value, decimals, decimals));
+        node.numeric = Some(Numeric { value: *value as f64, min: Some(lo as f64), max: Some(hi as f64), step: Some(step as f64) });
+        r
+    }
+
     /// A value changed by dragging left and right (`speed` per point; Shift ×10, Ctrl ×0.1;
     /// with the secondary button ×0.1, and ×0.01 with Shift), kept within `range` when given.
     /// Dragged values land on multiples of the step they're dragged in. `text` labels the row.
@@ -570,6 +623,37 @@ mod tests {
             ui.slider(&mut v, 0.0..=10.0, "");
         });
         assert!((v - 7.5).abs() < 0.01, "{v}");
+    }
+
+    #[test]
+    fn a_range_slider_lands_on_its_steps_from_the_pointer_and_the_keys() {
+        let mut ctx = Context::new();
+        let mut v = 100.0;
+        // The track runs between the thumb's radius in from each end of 200 points
+        let r = (ctx.theme.row_height * 0.32).round();
+        let x = r + (200.0 - 2.0 * r) * 0.52;
+        run(&mut ctx, vec2(x, 10.0), ButtonState { down: true, pressed: true, released: false }, |ui| {
+            ui.range_slider(&mut v, 80.0..=160.0, 5.0, 200.0, "Text size");
+        });
+        assert_eq!(v, 120.0);
+        // Focused, the arrows move it a step and End to its end
+        let mut id = None;
+        frame(&mut ctx, UiInput::default(), |ui| {
+            id = Some(ui.range_slider(&mut v, 80.0..=160.0, 5.0, 200.0, "Text size").id);
+        });
+        ctx.request_focus(id.unwrap());
+        frame(&mut ctx, UiInput { events: vec![InputEvent::Key(Key::Right)], ..Default::default() }, |ui| {
+            ui.range_slider(&mut v, 80.0..=160.0, 5.0, 200.0, "Text size");
+        });
+        assert_eq!(v, 125.0);
+        let mut node = None;
+        frame(&mut ctx, UiInput { events: vec![InputEvent::Key(Key::End)], ..Default::default() }, |ui| {
+            let r = ui.range_slider(&mut v, 80.0..=160.0, 5.0, 200.0, "Text size");
+            node = ui.access_get(r.id).cloned();
+        });
+        assert_eq!(v, 160.0);
+        let node = node.unwrap();
+        assert_eq!((node.role, node.label.as_str()), (crate::access::Role::Slider, "Text size"));
     }
 
     #[test]

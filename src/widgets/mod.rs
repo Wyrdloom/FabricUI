@@ -2,7 +2,8 @@
 //!
 //! - text: `label`, `heading`, `small`, `weak`, `colored_label`, `wrapped_label`
 //! - rich text: `rich_label` (spans of their own weight, slant, size and colour, inline code,
-//!   links, headings), `selectable_label` (text to select and copy)
+//!   links, headings), `selectable_label` (text to select and copy), `markdown` (markdown
+//!   read into rich text)
 //! - buttons: `button`, `button_with`, `small_button`, `checkbox`, `toggle`, `radio`,
 //!   `radio_value`, `selectable`, `segmented`
 //! - values: `slider`, `drag_value`, `text_edit`, `combo`, `color_edit`
@@ -28,9 +29,11 @@ mod list;
 mod dialog;
 pub(crate) mod dnd;
 mod icon;
+mod icon_style;
 mod menu;
 mod note;
 mod popup;
+mod markdown;
 mod rich_text;
 mod split;
 mod tab_bar;
@@ -117,15 +120,18 @@ pub(crate) fn forget_within(v: &mut dyn std::any::Any, now: u64, after: u64) {
 
 pub(crate) use menu::end_frame as menu_end_frame;
 
-pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, CodeTheme, Diagnostic, EditorEvent, FoldRange, Severity, TokenUnits, code_class};
+pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, CodeTheme, Completion, CompletionRequest, Diagnostic, EditorEvent, FoldRange, Severity, Signature, TokenUnits, code_class};
 pub use containers::CollapsingResponse;
+pub use popup::ChoicePopup;
 pub use list::{ListOptions, ListResponse, ListRow, Selection};
 pub use split::{SplitDirection, SplitOptions, SplitResponse};
 pub use tab_bar::{TabBarOptions, TabBarResponse};
-pub use table::{Column, TableCell, TableResponse, TableSort};
+pub use table::{Column, RowDetail, TableCell, TableResponse, TableSort};
 pub use tree::TreeResponse;
+pub use markdown::{MarkdownLinks, markdown, markdown_with};
 pub use rich_text::{RichResponse, RichSpan, RichText};
 pub use terminal::{Cell, CellFlags, CursorShape, GridPoint, TermColor, TerminalCursor, TerminalGrid, TerminalInput, TerminalResponse, TerminalTheme, TerminalViewState, is_wide};
 pub use dialog::Dialog;
-pub use icon::{Icon, IconError};
+pub use icon::{Icon, IconError, Shade};
+pub use icon_style::{IconColors, IconFlip, IconLayer, IconShape, IconSpec, IconStyle, ShadeMix, mix};
 pub use toast::{Toast, Toasts};

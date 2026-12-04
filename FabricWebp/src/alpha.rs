@@ -10,7 +10,12 @@ pub fn decode(data: &[u8], width: usize, height: usize, max_bytes: u64) -> Resul
     let (&header, body) = data.split_first().ok_or(WebpError::Truncated)?;
     let method = header & 3;
     let filter = (header >> 2) & 3;
-    // Bits 4 and 5 say how the encoder pre-processed the values, which needs nothing here
+    // Bits 4 and 5 say how the encoder pre-processed the values (0 or 1), which needs nothing
+    // here, and 6 and 7 are reserved, 0: anything else is refused, as libwebp refuses it
+    // (2026-12-03: taken)
+    if (header >> 4) & 3 > 1 || header >> 6 != 0 {
+        return Err(WebpError::Invalid("alpha header"));
+    }
     let mut alpha = match method {
         0 => {
             if (width * height) as u64 > max_bytes {
@@ -67,5 +72,10 @@ mod tests {
         // Gradient: left + above - above-left
         assert_eq!(decode(&[3 << 2, 10, 5, 2, 0], 2, 2), Ok(vec![10, 15, 12, 17]));
         assert_eq!(decode(&[2, 0], 1, 1), Err(WebpError::Invalid("alpha compression")));
+        // Pre-processing past 1, or reserved bits set, are refused as libwebp refuses them
+        assert_eq!(decode(&[1 << 4, 7], 1, 1), Ok(vec![7]), "pre-processed: levels");
+        for header in [2 << 4, 3 << 4, 1 << 6, 2 << 6] {
+            assert_eq!(decode(&[header, 7], 1, 1), Err(WebpError::Invalid("alpha header")), "{header:#x}");
+        }
     }
 }

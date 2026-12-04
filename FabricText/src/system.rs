@@ -28,6 +28,9 @@ pub(crate) struct SystemFonts {
     faces: Vec<SystemFace>,
     /// Faces already loaded, by their index in `faces`.
     loaded: HashMap<usize, Arc<Font>>,
+    /// Faces whose files couldn't be read or weren't fonts: never read again (2026-12-03: each
+    /// character looked for read them again, on the UI's thread).
+    failed: std::collections::HashSet<usize>,
     /// The order faces are tried in for a kind of character (`kind_of`), as an emoji or not, and
     /// with colour faces or not: built once each.
     orders: HashMap<(u8, bool, bool), Vec<usize>>,
@@ -40,6 +43,9 @@ pub(crate) struct SystemFonts {
     /// How many times every face was searched for a character (for tests that it's bounded).
     #[cfg(test)]
     pub(crate) searches: usize,
+    /// How many times a face's file was read.
+    #[cfg(test)]
+    reads: usize,
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -204,11 +210,14 @@ impl SystemFonts {
         SystemFonts {
             faces,
             loaded: HashMap::new(),
+            failed: Default::default(),
             orders: HashMap::new(),
             found: HashMap::new(),
             missing: [Vec::new(), Vec::new()],
             #[cfg(test)]
             searches: 0,
+            #[cfg(test)]
+            reads: 0,
         }
     }
 
@@ -318,9 +327,19 @@ impl SystemFonts {
         if let Some(font) = self.loaded.get(&i) {
             return Some(font.clone());
         }
+        if self.failed.contains(&i) {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         let face = &self.faces[i];
-        let data = std::fs::read(&face.path).ok()?;
-        let font = Arc::new(Font::new(data.into(), face.index).ok()?);
+        let font = std::fs::read(&face.path).ok().and_then(|data| Font::new(data.into(), face.index).ok());
+        let Some(font) = font.map(Arc::new) else {
+            self.failed.insert(i);
+            return None;
+        };
         self.loaded.insert(i, font.clone());
         Some(font)
     }
@@ -454,9 +473,16 @@ mod tests {
         let mut fonts = SystemFonts::load_from(std::slice::from_ref(&folder.0));
         let broken = fonts.faces.iter().position(|f| f.path.ends_with("broken.otf")).unwrap();
         fonts.faces.swap(0, broken);
+        // (Its characters known first, so it's the face tried, and loading it is what fails:
+        // 2026-12-03, gone before they were read, it was never tried)
+        assert!(fonts.covers(0, '漢') && fonts.covers(0, '字'));
         std::fs::remove_file(folder.0.join("broken.otf")).unwrap();
         let found = fonts.find('漢', false, false).unwrap();
         assert_eq!(found.info().family, "Noto Sans CJK JP", "the other copy, which is still there");
+        // Never read again for another character (2026-12-03: it was, for each)
+        let reads = fonts.reads;
+        assert!(fonts.find('字', false, false).is_some());
+        assert_eq!(fonts.reads, reads, "neither the broken one nor the one loaded read again");
     }
 
     #[test]

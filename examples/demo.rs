@@ -642,6 +642,18 @@ fn clipboard_tools() -> &'static [(&'static str, &'static [&'static str])] {
     tools
 }
 
+/// `text` as `program` reads it: UTF-16 (little-endian, after its byte order mark) for Windows'
+/// `clip`, which reads anything else in the console's code page, so text past ASCII was garbled
+/// (2026-12-03); UTF-8 for the others.
+fn tool_input(program: &str, text: &str) -> Vec<u8> {
+    if program.eq_ignore_ascii_case("clip") {
+        let mut out = vec![0xFF, 0xFE];
+        out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        return out;
+    }
+    text.as_bytes().to_vec()
+}
+
 /// Hands `text` to each of `tools` (a program and its arguments) in turn, until one reads it all
 /// and exits successfully (wl-copy fails when it can't reach the compositor, say): the index of
 /// the one that took it.
@@ -653,7 +665,7 @@ fn copy_with(tools: &[(&str, &[&str])], text: &str) -> Option<usize> {
             continue;
         };
         // (Its input closed when written, so it can finish)
-        let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(&tool_input(program, text)).is_ok());
         let exited = child.wait().is_ok_and(|status| status.success());
         if written && exited {
             return Some(k);
@@ -719,6 +731,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Windows' `clip` is given UTF-16 after its byte order mark, which it reads as Unicode;
+    /// the others UTF-8 (2026-12-03: `clip` read UTF-8 in the console's code page).
+    #[test]
+    fn clip_is_given_utf16_and_the_others_utf8() {
+        assert_eq!(tool_input("clip", "é😀"), vec![0xFF, 0xFE, 0xE9, 0x00, 0x3D, 0xD8, 0x00, 0xDE]);
+        assert_eq!(tool_input("wl-copy", "é"), "é".as_bytes());
+    }
+
     #[test]
     fn a_clipboard_tool_that_fails_passes_the_text_to_the_next() {
         let fails: (&str, &[&str]) = ("sh", &["-c", "exit 1"]);

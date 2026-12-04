@@ -20,17 +20,43 @@ pub(crate) struct Char {
     pub c: char,
     pub cluster: usize,
     /// Its combining class as sorting uses it (0 for anything not a mark).
-    cc: u8,
+    pub cc: u8,
     /// A space the font hasn't got, drawn as U+0020 (`c`) with this width.
     pub space: Option<Space>,
     /// A combining grapheme joiner that kept no marks from being sorted: lookups pass over it
     /// as over other default-ignorable characters (see [`free_joiners`]).
     pub passable: bool,
+    /// The character it stands for, whose properties it keeps: a space or no-break hyphen the
+    /// font hasn't got is drawn as U+0020 or U+2010 (`c`) but is still what it is, as HarfBuzz
+    /// keeps its codepoint (2026-12-03: a no-break space drawn as a space was no longer a
+    /// placeholder to the Indic shaper, which put a dotted circle after it).
+    pub source: char,
+    /// The character whose Unicode properties it has (general category, default-ignorable):
+    /// its own, or `source`'s, or for a dotted circle put between two vowels, the vowel's after
+    /// it, as HarfBuzz's `output_glyph` copies them (see `syllabic::vowel_constraints`).
+    pub props: char,
+    /// Right to left, a character with no mirrored character the font has, which `rtlm`
+    /// applies to (see [`mirror`]); the characters it's taken apart into, or put together into
+    /// as the first, keep it.
+    pub rtlm: bool,
 }
 
 impl Char {
-    fn new(c: char, cluster: usize) -> Char {
-        Char { c, cluster, cc: modified_class(c), space: None, passable: false }
+    pub(crate) fn new(c: char, cluster: usize) -> Char {
+        Char { c, cluster, cc: modified_class(c), space: None, passable: false, source: c, props: c, rtlm: false }
+    }
+}
+
+/// Right-to-left text's characters with a mirrored character the font has, such as `(`, become
+/// it; the others are marked for `rtlm`, as HarfBuzz mirrors them (2026-12-03: the text was
+/// mirrored before shaping whether or not the font had the mirrored character, and `rtlm`
+/// wasn't applied).
+pub(crate) fn mirror(font: &Font, text: &mut [Char]) {
+    for ch in text {
+        match fabric_unicode::mirror(ch.c).filter(|&m| font.glyph_index(m) != 0) {
+            Some(m) => *ch = Char::new(m, ch.cluster),
+            None => ch.rtlm = true,
+        }
     }
 }
 
@@ -103,12 +129,26 @@ pub(crate) enum Shaper {
     Thai,
     /// Hangul: characters are only taken apart where the font hasn't got them.
     Hangul,
-    /// Indic, Khmer, Myanmar and the Universal Shaping Engine's scripts: left alone.
-    Syllabic,
+    /// The nine Indic scripts (with old or new-spec tags): split matras taken apart and never
+    /// put back together, a few letters kept whole, Bengali Yya put together.
+    Indic,
+    /// Khmer: its split vowels taken apart, never put back together.
+    Khmer,
+    /// Myanmar (with its `mym2` tag).
+    Myanmar,
+    /// The Universal Shaping Engine's scripts: split vowels never put back together.
+    Universal,
+}
+
+impl Shaper {
+    /// One of the shapers that finds syllables (`syllabic`).
+    pub(crate) fn syllabic(self) -> bool {
+        matches!(self, Shaper::Indic | Shaper::Khmer | Shaper::Myanmar | Shaper::Universal)
+    }
 }
 
 /// The scripts (as Fabric Shape names them, see [`crate::script_tag`]) HarfBuzz shapes with its
-/// Indic, Khmer, Myanmar and Universal shapers.
+/// Indic (the first nine), Khmer, Myanmar and Universal shapers.
 const SYLLABIC: &[&[u8; 4]] = &[
     b"deva", b"beng", b"gujr", b"guru", b"knda", b"mlym", b"orya", b"taml", b"telu", b"khmr", b"mymr",
     b"tibt", b"mong", b"sinh", b"buhd", b"hano", b"tglg", b"tagb", b"limb", b"tale", b"bugi", b"khar",
@@ -128,21 +168,25 @@ fn script_shaper(script: Tag) -> Shaper {
         b"hebr" => Shaper::Hebrew,
         b"thai" | b"lao " => Shaper::Thai,
         b"hang" => Shaper::Hangul,
-        t if SYLLABIC.contains(&t) => Shaper::Syllabic,
+        b"khmr" => Shaper::Khmer,
+        b"mymr" => Shaper::Myanmar,
+        t if SYLLABIC[..9].contains(&t) => Shaper::Indic,
+        t if SYLLABIC.contains(&t) => Shaper::Universal,
         _ => Shaper::Default,
     }
 }
 
-/// The shaper HarfBuzz shapes `script` with in a font whose GSUB is `gsub`, and the steps
-/// finding out took. It picks by the script, and for some scripts by the script GSUB has for
-/// it (see [`Table::chosen_script`]): Syriac is shaped by
-/// the default shaper when GSUB has only DFLT for it, and the Indic, Myanmar and Universal
-/// shapers' scripts (all but Khmer) when it has only DFLT or latn, or Myanmar's old `mymr`.
-/// A font without GSUB, or with none of those scripts, keeps the script's own shaper. Also when
-/// that shaper takes the advances off marks.
-pub(crate) fn shaper(script: Tag, gsub: Option<&Table>) -> (Shaper, ZeroMarks, usize) {
+/// The shaper HarfBuzz shapes `script` with in a font whose GSUB is `gsub`, the script GSUB is
+/// read with (when it's asked), and the steps finding out took. It picks by the script, and for
+/// some scripts by the script GSUB has for it (see [`Table::chosen_script`]): Syriac is shaped
+/// by the default shaper when GSUB has only DFLT for it, and the Indic, Myanmar and Universal
+/// shapers' scripts (all but Khmer) when it has only DFLT or latn, or Myanmar's old `mymr`; the
+/// Indic scripts' `dev3`-style tags by the Universal shaper. A font without GSUB, or with none
+/// of those scripts, keeps the script's own shaper. Also when that shaper takes the advances off
+/// marks.
+pub(crate) fn shaper(script: Tag, gsub: Option<&Table>) -> (Shaper, ZeroMarks, Option<Tag>, usize) {
     let own = script_shaper(script);
-    let syllabic = own == Shaper::Syllabic && &script != b"khmr";
+    let syllabic = own.syllabic() && own != Shaper::Khmer;
     let (chosen, steps) = match gsub {
         Some(gsub) if syllabic || &script == b"syrc" => gsub.chosen_script(script),
         _ => (None, 0),
@@ -153,8 +197,14 @@ pub(crate) fn shaper(script: Tag, gsub: Option<&Table>) -> (Shaper, ZeroMarks, u
         Some(b"mymr") => &script == b"mymr",
         _ => false,
     };
-    let shaper = if default { Shaper::Default } else { own };
-    (shaper, zero_marks(script, shaper, chosen), steps)
+    let shaper = if default {
+        Shaper::Default
+    } else if own == Shaper::Indic && chosen.is_some_and(|t| t[3] == b'3') {
+        Shaper::Universal
+    } else {
+        own
+    };
+    (shaper, zero_marks(shaper), chosen, steps)
 }
 
 /// When HarfBuzz's shaper takes the advances off marks (glyphs of class mark, by GDEF or as
@@ -167,25 +217,18 @@ pub(crate) enum ZeroMarks {
     Never,
 }
 
-/// The `ZeroMarks` of `shaper` for `script`, whose GSUB script is `chosen`: a syllabic script
-/// is shaped by HarfBuzz's Khmer shaper (Khmer), its Indic shaper (the nine Indic scripts,
-/// unless GSUB has their `dev3`-style tag, which the Universal Shaping Engine shapes), or its
-/// Myanmar or Universal shaper (the rest).
-fn zero_marks(script: Tag, shaper: Shaper, chosen: Option<Tag>) -> ZeroMarks {
-    const INDIC: &[&[u8; 4]] = &[b"deva", b"beng", b"gujr", b"guru", b"knda", b"mlym", b"orya", b"taml", b"telu"];
+/// The `ZeroMarks` of `shaper`.
+fn zero_marks(shaper: Shaper) -> ZeroMarks {
     match shaper {
         Shaper::Default | Shaper::Arabic | Shaper::Hebrew | Shaper::Thai => ZeroMarks::Late,
-        Shaper::Hangul => ZeroMarks::Never,
-        Shaper::Syllabic if &script == b"khmr" => ZeroMarks::Never,
-        Shaper::Syllabic if INDIC.contains(&&script) && chosen.is_none_or(|tag| tag[3] != b'3') => ZeroMarks::Never,
-        Shaper::Syllabic => ZeroMarks::Early,
+        Shaper::Hangul | Shaper::Indic | Shaper::Khmer => ZeroMarks::Never,
+        Shaper::Myanmar | Shaper::Universal => ZeroMarks::Early,
     }
 }
 
-
 /// A mark's combining class as HarfBuzz sorts by it: Hebrew points in the order fonts expect
 /// them, Arabic shadda before the vowels, Thai and Lao below vowels before phinthu, Telugu length
-/// marks not sorted, and a few Tibetan and Tai Tham signs moved. 0 for characters that aren't
+/// marks before the virama, and a few Tibetan and Tai Tham signs moved. 0 for characters that aren't
 /// marks.
 fn modified_class(c: char) -> u8 {
     if !is_mark(c) {
@@ -217,8 +260,10 @@ fn modified_class(c: char) -> u8 {
         // Arabic: shadda (33) first
         27..=32 => combining_class(c) + 1,
         33 => 27,
-        // Telugu length marks
-        84 | 91 => 0,
+        // Telugu length marks, before the virama (9) (2026-12-03: HarfBuzz since gives them 4
+        // and 5, where they were 0, unsorted)
+        84 => 4,
+        91 => 5,
         // Thai sara u and uu
         103 => 3,
         // Tibetan vowel signs i and u
@@ -271,6 +316,11 @@ impl Normalizer<'_> {
     }
 
     fn compose(&self, a: char, b: char) -> Option<char> {
+        match self.shaper {
+            Shaper::Indic => return crate::indic::compose(a, b),
+            Shaper::Khmer | Shaper::Universal => return crate::universal::compose(a, b),
+            _ => {}
+        }
         let ab = fabric_unicode::compose(a, b);
         if ab.is_some() || self.shaper != Shaper::Hebrew || self.has_gpos_mark {
             return ab;
@@ -281,32 +331,39 @@ impl Normalizer<'_> {
     /// Writes the characters `ab` is made of that the font has, as far as it can be taken apart
     /// (only one step if `shortest` and the font has that step): how many it wrote, 0 if it
     /// can't be.
-    fn decompose(&self, ab: char, shortest: bool, cluster: usize, out: &mut Vec<Char>) -> usize {
+    fn decompose(&self, ab: char, shortest: bool, from: Char, out: &mut Vec<Char>) -> usize {
         if !charge(self.work, 1) {
             return 0;
         }
-        let Some((a, b)) = fabric_unicode::decompose(ab) else { return 0 };
+        // (The shaper's own: Indic keeps a few letters whole, Khmer takes its split vowels apart)
+        let pair = match self.shaper {
+            Shaper::Indic if crate::indic::keeps_whole(ab) => None,
+            Shaper::Khmer => crate::khmer::khmer_decompose(ab).map(|(a, b)| (a, Some(b))).or_else(|| fabric_unicode::decompose(ab)),
+            _ => fabric_unicode::decompose(ab),
+        };
+        let Some((a, b)) = pair else { return 0 };
         if b.is_some_and(|b| !self.has(b)) {
             return 0;
         }
         let has_a = self.has(a);
+        let part = |c: char| Char { rtlm: from.rtlm, ..Char::new(c, from.cluster) };
         let push_b = |out: &mut Vec<Char>| match b {
             Some(b) => {
-                out.push(Char::new(b, cluster));
+                out.push(part(b));
                 1
             }
             None => 0,
         };
         if shortest && has_a {
-            out.push(Char::new(a, cluster));
+            out.push(part(a));
             return 1 + push_b(out);
         }
-        let n = self.decompose(a, shortest, cluster, out);
+        let n = self.decompose(a, shortest, from, out);
         if n > 0 {
             return n + push_b(out);
         }
         if has_a {
-            out.push(Char::new(a, cluster));
+            out.push(part(a));
             return 1 + push_b(out);
         }
         0
@@ -316,13 +373,13 @@ impl Normalizer<'_> {
         let has = self.has(c.c);
         if shortest && has {
             out.push(c);
-        } else if self.decompose(c.c, shortest, c.cluster, out) > 0 {
+        } else if self.decompose(c.c, shortest, c, out) > 0 {
         } else if !has && let Some(space) = Space::of(c.c).filter(|_| self.has(' ')) {
             // A space drawn as U+0020, with its own width once substitutions are done
-            out.push(Char { space: Some(space), ..Char::new(' ', c.cluster) });
+            out.push(Char { space: Some(space), source: c.c, props: c.props, rtlm: c.rtlm, ..Char::new(' ', c.cluster) });
         } else if !has && c.c == '\u{2011}' && self.has('\u{2010}') {
             // The no-break hyphen drawn as a hyphen
-            out.push(Char::new('\u{2010}', c.cluster));
+            out.push(Char { source: c.c, props: c.props, rtlm: c.rtlm, ..Char::new('\u{2010}', c.cluster) });
         } else {
             out.push(c);
         }
@@ -337,7 +394,7 @@ impl Normalizer<'_> {
         let mut i = 0;
         while i < text.len() {
             let mut end = i + 1;
-            while end < text.len() && !is_mark(text[end].c) {
+            while end < text.len() && !is_mark(text[end].props) {
                 end += 1;
             }
             if end < text.len() {
@@ -349,7 +406,9 @@ impl Normalizer<'_> {
                     out.extend_from_slice(&text[i..]);
                     return all_simple;
                 }
-                self.decompose_char(c, true, out);
+                // (The syllabic shapers take letters apart as far as they go, though the font has
+                // them whole: HarfBuzz's "no short circuit")
+                self.decompose_char(c, !self.shaper.syllabic(), out);
                 i += 1;
             }
             if i == text.len() {
@@ -357,7 +416,7 @@ impl Normalizer<'_> {
             }
             all_simple = false;
             let mut end = i + 1;
-            while end < text.len() && is_mark(text[end].c) {
+            while end < text.len() && is_mark(text[end].props) {
                 end += 1;
             }
             // With a variation selector among them, HarfBuzz gives up on taking them apart
@@ -430,7 +489,7 @@ impl Normalizer<'_> {
                 break;
             }
             let last = out.len() - 1;
-            if is_mark(cur.c)
+            if is_mark(cur.props)
                 && (starter == last || out[last].cc < cur.cc)
                 && let Some(ab) = self.compose(out[starter].c, cur.c)
                 && self.has(ab)
@@ -445,7 +504,7 @@ impl Normalizer<'_> {
                     later.cluster = cluster;
                 }
                 out.pop();
-                out[starter] = Char::new(ab, cluster);
+                out[starter] = Char { rtlm: out[starter].rtlm, ..Char::new(ab, cluster) };
                 continue;
             }
             out.push(cur);
@@ -478,8 +537,8 @@ fn split_sara_am(text: Vec<Char>, work: &Work) -> Vec<Char> {
         let u = c.c as u32;
         let nikhahit = char::from_u32(u - 0x0E33 + 0x0E4D).unwrap_or(c.c);
         let aa = char::from_u32(u - 1).unwrap_or(c.c);
-        out.push(Char::new(nikhahit, c.cluster));
-        out.push(Char::new(aa, c.cluster));
+        out.push(Char { rtlm: c.rtlm, ..Char::new(nikhahit, c.cluster) });
+        out.push(Char { rtlm: c.rtlm, ..Char::new(aa, c.cluster) });
         let end = out.len();
         let mut start = end - 2;
         while start > 0 && above(out[start - 1].c) {
@@ -574,13 +633,13 @@ fn hebrew_presentation_form(a: char, b: char) -> Option<char> {
 /// `chars` normalised for `font`, each with the index of the first character it stands for, as
 /// `shaper` normalises (see [`shaper`]). `has_gpos_mark` says whether the font places marks for
 /// the script. Charged to `work`; once it's spent, the rest of the run is left as it is.
-pub(crate) fn normalize(font: &Font, chars: &[char], shaper: Shaper, has_gpos_mark: bool, work: &Work) -> Vec<Char> {
-    let mut text: Vec<Char> = chars.iter().enumerate().map(|(i, &c)| Char::new(c, i)).collect();
-    if shaper == Shaper::Syllabic {
-        free_joiners(&mut text, work);
-        return text;
-    }
-    if !charge(work, chars.len()) {
+/// `chars` as characters to normalise, each its own cluster.
+pub(crate) fn chars(chars: &[char]) -> Vec<Char> {
+    chars.iter().enumerate().map(|(i, &c)| Char::new(c, i)).collect()
+}
+
+pub(crate) fn normalize(font: &Font, text: Vec<Char>, shaper: Shaper, has_gpos_mark: bool, work: &Work) -> Vec<Char> {
+    if !charge(work, text.len()) {
         return text;
     }
     let text = if shaper == Shaper::Thai { split_sara_am(text, work) } else { text };
@@ -675,7 +734,7 @@ mod tests {
         // Shaped, after the marks are sorted
         let f = Font::from_bytes(include_bytes!("../tests/fonts/NotoSans-test.ttf"), 0).unwrap();
         let w = Work::new(1 << 20);
-        let kept = normalize(&f, &"x\u{0301}\u{034F}\u{0323}".chars().collect::<Vec<_>>(), Shaper::Default, true, &w);
+        let kept = normalize(&f, chars(&"x\u{0301}\u{034F}\u{0323}".chars().collect::<Vec<_>>()), Shaper::Default, true, &w);
         assert_eq!(kept.iter().find(|c| c.c == '\u{034F}').map(|c| c.passable), Some(false));
     }
 
@@ -690,6 +749,9 @@ mod tests {
         // Two marks of one class keep their order
         let has = "a\u{0301}\u{0300}";
         assert_eq!(drawn(&font_of(has, vec![]), has, "a\u{0301}\u{0300}", b"latn"), "a\u{0301}\u{0300}");
+        // A Telugu length mark goes before the virama, as HarfBuzz sorts them
+        let has = "\u{0C15}\u{0C4D}\u{0C56}";
+        assert_eq!(drawn(&font_of(has, vec![]), has, "\u{0C15}\u{0C4D}\u{0C56}", b"latn"), "\u{0C15}\u{0C56}\u{0C4D}");
     }
 
     #[test]
@@ -816,11 +878,12 @@ mod tests {
         let f = font_of(has, vec![]);
         assert_eq!(drawn(&f, has, "e\u{0301}", b"latn"), "\u{E9}");
         assert_eq!(drawn(&f, has, "e\u{0301}", b"hang"), "e\u{0301}");
-        // Scripts HarfBuzz gives its Indic shaper are left as written: it never puts a split vowel
-        // such as Bengali o back together (and Fabric Shape doesn't do the rest of its shaping)
+        // Scripts HarfBuzz gives its Indic shaper are left uncomposed: it never puts a split vowel
+        // such as Bengali o back together, and its first part, drawn before the consonant, goes
+        // before it (checked against HarfBuzz 15)
         let has = "\u{0995}\u{09C7}\u{09BE}\u{09CB}";
         let f = font_of(has, vec![]);
-        assert_eq!(drawn(&f, has, "\u{0995}\u{09C7}\u{09BE}", b"beng"), "\u{0995}\u{09C7}\u{09BE}");
+        assert_eq!(drawn(&f, has, "\u{0995}\u{09C7}\u{09BE}", b"beng"), "\u{09C7}\u{0995}\u{09BE}");
         assert_eq!(drawn(&f, has, "\u{0995}\u{09C7}\u{09BE}", b"latn"), "\u{0995}\u{09CB}");
     }
 
@@ -868,7 +931,7 @@ mod tests {
         assert_eq!(g.len(), text.len() - 300, "each a and its first acute are one á");
         // With too little work, the rest of the run is left as it was
         let work = Work::new(text.len() + 40);
-        let out = normalize(&f, &text, Shaper::Default, false, &work);
+        let out = normalize(&f, chars(&text), Shaper::Default, false, &work);
         assert!(work.ran_out.get());
         assert_eq!(out.len(), text.len());
         assert_eq!(out.last().unwrap().c, '\u{0323}');

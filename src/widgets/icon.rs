@@ -8,13 +8,14 @@ use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::paint::{Quad, TextureId, kind};
 use crate::path::{PathError, Seg, clip_polygon, flatten, parse, stroke};
 use crate::ui::{Response, Sense, Ui};
-use fabric_font::{Outline, Segment, rasterize};
+use fabric_font::{FillRule, Outline, Segment, rasterize_filled};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// Web UI's icons are drawn in this box, stroked this wide.
 const WEBUI_VIEWBOX: [f32; 4] = [-100.0, -100.0, 200.0, 200.0];
 const WEBUI_STROKE: f32 = 10.0;
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// What drawing one icon at one size may take, however its file is made: points made from its
 /// lines and curves, points of its strokes' outlines, and pixels rasterized (each path's fill and
@@ -67,8 +68,91 @@ struct IconPath {
     d: String,
     segs: Vec<Seg>,
     fill: bool,
+    /// Filled even-odd (SVG's `fill-rule="evenodd"`): a contour inside another is a hole
+    /// whichever way it goes.
+    even_odd: bool,
     /// Stroked this wide (in the view box's units), round.
     stroke: Option<f32>,
+    /// Its shade (a `.webui` line's `bi`/`duo` or `tri`), for `Icon::shade`.
+    shade: Shade,
+    /// Its width was its own (a `.webui` line's), which `Icon::default_stroke` leaves.
+    own_width: bool,
+}
+
+/// Which of an icon's shades a path is drawn in: `webui-icon` draws `bi`/`duo` lines in its
+/// secondary colour and `tri` lines in its tertiary one.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Shade {
+    #[default]
+    Primary,
+    Secondary,
+    Tertiary,
+}
+
+/// What an SVG element's children take from it: its paint, stroke width and fill rule, and
+/// whether it shows (none of it is SVG's `style`, which isn't read).
+#[derive(Clone, Debug, Default)]
+struct SvgStyle {
+    /// `fill`, `stroke`: None when not said (filled, not stroked).
+    fill: Option<String>,
+    stroke: Option<String>,
+    width: Option<f32>,
+    even_odd: bool,
+    /// `visibility="hidden"`: a child may show itself again with `visible`.
+    hidden: bool,
+    /// `fill-opacity` and `stroke-opacity` of 0.
+    fill_clear: bool,
+    stroke_clear: bool,
+    /// `opacity` of 0 here or above: nothing inside shows.
+    gone: bool,
+}
+
+/// A paint that draws nothing.
+fn no_paint(v: &str) -> bool {
+    matches!(v.trim(), "none" | "transparent")
+}
+
+/// A number as an SVG attribute has it (`px` after it allowed).
+fn svg_number(v: Option<String>) -> Option<f32> {
+    v.and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+}
+
+impl SvgStyle {
+    /// The style of an element, `tag`, inside this one.
+    fn inside(&self, tag: &str) -> SvgStyle {
+        let attr = |n: &str| svg_attr(tag, n);
+        let mut s = self.clone();
+        if let Some(f) = attr("fill") {
+            s.fill = Some(f);
+        }
+        if let Some(f) = attr("stroke") {
+            s.stroke = Some(f);
+        }
+        // (A width that isn't a number, or is less than none, is passed over, as SVG does,
+        // 2026-12-03: NaN or a negative was taken)
+        if let Some(w) = svg_number(attr("stroke-width")).filter(|w| w.is_finite() && *w >= 0.0) {
+            s.width = Some(w);
+        }
+        match attr("fill-rule").as_deref().map(str::trim) {
+            Some("evenodd") => s.even_odd = true,
+            Some("nonzero") => s.even_odd = false,
+            _ => {}
+        }
+        match attr("visibility").as_deref().map(str::trim) {
+            Some("hidden" | "collapse") => s.hidden = true,
+            Some("visible") => s.hidden = false,
+            _ => {}
+        }
+        let opacity = |n: &str| svg_number(attr(n).map(|v| v.trim().trim_end_matches('%').to_string())).filter(|o| !o.is_nan());
+        if let Some(o) = opacity("fill-opacity") {
+            s.fill_clear = o <= 0.0;
+        }
+        if let Some(o) = opacity("stroke-opacity") {
+            s.stroke_clear = o <= 0.0;
+        }
+        s.gone |= opacity("opacity").is_some_and(|o| o <= 0.0);
+        s
+    }
 }
 
 /// An icon from SVG path data in a view box, drawn in one colour (`Ui::icon`). Paths are
@@ -77,6 +161,12 @@ struct IconPath {
 pub struct Icon {
     viewbox: [f32; 4],
     paths: Vec<IconPath>,
+    /// Where its paths are moved to (`a b c d e f`, as SVG's `matrix`), in the view box's units:
+    /// strokes keep their width.
+    transform: [f32; 6],
+    /// Paths that cut it away where they cover (filled and stroked this wide), not moved by
+    /// `transform`.
+    cuts: Vec<(String, Vec<Seg>, f32)>,
     /// Stands for its look, for the atlas's cache.
     key: u64,
 }
@@ -91,9 +181,9 @@ impl Icon {
         }
         let paths = paths.iter().enumerate().map(|(i, d)| {
             let segs = parse(d).map_err(|error| IconError::BadPath { path: i, error })?;
-            Ok(IconPath { d: d.to_string(), segs, fill: true, stroke: None })
+            Ok(IconPath { d: d.to_string(), segs, fill: true, even_odd: false, stroke: None, shade: Shade::Primary, own_width: false })
         }).collect::<Result<Vec<_>, IconError>>()?;
-        Ok(Icon { viewbox, paths, key: 0 }.keyed())
+        Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
 
     /// A Web UI icon as its `.webui` file has it (`cdn.myfi.ws/icons/{name}.webui`): a first line
@@ -110,12 +200,172 @@ impl Icon {
         for line in lines.map(str::trim).filter(|l| !l.is_empty()) {
             let mut parts: Vec<&str> = line.split('|').collect();
             let d = parts.pop().unwrap_or("");
-            let width = parts.iter().filter_map(|p| p.trim().parse::<f32>().ok().filter(|w| w.is_finite())).next_back().unwrap_or(WEBUI_STROKE);
-            let width = width.min(widest_stroke(WEBUI_VIEWBOX));
+            let own = parts.iter().filter_map(|p| p.trim().parse::<f32>().ok().filter(|w| w.is_finite() && *w >= 0.0)).next_back();
+            let width = own.unwrap_or(WEBUI_STROKE).min(widest_stroke(WEBUI_VIEWBOX));
+            // (The last shade named counts, as `webui-icon` reads it)
+            let shade = parts.iter().filter_map(|p| match p.trim() {
+                "bi" | "duo" => Some(Shade::Secondary),
+                "tri" | "trio" => Some(Shade::Tertiary),
+                _ => None,
+            }).next_back().unwrap_or_default();
             let segs = parse(d).map_err(|error| IconError::BadPath { path: paths.len(), error })?;
-            paths.push(IconPath { d: d.to_string(), segs, fill: false, stroke: Some(width) });
+            paths.push(IconPath { d: d.to_string(), segs, fill: false, even_odd: false, stroke: Some(width), shade, own_width: own.is_some() });
         }
-        Ok(Icon { viewbox: WEBUI_VIEWBOX, paths, key: 0 }.keyed())
+        Ok(Icon { viewbox: WEBUI_VIEWBOX, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
+    }
+
+    /// An SVG file's drawing as an icon in one colour: its `<path>`s, and its `<rect>`s,
+    /// `<circle>`s, `<ellipse>`s, `<line>`s, `<polyline>`s and `<polygon>`s as paths, in its
+    /// `viewBox` (or `0 0 width height`). Each is filled unless its `fill` (or the `<svg>`'s) is
+    /// `none` or `transparent`, and stroked when its `stroke` is set and not either,
+    /// `stroke-width` wide (1 when not said), filled by its `fill-rule`; each taken from the
+    /// `<svg>` and the `<g>`s round it when it doesn't say. Shapes hidden (`display="none"`,
+    /// `visibility="hidden"`, an `opacity` of 0, or `fill-opacity` and `stroke-opacity` of 0
+    /// for those parts) draw nothing. Colours, gradients, transforms, text and styles aren't
+    /// read: a preview of its shapes. `BadViewBox` when it has no `<svg>` with a size.
+    pub fn from_svg(text: &str) -> Result<Icon, IconError> {
+        // (Comments, CDATA and declarations draw nothing, whatever tags they hold)
+        let text = &without_comments(text);
+        let (root_at, root) = svg_tag(text, "svg").ok_or(IconError::BadViewBox)?;
+        let number = svg_number;
+        let viewbox = match svg_attr(root, "viewBox") {
+            Some(v) => {
+                // (Four numbers, each one: a field that isn't one is refused, not passed over)
+                let fields: Vec<&str> = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
+                let n: Vec<f32> = fields.iter().map(|p| p.parse()).collect::<Result<_, _>>().map_err(|_| IconError::BadViewBox)?;
+                if n.len() != 4 {
+                    return Err(IconError::BadViewBox);
+                }
+                [n[0], n[1], n[2], n[3]]
+            }
+            None => [0.0, 0.0, number(svg_attr(root, "width")).ok_or(IconError::BadViewBox)?, number(svg_attr(root, "height")).ok_or(IconError::BadViewBox)?],
+        };
+        if !(viewbox.iter().all(|v| v.is_finite()) && viewbox[2] > 0.0 && viewbox[3] > 0.0) {
+            return Err(IconError::BadViewBox);
+        }
+        // What each open element gives what's inside it, the root's first (2026-12-03: a `<g>`'s
+        // fill, stroke and widths weren't its shapes')
+        let mut styles = vec![SvgStyle::default().inside(root)];
+        let mut paths = Vec::new();
+        // (A root not displayed draws nothing, as one inside it, 2026-12-03: it drew)
+        if svg_attr(root, "display").is_some_and(|d| d.trim() == "none") {
+            return Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed());
+        }
+        // Only what's inside the root, and not inside what draws nothing by itself (`<defs>`):
+        // how many elements are open, and how deep the one skipped from started
+        let mut at = root_at + root.len() + 2;
+        let mut depth = 0usize;
+        let mut skipping: Option<usize> = None;
+        // (A self-closing root holds nothing: what follows it isn't its, 2026-12-03)
+        let empty = root.trim_end().ends_with('/');
+        while let Some(start) = text[at..].find('<').filter(|_| !empty) {
+            let start = at + start;
+            let Some(end) = tag_end(text, start) else { break };
+            let tag = &text[start + 1..end];
+            at = end + 1;
+            if tag.starts_with('/') {
+                // (The root's end)
+                if depth == 0 {
+                    break;
+                }
+                if skipping == Some(depth) {
+                    skipping = None;
+                }
+                depth -= 1;
+                styles.truncate(depth + 1);
+                continue;
+            }
+            let opens = !tag.trim_end().ends_with('/');
+            let name: String = tag.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+            // (`display="none"` draws nothing inside either, 2026-12-03: it drew)
+            let undisplayed = svg_attr(tag, "display").is_some_and(|d| d.trim() == "none");
+            if skipping.is_some() || NOT_DRAWN.contains(&name.as_str()) || undisplayed {
+                if opens {
+                    depth += 1;
+                    skipping.get_or_insert(depth);
+                    styles.push(SvgStyle::default());
+                }
+                continue;
+            }
+            let style = styles.last().cloned().unwrap_or_default().inside(tag);
+            if opens {
+                depth += 1;
+                styles.push(style.clone());
+            }
+            let attr = |n: &str| svg_attr(tag, n);
+            let num = |n: &str| number(attr(n)).unwrap_or(0.0);
+            let d = match name.as_str() {
+                "path" => attr("d").unwrap_or_default(),
+                // (A rect, circle or ellipse of no size draws nothing, stroked or not, as SVG
+                // draws none: a rect 0 wide was a stroked line, 2026-12-03)
+                "rect" if !(num("width") > 0.0 && num("height") > 0.0) => continue,
+                "circle" if num("r") <= 0.0 || num("r").is_nan() => continue,
+                "ellipse" if !(num("rx") > 0.0 && num("ry") > 0.0) => continue,
+                "rect" => {
+                    let (x, y, w, h) = (num("x"), num("y"), num("width"), num("height"));
+                    // Rounded by `rx` and `ry`: one given is both, each at most half its side,
+                    // and one that isn't a number of at least 0 is none (2026-12-03: corners
+                    // were square; and a 0 given was taken as none, rounding by the other)
+                    let radius = |n: &str| number(attr(n)).filter(|r| r.is_finite() && *r >= 0.0);
+                    let (rx, ry) = match (radius("rx"), radius("ry")) {
+                        (Some(a), Some(b)) => (a, b),
+                        (Some(a), None) | (None, Some(a)) => (a, a),
+                        (None, None) => (0.0, 0.0),
+                    };
+                    let (rx, ry) = (rx.min(w.abs() / 2.0), ry.min(h.abs() / 2.0));
+                    if rx > 0.0 && ry > 0.0 {
+                        let arc = |to_x: f32, to_y: f32| format!("A{rx} {ry} 0 0 1 {to_x} {to_y}");
+                        format!(
+                            "M{} {y}H{}{}V{}{}H{}{}V{}{}Z",
+                            x + rx,
+                            x + w - rx,
+                            arc(x + w, y + ry),
+                            y + h - ry,
+                            arc(x + w - rx, y + h),
+                            x + rx,
+                            arc(x, y + h - ry),
+                            y + ry,
+                            arc(x + rx, y),
+                        )
+                    } else {
+                        format!("M{x} {y}h{w}v{h}h{}z", -w)
+                    }
+                }
+                "circle" => ellipse(num("cx"), num("cy"), num("r"), num("r")),
+                "ellipse" => ellipse(num("cx"), num("cy"), num("rx"), num("ry")),
+                "line" => format!("M{} {}L{} {}", num("x1"), num("y1"), num("x2"), num("y2")),
+                "polyline" | "polygon" => {
+                    let points = attr("points").unwrap_or_default();
+                    let n: Vec<&str> = points.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
+                    let mut d = String::new();
+                    for (k, xy) in n.chunks(2).filter(|c| c.len() == 2).enumerate() {
+                        d.push_str(&format!("{}{} {}", if k == 0 { 'M' } else { 'L' }, xy[0], xy[1]));
+                    }
+                    if name == "polygon" && !d.is_empty() {
+                        d.push('z');
+                    }
+                    d
+                }
+                _ => continue,
+            };
+            if d.trim().is_empty() {
+                continue;
+            }
+            // (An open polyline is filled as SVG fills it, as if closed; a line has nothing inside)
+            let shows = !style.gone && !style.hidden;
+            let fill = shows && !style.fill_clear && style.fill.as_deref().is_none_or(|f| !no_paint(f)) && name != "line";
+            let stroked = shows && !style.stroke_clear && style.stroke.as_deref().is_some_and(|s| !no_paint(s));
+            let width = style.width.unwrap_or(1.0).min(widest_stroke(viewbox));
+            let stroke = Some(width).filter(|w| stroked && *w > 0.0);
+            // (Read only when it draws: a shape that draws nothing never refuses the icon,
+            // 2026-12-03: a hidden one's bad path did, and the shapes shown went with it)
+            if !fill && stroke.is_none() {
+                continue;
+            }
+            let segs = parse(&d).map_err(|error| IconError::BadPath { path: paths.len(), error })?;
+            paths.push(IconPath { d, segs, fill, even_odd: style.even_odd, stroke, shade: Shade::Primary, own_width: false });
+        }
+        Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
 
     /// Every path filled too (or not), as `webui-icon`'s `fill` attribute does.
@@ -134,6 +384,65 @@ impl Icon {
         self.keyed()
     }
 
+    /// Every path without a width of its own stroked `width` wide (a `.webui` line may give its
+    /// own), as `webui-icon`'s `stroke` attribute does.
+    pub fn default_stroke(mut self, width: f32) -> Icon {
+        if !(width.is_finite() && width >= 0.0) {
+            return self;
+        }
+        let width = width.min(widest_stroke(self.viewbox));
+        for p in self.paths.iter_mut().filter(|p| !p.own_width && p.stroke.is_some()) {
+            p.stroke = Some(width);
+        }
+        self.keyed()
+    }
+
+    /// Only its paths of `shade`, to draw each shade in its own colour.
+    pub fn shade(&self, shade: Shade) -> Icon {
+        let mut icon = self.clone();
+        icon.paths.retain(|p| p.shade == shade);
+        icon.keyed()
+    }
+
+    /// The shades it has paths in.
+    pub fn shades(&self) -> Vec<Shade> {
+        let mut out: Vec<Shade> = Vec::new();
+        for p in &self.paths {
+            if !out.contains(&p.shade) {
+                out.push(p.shade);
+            }
+        }
+        out
+    }
+
+    /// Scaled by `scale`, turned `degrees` clockwise, and mirrored left to right (`flip_x`) or
+    /// top to bottom (`flip_y`), round the middle of its view box, after any moving it had:
+    /// as `webui-icon` shrinks an icon inside a shape, and turns and flips it. Strokes keep
+    /// their width.
+    pub fn transformed(mut self, scale: f32, degrees: f32, flip_x: bool, flip_y: bool) -> Icon {
+        if !(scale.is_finite() && degrees.is_finite()) {
+            return self;
+        }
+        let [vx, vy, vw, vh] = self.viewbox;
+        let (cx, cy) = (vx + vw / 2.0, vy + vh / 2.0);
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (fx, fy) = (if flip_x { -scale } else { scale }, if flip_y { -scale } else { scale });
+        // Mirror and scale, then turn: (x, y) -> R * S * (x - c) + c
+        let (a, b, c, d) = (cos * fx, sin * fx, -sin * fy, cos * fy);
+        let m = [a, b, c, d, cx - a * cx - c * cy, cy - b * cx - d * cy];
+        self.transform = compose(m, self.transform);
+        self.keyed()
+    }
+
+    /// Cut away where the path `d` covers it, filled and stroked `width` wide (in the view box's
+    /// units), as `webui-icon` cuts a gap round its `ban` slash. Not moved by `transformed`.
+    pub fn cut(mut self, d: &str, width: f32) -> Result<Icon, IconError> {
+        let segs = parse(d).map_err(|error| IconError::BadPath { path: self.paths.len() + self.cuts.len(), error })?;
+        let width = if width.is_finite() { width.clamp(0.0, widest_stroke(self.viewbox)) } else { 0.0 };
+        self.cuts.push((d.to_string(), segs, width));
+        Ok(self.keyed())
+    }
+
     /// Its view box: min x, min y, width, height.
     pub fn viewbox(&self) -> [f32; 4] {
         self.viewbox
@@ -148,7 +457,11 @@ impl Icon {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.viewbox.map(f32::to_bits).hash(&mut h);
         for p in &self.paths {
-            (&p.d, p.fill, p.stroke.map(f32::to_bits)).hash(&mut h);
+            (&p.d, p.fill, p.even_odd, p.stroke.map(f32::to_bits)).hash(&mut h);
+        }
+        self.transform.map(f32::to_bits).hash(&mut h);
+        for (d, _, w) in &self.cuts {
+            (d, w.to_bits()).hash(&mut h);
         }
         self.key = h.finish();
         self
@@ -174,12 +487,14 @@ impl Icon {
         let s = px as f32 / vw.max(vh);
         let (ox, oy) = ((px as f32 - vw * s) * 0.5, (px as f32 - vh * s) * 0.5);
         // View box units (y down) to pixels with y up, as the rasterizer takes outlines
-        let map = |p: Vec2| vec2((p.x - vx) * s + ox, px as f32 - ((p.y - vy) * s + oy));
+        let [ta, tb, tc, td, te, tf] = self.transform;
+        let place = |p: Vec2| vec2((p.x - vx) * s + ox, px as f32 - ((p.y - vy) * s + oy));
+        let map = |p: Vec2| place(vec2(ta * p.x + tc * p.y + te, tb * p.x + td * p.y + tf));
         let tolerance = 0.2;
         // Everything is cut to the icon's square and a pixel round it, so however far a path
         // reaches, what's rasterized is no larger than the icon
         let square = [-1.0, -1.0, px as f32 + 1.0, px as f32 + 1.0];
-        let draw = |polys: &[Vec<Vec2>], out: &mut [u8], work: &mut Work| -> Option<()> {
+        let draw = |polys: &[Vec<Vec2>], rule: FillRule, out: &mut [u8], work: &mut Work| -> Option<()> {
             let mut o = Outline::default();
             let mut b = Rect::NOTHING;
             for poly in polys.iter().map(|p| clip_polygon(p, square)).filter(|p| p.len() > 2) {
@@ -199,7 +514,7 @@ impl Icon {
                 return None;
             }
             work.raster_pixels += w * h;
-            let m = rasterize(&o, 1.0, 0.0);
+            let m = rasterize_filled(&o, 1.0, 0.0, rule);
             // The mask's row 0 is at `top` (y up): from the top of the icon, that's px - top
             for row in 0..m.height as i32 {
                 let y = px as i32 - m.top + row;
@@ -224,7 +539,8 @@ impl Icon {
                 let lines = flatten(&p.segs, map, tolerance, &mut points)?;
                 work.points += lines.iter().map(|l| l.points.len()).sum::<usize>();
                 if p.fill {
-                    draw(&lines.iter().map(|l| l.points.clone()).collect::<Vec<_>>(), &mut out, &mut work)?;
+                    let rule = if p.even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
+                    draw(&lines.iter().map(|l| l.points.clone()).collect::<Vec<_>>(), rule, &mut out, &mut work)?;
                 }
                 if let Some(w) = p.stroke {
                     let made = stroke(&lines, w * s, tolerance, &mut stroke_points)?;
@@ -233,7 +549,28 @@ impl Icon {
                 }
             }
             // (Every stroke at once: its pieces all turn the same way, so they add up)
-            draw(&strokes, &mut out, &mut work)
+            draw(&strokes, FillRule::NonZero, &mut out, &mut work)?;
+            if self.cuts.is_empty() {
+                return Some(());
+            }
+            // What's cut away: drawn the same way, then taken out of what was drawn
+            let mut cut = vec![0u8; n * n];
+            let mut strokes = Vec::new();
+            for (_, segs, w) in &self.cuts {
+                let lines = flatten(segs, place, tolerance, &mut points)?;
+                work.points += lines.iter().map(|l| l.points.len()).sum::<usize>();
+                draw(&lines.iter().map(|l| l.points.clone()).collect::<Vec<_>>(), FillRule::NonZero, &mut cut, &mut work)?;
+                if *w > 0.0 {
+                    let made = stroke(&lines, w * s, tolerance, &mut stroke_points)?;
+                    work.stroke_points += made.iter().map(Vec::len).sum::<usize>();
+                    strokes.extend(made);
+                }
+            }
+            draw(&strokes, FillRule::NonZero, &mut cut, &mut work)?;
+            for (o, c) in out.iter_mut().zip(cut) {
+                *o = ((*o as u32 * (255 - c as u32) + 127) / 255) as u8;
+            }
+            Some(())
         })();
         if drawn.is_none() {
             out.fill(0);
@@ -305,9 +642,12 @@ impl Ui<'_> {
     /// Draws `icon` filling `rect` (square: the view box fitted in), in `color`, at whole pixels.
     pub fn paint_icon(&mut self, icon: &Icon, rect: Rect, color: Color) {
         let ppp = self.ctx.pixels_per_point();
-        let px = (rect.width().min(rect.height()) * ppp).round().clamp(1.0, 512.0) as u32;
+        // (Rasterized at most 512 pixels a side, and drawn at the size asked, scaled: 2026-12-03,
+        // a larger one was drawn 512 pixels)
+        let want = (rect.width().min(rect.height()) * ppp).round().max(1.0);
+        let px = want.min(512.0) as u32;
         let Some(at) = self.ctx.icon_in_atlas(icon, px) else { return };
-        let side = px as f32 / ppp;
+        let side = want / ppp;
         // (Snapped to a pixel, so the icon's pixels land on the screen's)
         let min = rect.center() - vec2(side, side) * 0.5;
         let min = vec2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
@@ -371,10 +711,175 @@ impl Ui<'_> {
     }
 }
 
+/// `outer` after `inner`, as SVG matrices (`a b c d e f`).
+fn compose(outer: [f32; 6], inner: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, e, f] = outer;
+    let [p, q, r, s, t, u] = inner;
+    [a * p + c * q, b * p + d * q, a * r + c * s, b * r + d * s, a * t + c * u + e, b * t + d * u + f]
+}
+
+/// An ellipse as path data: two arcs.
+fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> String {
+    format!("M{} {cy}A{rx} {ry} 0 1 0 {} {cy}A{rx} {ry} 0 1 0 {} {cy}z", cx - rx, cx + rx, cx - rx)
+}
+
+/// Elements that draw nothing where they are: what's in them is drawn only when used from
+/// elsewhere, or isn't a shape.
+const NOT_DRAWN: [&str; 15] = ["defs", "clipPath", "mask", "symbol", "pattern", "marker", "linearGradient", "radialGradient", "filter", "title", "desc", "metadata", "style", "script", "foreignObject"];
+
+/// `text` with its comments, CDATA sections and declarations (`<!DOCTYPE>`, `<?xml?>`) as
+/// spaces, so the tags they hold are never read.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = if tail.starts_with("<!--") {
+            tail.find("-->").map(|e| e + 3)
+        } else if tail.starts_with("<![CDATA[") {
+            tail.find("]]>").map(|e| e + 3)
+        } else if tail.starts_with("<!") || tail.starts_with("<?") {
+            tag_end(tail, 0).map(|e| e + 1)
+        } else {
+            out.push('<');
+            rest = &tail[1..];
+            continue;
+        };
+        let end = end.unwrap_or(tail.len());
+        out.extend(std::iter::repeat_n(' ', end));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first `<name ...>` tag in `text`: where its inside starts, less one (its `<`), and its
+/// inside (its name and attributes).
+fn svg_tag<'a>(text: &'a str, name: &str) -> Option<(usize, &'a str)> {
+    let mut at = 0;
+    while let Some(start) = text[at..].find('<') {
+        let start = at + start + 1;
+        let end = tag_end(text, start)?;
+        let tag = &text[start..end];
+        if tag.starts_with(name) && tag[name.len()..].starts_with(|c: char| c.is_whitespace() || c == '/') || tag == name {
+            return Some((start - 1, tag));
+        }
+        at = end;
+    }
+    None
+}
+
+/// Where the tag starting at byte `from` of `text` (its `<`, or inside it) ends: its `>`,
+/// passing over any inside a quoted value.
+fn tag_end(text: &str, from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (at, c) in text[from..].char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '>' => return Some(from + at),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Attribute `name`'s value in a tag's inside (its name, then attributes), quoted with `"` or
+/// `'`: read attribute by attribute, so a name inside another's value is never taken for one.
+fn svg_attr(tag: &str, name: &str) -> Option<String> {
+    // (Past the element's name)
+    let mut rest = tag.trim_start_matches(|c: char| !c.is_whitespace() && c != '/');
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        if rest.is_empty() {
+            return None;
+        }
+        let key_end = rest.find(|c: char| c == '=' || c.is_whitespace() || c == '/').unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        rest = rest[key_end..].trim_start();
+        let Some(after) = rest.strip_prefix('=') else { continue };
+        let after = after.trim_start();
+        let value = match after.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let end = after[1..].find(q)?;
+                rest = &after[end + 2..];
+                &after[1..1 + end]
+            }
+            // (Unquoted: up to a space)
+            _ => {
+                let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                rest = &after[end..];
+                &after[..end]
+            }
+        };
+        if key == name {
+            return Some(value.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::harness::Harness;
+
+    /// A filled polyline (2026-12-03) was never filled, so drew nothing without a stroke.
+    #[test]
+    fn a_filled_polyline_is_filled_as_if_closed() {
+        let icon = Icon::from_svg(r#"<svg viewBox="0 0 10 10"><polyline points="1,1 9,1 5,9" fill="black"/></svg>"#).unwrap();
+        let cov = icon.rasterize(10);
+        assert!(at(&cov, 10, 5, 3) > 128, "inside the triangle");
+        let open = Icon::from_svg(r#"<svg viewBox="0 0 10 10"><polyline points="1,1 9,1 5,9" fill="none" stroke="black"/></svg>"#).unwrap();
+        assert_eq!(at(&open.rasterize(10), 10, 5, 3), 0, "stroked only: open, nothing inside");
+    }
+
+    /// A `>` in a quoted value (2026-12-03) ended the tag there, and a name inside another
+    /// attribute's value was taken for the attribute: the shape was lost.
+    #[test]
+    fn quoted_values_holding_tag_ends_or_attribute_names_are_read_as_values() {
+        let svg = r#"<svg viewBox="0 0 2 2"><path aria-label="a > b d='M9 9'" d="M0 0L1 1"/></svg>"#;
+        let icon = Icon::from_svg(svg).unwrap();
+        assert_eq!(icon.paths.iter().map(|p| p.d.as_str()).collect::<Vec<_>>(), vec!["M0 0L1 1"]);
+    }
+
+    /// Shapes in `<defs>` and in comments (2026-12-03) were drawn, or made the file fail.
+    #[test]
+    fn an_svgs_definitions_comments_and_whats_outside_it_draw_nothing() {
+        let svg = r#"<?xml version="1.0"?><!-- <svg viewBox="0 0 1 1"> -->
+<svg viewBox="0 0 24 24">
+  <!-- <path d="M0 0 Q"/> a broken path in a comment -->
+  <defs><clipPath id="c"><rect width="4" height="4"/></clipPath><path id="p" d="M1 1h2"/></defs>
+  <g><path d="M4 4L20 20"/></g>
+  <title>Not a shape</title>
+</svg>
+<path d="M9 9h1"/>"#;
+        let icon = Icon::from_svg(svg).unwrap();
+        assert_eq!(icon.viewbox(), [0.0, 0.0, 24.0, 24.0]);
+        assert_eq!(icon.paths.iter().map(|p| p.d.as_str()).collect::<Vec<_>>(), vec!["M4 4L20 20"]);
+    }
+
+    #[test]
+    fn an_svg_files_shapes_are_read_with_its_view_box_fill_and_stroke() {
+        let svg = r#"<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+  <path id="x" d="M4 4L20 20"/>
+  <rect x="2" y="2" width="8" height="6" fill="black" stroke="none"/>
+  <circle cx="12" cy="12" r="5"/>
+  <polygon points="1,1 5,1 3,4"/>
+  <text>ignored</text>
+</svg>"#;
+        let icon = Icon::from_svg(svg).unwrap();
+        assert_eq!(icon.viewbox(), [0.0, 0.0, 24.0, 24.0]);
+        assert_eq!(icon.path_count(), 4);
+        let looks: Vec<(bool, Option<f32>)> = icon.paths.iter().map(|p| (p.fill, p.stroke)).collect();
+        assert_eq!(looks, vec![(false, Some(2.0)), (true, None), (false, Some(2.0)), (false, Some(2.0))]);
+        let sized = Icon::from_svg(r#"<svg width="10px" height="20"><path d="M0 0h10v20z"/></svg>"#).unwrap();
+        assert_eq!(sized.viewbox(), [0.0, 0.0, 10.0, 20.0]);
+        assert_eq!(Icon::from_svg("<html></html>"), Err(IconError::BadViewBox));
+        assert!(matches!(Icon::from_svg(r#"<svg viewBox="0 0 1 1"><path d="M0 0 Q"/></svg>"#), Err(IconError::BadPath { path: 0, .. })));
+    }
 
     const PLUG: &str = "WEBUI-ICON-PLUG
 M-30 -26Q-22 -26 -15 -26Q-7 -26 0 -26Q15 -26 30 -26Q40 -26 40 -16Q40 -2 40 12Q40 22 30 22Q15 22 0 22Q-15 22 -30 22Q-40 22 -40 12Q-40 -2 -40 -16Q-40 -26 -30 -26z
@@ -623,5 +1128,124 @@ bi|20|M0 22Q0 28 -1 33Q-4 42 -18 54Q-34 66 -34 70Q-34 66 -18 54Q-4 42 0 22z
             h.steps(3);
             assert!(glyphs_drawn(&mut h) == want, "round {round}: drawn from the old atlas's places");
         }
+    }
+
+    /// A viewBox is four numbers: one with a field that isn't a number, or more or fewer, is
+    /// refused (2026-12-03: `0 0 invalid 24 24` was read as `0 0 24 24`).
+    #[test]
+    fn a_view_box_of_anything_but_four_numbers_is_refused() {
+        let svg = |vb: &str| Icon::from_svg(&format!(r#"<svg viewBox="{vb}"><path d="M0 0 L1 1"/></svg>"#));
+        for bad in ["0 0 invalid 24 24", "0 0 24", "0 0 24 24 24", "0,0,24,x"] {
+            assert_eq!(svg(bad), Err(IconError::BadViewBox), "{bad}");
+        }
+        assert!(svg("0 0 24 24").is_ok() && svg("0,0, 24,24").is_ok());
+    }
+
+    /// A self-closing `<svg/>` holds nothing: shapes after it aren't its (2026-12-03: they were
+    /// drawn as if inside it).
+    #[test]
+    fn a_self_closing_svg_root_is_an_empty_icon() {
+        let icon = Icon::from_svg(r#"<svg viewBox="0 0 24 24"/><path d="M0 0 L10 10 L0 10 Z"/>"#).unwrap();
+        assert!(icon.paths.is_empty(), "{:?}", icon.paths);
+        assert_eq!(icon.viewbox, [0.0, 0.0, 24.0, 24.0]);
+        assert_eq!(Icon::from_svg(r#"<svg viewBox="0 0 0 24"/>"#), Err(IconError::BadViewBox), "its size is still checked");
+    }
+
+    /// An SVG `rect` with `rx` or `ry` has rounded corners: one radius given is both, each no
+    /// more than half its side (2026-12-03: corners were square).
+    #[test]
+    fn a_rounded_svg_rect_has_rounded_corners() {
+        let cov = |attrs: &str| Icon::from_svg(&format!(r#"<svg viewBox="0 0 20 20"><rect x="0" y="0" width="20" height="20" {attrs}/></svg>"#)).unwrap().rasterize(20);
+        for attrs in [r#"rx="8""#, r#"ry="8""#, r#"rx="8" ry="8""#, r#"rx="50""#] {
+            let c = cov(attrs);
+            assert_eq!(at(&c, 20, 0, 0), 0, "{attrs}: the corner is cut");
+            assert_eq!(at(&c, 20, 19, 19), 0, "{attrs}");
+            assert_eq!(at(&c, 20, 10, 10), 255, "{attrs}: the middle is filled");
+            // (Clamped to a circle, its top touches the side's middle: mostly covered)
+            assert!(at(&c, 20, 10, 0) > 200, "{attrs}: the middle of a side is filled");
+        }
+        // No radius: square
+        assert_eq!(at(&cov(""), 20, 0, 0), 255);
+    }
+
+    /// A rect, circle or ellipse of no size draws nothing, stroked or not, as SVG draws none
+    /// (2026-12-03: a rect 0 wide was a stroked line).
+    #[test]
+    fn shapes_of_no_size_draw_nothing() {
+        let paths = |shape: &str| Icon::from_svg(&format!(r#"<svg viewBox="0 0 20 20" stroke="black">{shape}</svg>"#)).unwrap().paths.len();
+        for shape in [r#"<rect x="5" y="2" width="0" height="10"/>"#, r#"<rect width="-3" height="10"/>"#, r#"<rect width="10"/>"#, r#"<circle cx="5" cy="5" r="0"/>"#, r#"<ellipse cx="5" cy="5" rx="4" ry="0"/>"#, r#"<circle cx="5" cy="5"/>"#] {
+            assert_eq!(paths(shape), 0, "{shape}");
+        }
+        assert_eq!(paths(r#"<rect width="3" height="3"/><circle r="2"/><ellipse rx="1" ry="2"/>"#), 3);
+    }
+
+    fn svg(body: &str) -> Icon {
+        Icon::from_svg(&format!("<svg viewBox=\"0 0 24 24\">{body}</svg>")).unwrap()
+    }
+
+    /// A stroke width that isn't a number of at least 0 is passed over, for the one round it
+    /// or 1 (2026-12-03: NaN drew nothing, infinite covered the box); and `ry="0"` (or `rx`)
+    /// is given, making square corners (2026-12-03: it was none, rounding by the other).
+    #[test]
+    fn stroke_widths_that_arent_numbers_and_radii_of_0_are_read_as_svg_reads_them() {
+        for w in ["NaN", "inf", "-2"] {
+            let i = Icon::from_svg(&format!("<svg viewBox=\"0 0 24 24\" stroke-width=\"3\"><path d=\"M2 2H22\" stroke=\"#000\" fill=\"none\" stroke-width=\"{w}\"/></svg>")).unwrap();
+            assert_eq!(i.paths[0].stroke, Some(3.0), "{w}");
+        }
+        let i = Icon::from_svg("<svg viewBox=\"0 0 24 24\" stroke-width=\"NaN\"><path d=\"M2 2H22\" stroke=\"#000\"/></svg>").unwrap();
+        assert_eq!(i.paths[0].stroke, Some(1.0));
+        let square = svg("<rect width=\"20\" height=\"20\" rx=\"8\" ry=\"0\"/>");
+        assert!(!square.paths[0].d.contains('A'), "{}", square.paths[0].d);
+    }
+
+    /// Shapes hidden draw nothing: `transparent`, `opacity`, `fill-opacity` and
+    /// `stroke-opacity` of 0, `display="none"` (on it or round it), and `visibility="hidden"`
+    /// unless shown again (2026-12-03: each drew).
+    #[test]
+    fn hidden_shapes_draw_nothing() {
+        let shown = |i: &Icon| i.paths.iter().filter(|p| p.fill || p.stroke.is_some()).count();
+        let r = "<rect width=\"10\" height=\"10\"";
+        for hidden in ["fill=\"transparent\"", "opacity=\"0\"", "fill-opacity=\"0\"", "display=\"none\"", "visibility=\"hidden\""] {
+            assert_eq!(shown(&svg(&format!("{r} {hidden}/>"))), 0, "{hidden}");
+        }
+        assert_eq!(shown(&svg(&format!("<g display=\"none\">{r}/></g>{r}/>"))), 1);
+        for root in ["display=\"none\"", "opacity=\"0\"", "visibility=\"hidden\""] {
+            let i = Icon::from_svg(&format!("<svg viewBox=\"0 0 24 24\" {root}>{r}/></svg>")).unwrap();
+            assert_eq!(shown(&i), 0, "the root's {root}");
+        }
+        assert_eq!(shown(&svg(&format!("<g opacity=\"0\">{r}/></g>"))), 0);
+        assert_eq!(shown(&svg(&format!("<g visibility=\"hidden\">{r}/>{r} visibility=\"visible\"/></g>"))), 1);
+        let i = svg(&format!("{r} fill=\"none\" stroke=\"#000\" stroke-opacity=\"0\"/>"));
+        assert_eq!(shown(&i), 0);
+        // A hidden shape's bad path draws nothing, and the shapes shown still load
+        let i = svg(&format!("<g opacity=\"0\"><path d=\"M0 0 Q\"/></g><g visibility=\"hidden\"><path d=\"bad\"/>{r} visibility=\"visible\"/></g>"));
+        assert_eq!(shown(&i), 1);
+    }
+
+    /// A `<g>`'s fill, stroke, stroke width and fill rule are its shapes' unless they say
+    /// otherwise (2026-12-03: only the `<svg>`'s were); and `fill-rule="evenodd"` leaves a
+    /// contour inside another empty (2026-12-03: filled, non-zero).
+    #[test]
+    fn a_groups_paint_is_its_shapes_and_even_odd_leaves_holes() {
+        let i = svg("<g fill=\"none\" stroke=\"#000\" stroke-width=\"2\"><g><path d=\"M2 2H22\"/></g><path d=\"M2 4H22\" stroke-width=\"3\"/></g><path d=\"M0 0H4V4Z\"/>");
+        let got: Vec<(bool, Option<f32>)> = i.paths.iter().map(|p| (p.fill, p.stroke)).collect();
+        assert_eq!(got, vec![(false, Some(2.0)), (false, Some(3.0)), (true, None)]);
+        let ring = "M2 2H22V22H2Z M8 8H16V16H8Z";
+        let eo = svg(&format!("<g fill-rule=\"evenodd\"><path d=\"{ring}\"/></g>")).rasterize(24);
+        let nz = svg(&format!("<path d=\"{ring}\"/>")).rasterize(24);
+        assert_eq!((at(&eo, 24, 12, 12), at(&nz, 24, 12, 12)), (0, 255), "the middle");
+        assert_eq!(at(&eo, 24, 4, 4), 255, "the ring");
+    }
+
+    /// An icon larger than the 512 pixels it's rasterized at is drawn at the size asked
+    /// (2026-12-03: it was drawn 512 pixels, shrunk).
+    #[test]
+    fn an_icon_larger_than_its_raster_is_drawn_its_size() {
+        let icon = Icon::from_path_data([0.0, 0.0, 10.0, 10.0], &["M0 0H10V10H0Z"]).unwrap();
+        let mut h = Harness::new(move |ui| {
+            ui.paint_icon(&icon, Rect::from_min_size(vec2(0.0, 0.0), vec2(800.0, 800.0)), Color::WHITE);
+        });
+        let widest = h.step().quads.iter().filter(|q| q.kind == kind::GLYPH).map(|q| q.rect[2] - q.rect[0]).fold(0.0f32, f32::max);
+        assert_eq!(widest, 800.0);
     }
 }

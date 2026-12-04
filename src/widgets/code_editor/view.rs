@@ -29,13 +29,15 @@ const TOKEN_MARGIN: usize = 20;
 pub(crate) struct Drag {
     /// What the press selected first (a caret, a word, a line).
     anchor: (Pos, Pos),
+    /// Whether the first of `anchor` is at the end of a wrapped row (`Selection::up`).
+    anchor_up: bool,
     /// Selections kept beside the one being dragged (Ctrl or Alt held).
     keep: Vec<Selection>,
     /// A column selection (Alt+Shift).
     column: bool,
     /// Where the selection was last made to: made again only once the pointer reaches another
     /// place, so keys pressed while it's held (typing, Ctrl+A) aren't undone.
-    last: Pos,
+    last: (Pos, bool),
 }
 
 /// The most bytes of a line given to screen readers: of a longer line, this much around the
@@ -71,6 +73,24 @@ pub(crate) struct ColIndex {
     /// No long run (see `text::BLOCK`) reaches past this byte: from here on, clusters are where
     /// they'd be wherever an edit moves the text.
     long_end: usize,
+}
+
+/// Hover's or signature help's content: in a scroll area `h` tall when it's taller than the
+/// room it was given.
+fn help_content(ui: &mut Ui, h: Option<f32>, f: impl FnOnce(&mut Ui)) {
+    match h {
+        Some(h) => ui.scroll_area("help", h, f),
+        None => f(ui),
+    }
+}
+
+/// Where the completion list is drawn (`completion_place`): its rect, the first of its items
+/// drawn and how many, and how tall the chosen one's documentation may be (0: not drawn).
+struct CompletionPlace {
+    rect: Rect,
+    first: usize,
+    count: usize,
+    doc_h: f32,
 }
 
 impl ColIndex {
@@ -226,7 +246,7 @@ impl CodeEditor {
     /// The column of `at` on screen (see `text::column_of`). Of a long line, from its column
     /// index: kept, or built when the place is too far along to count to.
     pub(crate) fn column_at(&mut self, at: Pos) -> usize {
-        let tab = self.tab();
+        let tab = self.shown_tab();
         let line = &self.lines[at.line];
         match kept_index(&self.columns, at.line, line, tab) {
             Some(ix) => ix.col_of(line, at.ch),
@@ -238,7 +258,7 @@ impl CodeEditor {
     /// The place on line `line` nearest column `col` (see `text::ch_at_column`), through a long
     /// line's column index as `column_at`.
     pub(crate) fn ch_at_column(&mut self, line: usize, col: usize) -> usize {
-        let tab = self.tab();
+        let tab = self.shown_tab();
         let s = &self.lines[line];
         match kept_index(&self.columns, line, s, tab) {
             Some(ix) => ix.byte_near(s, col as f64),
@@ -259,7 +279,7 @@ impl CodeEditor {
                 self.columns.insert(l - last_old + last_new, index);
             }
         }
-        let tab = self.tab();
+        let tab = self.shown_tab();
         for (now, ix, at, end) in kept {
             if ix.tab == tab && self.lines[now].len() > MOST_DRAWN {
                 self.columns.insert(now, Arc::new(ix.edited(&self.lines[now], at, end)));
@@ -349,9 +369,9 @@ impl CodeEditor {
     /// `text::column_of` counts on the grid, and a click there finding it, and each glyph given
     /// the cluster it's drawn over (in right-to-left text too).
     pub(crate) fn check_line_view(&self, fonts: &mut Fonts, line: usize, char_w: f32, size: f32, from_x: f32) -> Result<(), String> {
-        let tab = self.tab();
+        let tab = self.shown_tab();
         let s = &self.lines[line];
-        let look = Look { font: FontId::DEFAULT, size, char_w, tab };
+        let look = Look { font: FontId::DEFAULT, size, char_w, tab, grid: self.wrapping.is_some() };
         let lv = LineView::new(fonts, s, column_index(&mut BTreeMap::new(), line, s, tab), look, from_x);
         // Each cluster's start and column, read along the line once
         let mut places: Vec<(usize, usize)> = Vec::new();
@@ -418,6 +438,10 @@ struct Look {
     size: f32,
     char_w: f32,
     tab: usize,
+    /// Each cluster placed in its column, as wrapping counts them: on while wrapping, so a row
+    /// that fits the columns fits the view (2026-12-03: drawn at their own widths, a row of
+    /// letters wider than `M` ran past it, out of reach with nothing scrolling across).
+    grid: bool,
 }
 
 /// Line `line` of `lines` as drawn, scrolled `from_x` across, its columns indexed in `columns`
@@ -425,6 +449,23 @@ struct Look {
 fn line_view<'a>(fonts: &mut Fonts, columns: &mut BTreeMap<usize, Arc<ColIndex>>, lines: &'a [String], line: usize, look: Look, from_x: f32) -> LineView<'a> {
     let index = column_index(columns, line, &lines[line], look.tab);
     LineView::new(fonts, &lines[line], index, look, from_x)
+}
+
+/// Line `line` as drawn on its row starting at byte `start`: wrapped (`wrapped`), laid out around
+/// that row, with the x the row starts at; otherwise as `line_view`, scrolled `scroll_x` across,
+/// the row starting at 0.
+#[allow(clippy::too_many_arguments)]
+fn row_view<'a>(fonts: &mut Fonts, columns: &mut BTreeMap<usize, Arc<ColIndex>>, lines: &'a [String], wrapped: bool, line: usize, start: usize, look: Look, scroll_x: f32) -> (LineView<'a>, f32) {
+    if !wrapped {
+        return (line_view(fonts, columns, lines, line, look, scroll_x), 0.0);
+    }
+    let col = match column_index(columns, line, &lines[line], look.tab) {
+        Some(ix) => ix.col_of(&lines[line], start),
+        None => text::column_of(&lines[line], start, look.tab),
+    };
+    let lv = line_view(fonts, columns, lines, line, look, col as f32 * look.char_w);
+    let x = lv.x_of(start);
+    (lv, x)
 }
 
 /// A line as drawn: tabs expanded to their stops, the map between its clusters and the columns
@@ -465,11 +506,16 @@ impl<'a> LineView<'a> {
     fn new(fonts: &mut Fonts, line: &'a str, index: Option<Arc<ColIndex>>, look: Look, from_x: f32) -> LineView<'a> {
         let tab = look.tab.max(1);
         // The column at the view's left edge, less a little, so a glyph partly in view is drawn
-        let start = ((from_x / look.char_w.max(1.0)).max(0.0) as usize).saturating_sub(MOST_DRAWN / 8);
+        let left = (from_x / look.char_w.max(1.0)).max(0.0) as usize;
+        let start = left.saturating_sub(MOST_DRAWN / 8);
         let (from, to, from_col) = match &index {
             None => (0, line.len(), 0),
             Some(ix) => {
-                let from = ix.byte_at_col(line, start).min(text::cluster_start(line, line.len().saturating_sub(MOST_DRAWN)));
+                // (Backed off from the left edge by bytes as well as columns: clusters of many
+                // bytes left the bytes mapped ending before the edge, and the rows of a wrapped
+                // line blank, 2026-12-03)
+                let near = text::cluster_start(line, ix.byte_at_col(line, left).saturating_sub(MOST_DRAWN / 8));
+                let from = ix.byte_at_col(line, start).max(near).min(text::cluster_start(line, line.len().saturating_sub(MOST_DRAWN)));
                 (from, from + MOST_DRAWN, ix.col_of(line, from))
             }
         };
@@ -500,7 +546,7 @@ impl<'a> LineView<'a> {
         super::count(super::Count::Mapped, bytes.len());
         let clusters = bytes.len() - 1;
         let cols = index.as_ref().map_or(n, |ix| ix.cols);
-        let grid = index.is_some() || n > MOST_DRAWN;
+        let grid = look.grid || index.is_some() || n > MOST_DRAWN;
         let (first, last) = if n - from_col <= MOST_DRAWN {
             (0, clusters)
         } else {
@@ -688,16 +734,26 @@ struct Metrics {
 
 impl CodeEditor {
     /// The place under point `p` (the row clamped into the text).
-    fn pos_at(&mut self, fonts: &mut Fonts, m: &Metrics, p: Vec2) -> Pos {
+    /// The place under point `p`, and whether it's at the end of a wrapped row (past it: where
+    /// the next row starts, on this one, `Selection::up`).
+    fn pos_at(&mut self, fonts: &mut Fonts, m: &Metrics, p: Vec2) -> (Pos, bool) {
         let rows = self.row_count();
         let row = ((p.y - m.text.min.y + self.view.scroll.y) / m.row_h).floor().clamp(0.0, (rows - 1) as f32) as usize;
-        let line = self.folds.line_of_row(row);
-        let lv = line_view(fonts, &mut self.columns, &self.lines, line, m.look, self.view.scroll.x);
+        let (line, seg) = self.row_line(row);
+        let (start, end, last) = self.segment(line, seg);
+        let wrapped = self.wrapping.is_some();
+        let (lv, row_x) = row_view(fonts, &mut self.columns, &self.lines, wrapped, line, start, m.look, self.view.scroll.x);
         let s = &self.lines[line];
-        let ch = lv.ch_at(p.x - m.text.min.x + self.view.scroll.x);
+        let shift = if wrapped { row_x } else { self.view.scroll.x };
+        let ch = lv.ch_at(p.x - m.text.min.x + shift);
         // (Onto the start of the cluster it's in: a letter's accent goes with it)
         let ch = if ch >= s.len() { s.len() } else { text::prev_boundary(s, ch + 1).min(ch) };
-        Pos::new(line, ch)
+        // (On its row: where the next row starts is on the next)
+        let ch = ch.max(start);
+        if !last && ch >= end {
+            return (Pos::new(line, end), true);
+        }
+        (Pos::new(line, ch), false)
     }
 
     /// Keys, text, pastes and the input method, while focused. Returns the events left for
@@ -739,10 +795,16 @@ impl CodeEditor {
                 }
                 InputEvent::Access(_) | InputEvent::AltTapped => false,
             };
+            // (What the pointer rested on is described until a key is pressed: any key, also one
+            // left to the app, and an answer asked for before it opens nothing, 2026-12-03)
+            if used || matches!(e, InputEvent::Key(_)) {
+                self.close_hover();
+            }
             if !used {
                 left.push(e);
             }
         }
+        self.keep_assist();
         (left, copied)
     }
 
@@ -759,6 +821,10 @@ impl CodeEditor {
                 Key::Enter | Key::Backspace | Key::Delete => return true,
                 _ => {}
             }
+        }
+        // A popup's keys: the completions', and Escape closing hover or signature help
+        if let Some(used) = self.assist_key(k, cmd, shift, alt, now) {
+            return used;
         }
         // Ctrl+K starts a chord: Ctrl+K Ctrl+0 folds everything, Ctrl+K Ctrl+J opens it
         if std::mem::take(&mut self.view.chord) {
@@ -777,6 +843,11 @@ impl CodeEditor {
         let page = self.view.page_rows.max(1) as isize;
         match k {
             Key::K if cmd && !shift => self.view.chord = true,
+            // (A read-only editor takes no completions)
+            Key::Space if cmd && !shift && !self.read_only => {
+                let r = self.request_completions();
+                self.events.push(super::EditorEvent::CompletionAsked { id: r.id, at: r.at });
+            }
             Key::S if cmd && !shift => self.events.push(super::EditorEvent::Save),
             Key::A if cmd && !shift => self.select_all(),
             Key::Z if cmd && !shift => {
@@ -875,7 +946,11 @@ impl Ui<'_> {
         let content = Rect::from_min_max(rect.min, vec2((rect.max.x - bar_w).max(rect.min.x), rect.max.y));
         let gutter = Rect::from_min_max(content.min, vec2((content.min.x + digits as f32 * char_w + fold_w + 12.0).min(content.max.x), content.max.y));
         let text_rect = Rect::from_min_max(vec2((gutter.max.x + 6.0).min(content.max.x), content.min.y), content.max);
-        let look = Look { font: ed.font, size: fs, char_w, tab: ed.tab() };
+        // Wrapped, lines break a column short of the view's width (room for the caret after).
+        // (Before the look: it draws and takes clicks with the tab width wrapping uses, also the
+        // frame wrapping starts, stops or changes width, 2026-12-03)
+        ed.set_wrap_columns(ed.wrap.then(|| ((text_rect.width() - char_w) / char_w).floor().max(1.0) as usize));
+        let look = Look { font: ed.font, size: fs, char_w, tab: ed.shown_tab(), grid: ed.wrapping.is_some() };
         let m = Metrics { row_h, char_w, gutter, text: text_rect, fold_w, look };
         ed.view.page_rows = ((text_rect.height() / row_h).floor() as usize).saturating_sub(1).max(1);
         let now = self.ctx.input.time;
@@ -918,6 +993,11 @@ impl Ui<'_> {
         let focused = self.ctx.has_focus(id);
         // (Or focus left and came back since it was drawn)
         let came_back = ed.view.focus_gen != self.ctx.memory.focus_generation();
+        // A chord begun (Ctrl+K) ends with focus leaving: the next key, after it's back, is a key
+        // of its own (2026-12-03: Ctrl+0 then folded everything)
+        if !focused || came_back {
+            ed.view.chord = false;
+        }
         if focused && (!ed.view.had_focus || came_back) {
             ed.view.blink_start = now;
         }
@@ -971,19 +1051,19 @@ impl Ui<'_> {
                     ed.view.scroll.y += row_h;
                     self.ctx.output.needs_repaint = true;
                 }
-                let head = self.point_pos(ed, &m, p);
-                if drag.last != head {
+                let (head, up) = self.point_pos(ed, &m, p);
+                if drag.last != (head, up) {
                     if drag.column {
-                        ed.select_columns(drag.anchor.0, head);
+                        ed.select_columns_sided((drag.anchor.0, drag.anchor_up), (head, up));
                     } else {
                         let (a, b) = drag.anchor;
-                        let sel = if head >= a { Selection::range(a, head.max(b)) } else { Selection::range(b, head) };
+                        let sel = if head >= a { Selection::range(a, head.max(b)).upstream(up && head >= b) } else { Selection::range(b, head).upstream(up) };
                         let mut list = drag.keep.clone();
                         list.push(sel);
                         ed.set_selections(list, None, false);
                     }
                     if let Some(d) = &mut ed.view.drag {
-                        d.last = head;
+                        d.last = (head, up);
                     }
                 }
             }
@@ -994,9 +1074,15 @@ impl Ui<'_> {
                 ed.view.clicks.2 = 0;
             }
         }
+        self.rest_for_hover(ed, &m, r.hovered, now);
 
-        // Keys while focused
+        // Keys while focused (the completion list's only while it can be drawn where it is now:
+        // an answer that came while the word and the caret were scrolled away took Enter in the
+        // frame it came, before drawing found it couldn't be shown, 2026-12-03)
         if focused {
+            if ed.assist.completions.is_some() {
+                ed.assist.completions_hidden = self.completion_place(ed, &m).is_none();
+            }
             let events = self.take_events();
             // A key that changes the text or the selections while the button is held ends the
             // drag: the pointer moving on doesn't undo it (from places the edit moved)
@@ -1039,7 +1125,7 @@ impl Ui<'_> {
         ed.view.scroll.y = ed.view.scroll.y.clamp(0.0, max_y);
         // How far across the text goes: the widest any line can be, a column a byte and a tab
         // to its stop, and the lines in view as laid out (wider glyphs)
-        let tab = ed.tab();
+        let tab = ed.shown_tab();
         if ed.view.widths.as_ref().is_none_or(|w| w.0 != tab) {
             let mut widths = std::collections::BTreeMap::new();
             for l in &ed.lines {
@@ -1058,16 +1144,20 @@ impl Ui<'_> {
             let last = (((scroll_y + bottom) / row_h).ceil() as usize).clamp(first, rows);
             first..last
         };
-        for row in rows_in_view(ed.view.scroll.y) {
-            let line = ed.folds.line_of_row(row);
-            let lv = line_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, line, look, ed.view.scroll.x);
-            widest = widest.max(lv.end_x());
+        // (Wrapped, the text never scrolls across)
+        let wrapped = ed.wrapping.is_some();
+        if !wrapped {
+            for row in rows_in_view(ed.view.scroll.y) {
+                let line = ed.row_line(row).0;
+                let lv = line_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, line, look, ed.view.scroll.x);
+                widest = widest.max(lv.end_x());
+            }
         }
-        let max_x = (widest + char_w * 4.0 - text_rect.width()).max(0.0);
+        let max_x = if wrapped { 0.0 } else { (widest + char_w * 4.0 - text_rect.width()).max(0.0) };
         ed.view.scroll.x = ed.view.scroll.x.clamp(0.0, max_x);
         if std::mem::take(&mut ed.view.reveal) {
             let head = ed.primary_selection().head;
-            let top = ed.folds.row_of_line(head.line) as f32 * row_h;
+            let top = ed.head_row(&ed.primary_selection()) as f32 * row_h;
             if top < ed.view.scroll.y {
                 ed.view.scroll.y = top;
             } else if top + row_h > ed.view.scroll.y + text_rect.height() {
@@ -1075,7 +1165,9 @@ impl Ui<'_> {
             }
             let lv = line_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, head.line, look, ed.view.scroll.x);
             let x = lv.x_of(head.ch);
-            if x < ed.view.scroll.x {
+            if wrapped {
+                // (Nothing to scroll across)
+            } else if x < ed.view.scroll.x {
                 ed.view.scroll.x = (x - char_w * 4.0).max(0.0);
             } else if x + char_w * 2.0 > ed.view.scroll.x + text_rect.width() {
                 ed.view.scroll.x = x - text_rect.width() + char_w * 8.0;
@@ -1097,6 +1189,20 @@ impl Ui<'_> {
         }
 
         self.draw_code(ed, rect, &m, fs, first_row..last_row, focused, now, bar, thumb_h, thumb_room, max_y);
+        ed.keep_assist();
+        // Focus gone elsewhere, or drawn disabled: its list closes, and a request waiting is
+        // dropped, so an answer coming after opens nothing (2026-12-03: the list stayed over
+        // the field focus went to)
+        // (Not while a click on the list itself goes on: it chooses)
+        let input = &self.ctx.input;
+        let on_list = (input.primary.down || input.primary.released) && input.pointer.is_some_and(|p| ed.assist.list_rect.is_some_and(|l| l.contains(p)));
+        if (!self.ctx.has_focus(id) && !on_list) || !r.enabled {
+            ed.close_completions();
+            // (Signature help is about the call typed at the caret: it goes with the caret,
+            // 2026-12-03: it stayed over the field focus went to)
+            ed.close_signature();
+        }
+        self.draw_assist(ed, &m, id, now);
 
         // For screen readers: the caret's line, and where the caret is in it
         // (Of a long line, the part around the caret, so a frame never copies the whole line)
@@ -1114,6 +1220,8 @@ impl Ui<'_> {
         node.text_selection = Some(selection);
         node.position = Some((head.line as u32 + 1, count as u32));
         node.read_only = read_only;
+        // (What hover or signature help shows, read as its description)
+        node.description = ed.hover().map(|(_, text)| text.to_string()).or_else(|| ed.signature().map(|s| s.label.clone()));
         // (It scrolls itself to the caret when asked to be seen, in a scroll area or not)
         node.scrolls_into_view = true;
         ed.view.had_focus = focused;
@@ -1127,36 +1235,269 @@ impl Ui<'_> {
         CodeEditorResponse { response: Response { changed, has_focus: focused, ..r }, events, wants_tokens, dirty: ed.is_dirty() }
     }
 
+    /// Notices the pointer resting on the text, to ask once for what's there to be described
+    /// (`EditorEvent::HoverAsked`), and closes what was shown once it moves away (onto the
+    /// popup is not away).
+    fn rest_for_hover(&mut self, ed: &mut CodeEditor, m: &Metrics, hovered: bool, now: f64) {
+        let delay = self.ctx.theme.tooltip_delay;
+        let input = &self.ctx.input;
+        let buttons_up = !input.primary.down && !input.secondary.down;
+        let pointer = input.pointer;
+        let over_popup = pointer.is_some_and(|p| ed.assist.hover_rect.is_some_and(|r| r.contains(p)));
+        let resting = pointer.filter(|p| hovered && buttons_up && m.text.contains(*p) && ed.view.drag.is_none());
+        let Some(p) = resting else {
+            ed.assist.rest = None;
+            ed.assist.hover_asked = None;
+            if !over_popup {
+                ed.close_hover();
+            }
+            return;
+        };
+        // (The text under it changing, as it scrolls, is moving on too: 2026-12-03, it kept
+        // describing text scrolled away)
+        let under = ed.pos_at(&mut self.ctx.fonts, m, p).0;
+        if ed.assist.rest.is_none_or(|(q, _)| (q - p).length() > 3.0) || ed.assist.rest_at != Some(under) {
+            ed.assist.rest = Some((p, now));
+            ed.assist.rest_at = Some(under);
+            ed.assist.hover_asked = None;
+            ed.close_hover();
+        }
+        let since = ed.assist.rest.map_or(now, |(_, t)| t);
+        if !delay.is_finite() || ed.assist.hover_asked.is_some() {
+            return;
+        }
+        if now - since >= delay {
+            let id = ed.request_hover(under);
+            ed.events.push(super::EditorEvent::HoverAsked { id, at: under });
+        } else {
+            let wait = delay - (now - since);
+            let out = &mut self.ctx.output.repaint_after;
+            *out = Some(out.map_or(wait, |w| w.min(wait)));
+        }
+    }
+
+    /// Where place `at` is drawn: its row's top left on screen, or None out of view, up and
+    /// down or across (2026-12-03: only up and down were checked, so a list was anchored by a
+    /// word scrolled aside).
+    fn place_point(&mut self, ed: &mut CodeEditor, m: &Metrics, at: Pos) -> Option<Vec2> {
+        let y = m.text.min.y + ed.row_of_pos(at) as f32 * m.row_h - ed.view.scroll.y;
+        if y + m.row_h < m.text.min.y || y > m.text.max.y {
+            return None;
+        }
+        let start = ed.segment(at.line, ed.segment_of(at)).0;
+        let wrapped = ed.wrapping.is_some();
+        let (lv, row_x) = row_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, wrapped, at.line, start, m.look, ed.view.scroll.x);
+        let shift = if wrapped { row_x } else { ed.view.scroll.x };
+        let x = m.text.min.x + lv.x_of(at.ch) - shift;
+        (x >= m.text.min.x - 0.5 && x <= m.text.max.x + 0.5).then_some(vec2(x, y))
+    }
+
+    /// Where the completion list goes: under the word being typed, or by the caret when the
+    /// word's start is scrolled out of view (a wrapped word's first row, 2026-12-03). With
+    /// neither in view (or no list), None: it isn't drawn, and takes no keys
+    /// (`completions_hidden`).
+    fn completion_anchor(&mut self, ed: &mut CodeEditor, m: &Metrics) -> Option<Vec2> {
+        let start = ed.assist.completions.as_ref()?.start;
+        let head = ed.primary_selection().head;
+        self.seen_point(ed, m, start).or_else(|| self.seen_point(ed, m, head))
+    }
+
+    /// Where place `at` is drawn (`place_point`), when it can be seen: in view of everything
+    /// round the editor too, a scroll area it's in and the window. Popups anchored there come
+    /// out over everything, so one anchored to a place no one can see would float over the
+    /// page (2026-12-03: the completion list, then signature help and hover, did).
+    fn seen_point(&mut self, ed: &mut CodeEditor, m: &Metrics, at: Pos) -> Option<Vec2> {
+        let mut seen = m.text.intersect(&self.clip_rect());
+        if let Some(w) = self.ctx.window_rect() {
+            seen = seen.intersect(&w);
+        }
+        let row_h = m.row_h;
+        self.place_point(ed, m, at).filter(|p| {
+            let mid = vec2(p.x, p.y + row_h * 0.5);
+            mid.x >= seen.min.x - 0.5 && mid.x <= seen.max.x + 0.5 && mid.y >= seen.min.y && mid.y <= seen.max.y
+        })
+    }
+
+    /// Where the completion list is drawn and which of its items: by its anchor, on the side
+    /// with room for it (or more room), only as many items as that room holds (ten at most),
+    /// those round the one chosen, and the chosen one's documentation in a few rows of its own
+    /// when there's room for them too. None when there's no anchor in view, or no room for an
+    /// item: then it isn't drawn and takes no keys (2026-12-03: in a short window it ran off the
+    /// window, and Enter took an item no one could see).
+    fn completion_place(&mut self, ed: &mut CodeEditor, m: &Metrics) -> Option<CompletionPlace> {
+        const SHOWN: usize = 10;
+        const DOC_ROWS: f32 = 3.0;
+        let p = self.completion_anchor(ed, m)?;
+        let (n, selected, has_doc) = ed.completions().map(|(l, s)| (l.len(), s, l.get(s).is_some_and(|i| !i.documentation.is_empty())))?;
+        let theme = &self.ctx.theme;
+        let item = theme.row_height + theme.item_spacing.y;
+        let pad = 16.0 + theme.item_spacing.y * 2.0;
+        let w = self.ctx.window_rect().unwrap_or(Rect::from_min_size(vec2(-1e6, -1e6), vec2(2e6, 2e6)));
+        let below = p.y + m.row_h;
+        let (room_below, room_above) = (w.max.y - below, p.y - w.min.y);
+        let want = n.min(SHOWN);
+        let mut doc_h = if has_doc { DOC_ROWS * theme.row_height + theme.item_spacing.y * 3.0 } else { 0.0 };
+        let full = want as f32 * item + doc_h + pad;
+        let (room, above) = if room_below >= full || room_below >= room_above { (room_below, false) } else { (room_above, true) };
+        let fits = |doc_h: f32| (((room - pad - doc_h) / item).floor().max(0.0) as usize).min(want);
+        let mut count = fits(doc_h);
+        if count == 0 {
+            doc_h = 0.0;
+            count = fits(0.0);
+        }
+        if count == 0 {
+            return None;
+        }
+        let first = selected.saturating_sub(count - 1).min(n - count);
+        let tall = count as f32 * item + doc_h + pad;
+        let width = 380.0f32.min(w.width());
+        let x = p.x.min(w.max.x - width).max(w.min.x);
+        Some(CompletionPlace { rect: Rect::from_min_size(vec2(x, if above { p.y - tall } else { below }), vec2(width, tall)), first, count, doc_h })
+    }
+
+    /// The popups the app's help is shown in: completions under the word being typed, signature
+    /// help above the caret's line, and hover under the place it's about.
+    fn draw_assist(&mut self, ed: &mut CodeEditor, m: &Metrics, id: Id, now: f64) {
+        let head = ed.primary_selection().head;
+        let place = self.completion_place(ed, m);
+        ed.assist.completions_hidden = ed.assist.completions.is_some() && place.is_none();
+        // Where the list was drawn: signature help keeps off it
+        let mut list_frame: Option<Rect> = None;
+        ed.assist.list_rect = None;
+        if let Some((items, selected)) = ed.completions().map(|(l, s)| (l.into_iter().cloned().collect::<Vec<_>>(), s))
+            && let Some(place) = place
+        {
+            let doc = items.get(selected).map(|i| i.documentation.clone()).filter(|_| place.doc_h > 0.0).unwrap_or_default();
+            let (chosen, frame) = self.popup_ui(id.with("completions"), place.rect, |ui| {
+                let mut chosen = None;
+                // (Each row cut off at the list's edge: a long label or detail isn't drawn past it,
+                // and a screen reader still hears all of it, 2026-12-03)
+                let row_h = ui.theme().row_height;
+                for (i, item) in items.iter().enumerate().skip(place.first).take(place.count) {
+                    let at = Rect::from_min_size(ui.cursor(), vec2(ui.available_width(), row_h));
+                    {
+                        let mut row = ui.child_ui_clipped(at, crate::ui::Direction::Horizontal { wrap: false });
+                        if row.selectable(i == selected, &item.label).clicked() {
+                            chosen = Some(i);
+                        }
+                        for extra in [&item.kind, &item.detail] {
+                            if !extra.is_empty() {
+                                row.weak(extra);
+                            }
+                        }
+                    }
+                    ui.allocate(at.size());
+                }
+                // (In rows of its own, scrolled within them: never past the room it was given)
+                if !doc.is_empty() {
+                    ui.separator();
+                    ui.scroll_area("doc", place.doc_h - ui.theme().item_spacing.y * 2.0, |ui| ui.wrapped_label(&doc));
+                }
+                chosen
+            });
+            list_frame = Some(frame.union(&place.rect));
+            ed.assist.list_rect = list_frame;
+            if let Some(i) = chosen {
+                if let Some(c) = &mut ed.assist.completions {
+                    c.selected = i;
+                }
+                ed.accept_completion(now);
+                self.ctx.request_focus(id);
+            }
+        }
+        // Above the caret's row (not the line's first: a wrapped line's may be out of view,
+        // 2026-12-03), or the line's when the caret is out of view
+        ed.assist.signature_hidden = ed.signature().is_some();
+        let mut sig_frame: Option<Rect> = None;
+        if let Some(sig) = ed.signature().cloned()
+            && let Some(p) = self.seen_point(ed, m, head).or_else(|| self.seen_point(ed, m, Pos::new(sig.line, 0)))
+            && let Some(place) = self.help_place(p, m.row_h, 520.0, &sig.label, true, &[list_frame])
+        {
+            let rich = match &sig.active {
+                Some(a) => super::super::RichText::new().text(&sig.label[..a.start]).bold(&sig.label[a.clone()]).text(&sig.label[a.end..]),
+                None => super::super::RichText::new().text(&sig.label),
+            };
+            let (_, frame) = self.popup_ui(id.with("signature"), place.0, |ui| help_content(ui, place.1, |ui| {
+                ui.rich_label(&rich);
+            }));
+            sig_frame = Some(frame.union(&place.0));
+            ed.assist.signature_hidden = false;
+        }
+        ed.assist.hover_rect = None;
+        ed.assist.hover_hidden = ed.hover().is_some();
+        // (Keeping off signature help as well as the list: it covered it, 2026-12-03)
+        if let Some((at, text)) = ed.hover().map(|(a, t)| (a, t.to_string()))
+            && let Some(p) = self.seen_point(ed, m, at)
+            && let Some(place) = self.help_place(p, m.row_h, 440.0, &text, false, &[list_frame, sig_frame])
+        {
+            let (_, frame) = self.popup_ui(id.with("hover"), place.0, |ui| help_content(ui, place.1, |ui| {
+                ui.wrapped_label(&text);
+            }));
+            ed.assist.hover_rect = Some(frame);
+            ed.assist.hover_hidden = false;
+        }
+    }
+
+    /// Where hover or signature help about the row at `p` (`row_h` tall) goes: at most `width`
+    /// wide and no wider than the window, kept in it across; on one side of the row (above
+    /// first with `above`) where it fits in the window and keeps off the completion list
+    /// and whatever else is shown (`keep_off`), which come first; as tall as `text` laid out there, or as the room there,
+    /// when it then scrolls. None with no room for a row of it anywhere (2026-12-03: they ran
+    /// past the window's right edge and bottom). With its height for its content, when that
+    /// scrolls.
+    fn help_place(&mut self, p: Vec2, row_h: f32, width: f32, text: &str, above: bool, keep_off: &[Option<Rect>]) -> Option<(Rect, Option<f32>)> {
+        let (row, size) = (self.ctx.theme.row_height, self.ctx.theme.text_size);
+        let pad = 16.0;
+        let win = self.ctx.window_rect().unwrap_or(Rect::from_min_size(vec2(-1e6, -1e6), vec2(2e6, 2e6)));
+        let w = width.min(win.width()).max(1.0);
+        let x = p.x.min(win.max.x - w).max(win.min.x);
+        let tall = self.ctx.fonts.layout(text, FontId::DEFAULT, size, Some((w - pad).max(1.0))).size.y.max(row) + pad;
+        let (up, down) = ((p.y - 2.0 - win.min.y).max(0.0), (win.max.y - (p.y + row_h + 2.0)).max(0.0));
+        let sides = if above { [true, false] } else { [false, true] };
+        let clear = |r: Rect| keep_off.iter().flatten().all(|l| !l.intersect(&r).is_positive());
+        sides.into_iter().find_map(|top| {
+            let h = tall.min(if top { up } else { down });
+            let y = if top { p.y - 2.0 - h } else { p.y + row_h + 2.0 };
+            let r = Rect::from_min_size(vec2(x, y), vec2(w, h));
+            (h >= row + pad && clear(r)).then_some((r, (h < tall).then_some(h - pad)))
+        })
+    }
+
     /// The place under point `p`: on what an input method is composing, drawn over the text after
     /// the caret, the primary caret (never the text hidden under it).
-    fn point_pos(&mut self, ed: &mut CodeEditor, m: &Metrics, p: Vec2) -> Pos {
+    fn point_pos(&mut self, ed: &mut CodeEditor, m: &Metrics, p: Vec2) -> (Pos, bool) {
         let on_preedit = ed.view.preedit.is_some() && ed.view.preedit_rect.is_some_and(|r| r.contains(p));
-        if on_preedit { ed.primary_selection().head } else { ed.pos_at(&mut self.ctx.fonts, m, p) }
+        if on_preedit { (ed.primary_selection().head, ed.primary_selection().up) } else { ed.pos_at(&mut self.ctx.fonts, m, p) }
     }
 
     /// A press in the editor: on the gutter, folding; after a folded line, opening it; in the
     /// text, placing, adding or extending carets, or selecting a word or line.
     fn press(&mut self, ed: &mut CodeEditor, m: &Metrics, p: Vec2, now: f64, mods: crate::input::Modifiers) {
         ed.view.blink_start = now;
+        // (A press ends a chord begun, as any key does)
+        ed.view.chord = false;
         // A drag that ended unseen (let go over a modal dialog, or while not drawn) is over
         ed.view.drag = None;
         let rows = ed.row_count();
         let row = ((p.y - m.text.min.y + ed.view.scroll.y) / m.row_h).floor().clamp(0.0, (rows - 1) as f32) as usize;
-        let line = ed.folds.line_of_row(row);
+        let (line, seg) = ed.row_line(row);
         if m.gutter.contains(p) {
             if !ed.unfold(line) {
                 ed.fold(line);
             }
             return;
         }
-        if ed.folds.is_folded(line) {
-            let lv = line_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, line, m.look, ed.view.scroll.x);
-            if p.x - m.text.min.x + ed.view.scroll.x > lv.end_x() + m.char_w * 0.5 {
+        let (start, _, last) = ed.segment(line, seg);
+        if ed.folds.is_folded(line) && last {
+            let wrapped = ed.wrapping.is_some();
+            let (lv, row_x) = row_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, wrapped, line, start, m.look, ed.view.scroll.x);
+            let shift = if wrapped { row_x } else { ed.view.scroll.x };
+            if p.x - m.text.min.x + shift > lv.end_x() + m.char_w * 0.5 {
                 ed.unfold(line);
                 return;
             }
         }
-        let at = self.point_pos(ed, m, p);
+        let (at, up) = self.point_pos(ed, m, p);
         // Presses close together in time and on the screen count as a double or triple click,
         // as everywhere else (with no press of either button between, and not after the clock
         // went back): not the same place in the text, which presses far apart past a line's
@@ -1179,6 +1520,7 @@ impl Ui<'_> {
             (true, _) => ed.sels.iter().copied().filter(|s| Some(*s) != added).collect(),
         };
         let mut anchor = (at, at);
+        let mut anchor_up = up;
         if count == 2 {
             let w = text::word_at(&ed.lines, at).unwrap_or(Selection::caret(at));
             anchor = (w.from(), w.to());
@@ -1193,18 +1535,18 @@ impl Ui<'_> {
             list.push(Selection::range(anchor.0, anchor.1));
             ed.set_selections(list, None, false);
         } else if column {
-            let head = ed.primary_selection().head;
-            anchor = (head, head);
-            ed.select_columns(head, at);
+            let p = ed.primary_selection();
+            (anchor, anchor_up) = ((p.head, p.head), p.up);
+            ed.select_columns_sided((p.head, p.up), (at, up));
         } else if mods.shift {
             let a = ed.primary_selection().anchor;
             anchor = (a, a);
             let mut list = ed.sels.clone();
-            list[ed.primary] = Selection::range(a, at);
+            list[ed.primary] = Selection::range(a, at).upstream(up);
             ed.set_selections(list, Some(ed.primary), false);
         } else {
             let mut list = keep.clone();
-            list.push(Selection::caret(at));
+            list.push(Selection::caret(at).upstream(up));
             ed.set_selections(list, None, false);
         }
         // What this press added, when it stayed apart from the others (none joined it)
@@ -1215,7 +1557,7 @@ impl Ui<'_> {
         // dragged
         let shift_extends = mods.shift && !column && count < 2;
         let keep = if add || shift_extends { ed.sels.iter().copied().filter(|s| *s != ed.sels[ed.primary]).collect() } else { Vec::new() };
-        ed.view.drag = Some(Drag { anchor, keep, column, last: at });
+        ed.view.drag = Some(Drag { anchor, anchor_up: anchor_up && anchor.0 == at, keep, column, last: (at, up) });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1232,11 +1574,13 @@ impl Ui<'_> {
         let ppp = self.ctx.pixels_per_point();
         let thin = (1.0 / ppp).max(1.0);
         let primary = ed.primary_selection();
-        let x0 = m.text.min.x - ed.view.scroll.x;
+        let wrapped = ed.wrapping.is_some();
         let blink_on = theme.reduce_motion || super::caret_on(now, ed.view.blink_start);
         let mut ime_rect = None;
         // Where the blocks starting on the lines in view end, found together
-        let lines: Vec<usize> = rows.clone().map(|r| ed.folds.line_of_row(r)).collect();
+        // (A wrapped line's on each of its rows)
+        let placed: Vec<(usize, usize)> = rows.clone().map(|r| ed.row_line(r)).collect();
+        let lines: Vec<usize> = placed.iter().map(|&(l, _)| l).collect();
         let ends = ed.fold_ends_of(&lines);
         // The diagnostics on each row: those reaching the lines in view, found by halving (they're
         // in order of where they start), put with the rows showing their lines
@@ -1251,16 +1595,22 @@ impl Ui<'_> {
             }
         }
         for (k, row) in rows.enumerate() {
-            let line = lines[k];
+            let (line, seg) = placed[k];
+            // The bytes this row shows, and the x along the line it starts at
+            let (start, end, last) = ed.segment(line, seg);
             let y = m.text.min.y + row as f32 * m.row_h - ed.view.scroll.y;
-            let lv = line_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, line, m.look, ed.view.scroll.x);
+            let (lv, row_x) = row_view(&mut self.ctx.fonts, &mut ed.columns, &ed.lines, wrapped, line, start, m.look, ed.view.scroll.x);
+            let x0 = m.text.min.x - if wrapped { row_x } else { ed.view.scroll.x };
+            // Where the row ends: the next row's start, or the line's end
+            let end_x = if last { lv.end_x() } else { lv.x_of(end) };
+            let (row_from, row_to) = (Pos::new(line, start), Pos::new(line, end));
             let p = &mut self.ctx.painter;
             if line == primary.head.line {
                 p.rect(layer, text_clip, Rect::from_min_size(vec2(m.text.min.x, y), vec2(m.text.width(), m.row_h)), ct.current_line, 0.0);
             }
             // The selections reaching the part of this line laid out, found by halving: they're in
             // order and don't overlap, so their ends are in order too
-            let (lo, hi) = (Pos::new(line, lv.bytes[lv.first]), Pos::new(line, lv.bytes[lv.last]));
+            let (lo, hi) = if wrapped { (row_from, row_to) } else { (Pos::new(line, lv.bytes[lv.first]), Pos::new(line, lv.bytes[lv.last])) };
             let near = {
                 let probe = |f: &dyn Fn(&Selection) -> bool| {
                     ed.sels.partition_point(|s| {
@@ -1274,8 +1624,12 @@ impl Ui<'_> {
             super::count(super::Count::DrawChecks, near.len());
             // Selections on this line (past its end when they go on to the next)
             for s in near.iter().filter(|s| !s.is_empty()) {
-                let a = if s.from().line == line { lv.x_of(s.from().ch) } else { 0.0 };
-                let b = if s.to().line == line { lv.x_of(s.to().ch) } else { lv.end_x() + m.char_w * 0.5 };
+                // (Wrapped: only the part on this row)
+                if (start > 0 && s.to() <= row_from) || (!last && s.from() >= row_to) {
+                    continue;
+                }
+                let a = if s.from() > row_from { lv.x_of(s.from().ch) } else { row_x };
+                let b = if s.to() <= row_to { lv.x_of(s.to().ch) } else if last { lv.end_x() + m.char_w * 0.5 } else { end_x };
                 p.rect(layer, text_clip, Rect::from_min_max(vec2(x0 + a, y), vec2(x0 + b, y + m.row_h)), ct.selection, 0.0);
             }
             // The text, each glyph in its class's colour
@@ -1292,6 +1646,10 @@ impl Ui<'_> {
             let order = lv.span_order();
             for g in &lv.galley.glyphs {
                 let (gx, i) = lv.place(g, order.as_deref());
+                // (Wrapped, the line's other rows draw their own)
+                if wrapped && !(start..if last { usize::MAX } else { end }).contains(&lv.bytes[i.min(lv.bytes.len() - 1)]) {
+                    continue;
+                }
                 let color = match runs {
                     None => ct.text,
                     Some((runs, t)) => {
@@ -1309,7 +1667,7 @@ impl Ui<'_> {
                 });
             }
             // A folded line ends with a box standing for what's hidden
-            if ed.folds.is_folded(line) {
+            if ed.folds.is_folded(line) && last {
                 let bx = Rect::from_min_size(vec2(x0 + lv.end_x() + m.char_w * 0.5, y + 2.0), vec2(m.char_w * 3.0, m.row_h - 4.0));
                 p.rect_stroke(layer, text_clip, bx, ct.fold_marker, 3.0, thin);
                 for k in 0..3 {
@@ -1319,26 +1677,44 @@ impl Ui<'_> {
             }
             // Squiggles under diagnostics
             for d in squiggles[k].iter().map(|&i| &ed.diagnostics[i]) {
-                let a = if d.from.line == line { lv.x_of(d.from.ch) } else { 0.0 };
-                let mut b = if d.to.line == line { lv.x_of(d.to.ch) } else { lv.end_x() };
+                // (One of no length is on the row a caret there is on: a place where a row starts
+                // is on that row. At a wrap, the row before took it as at its end and the row after
+                // as at its start, and it wasn't drawn, 2026-12-03)
+                let passed = if d.from == d.to { d.from < row_from || (!last && d.from >= row_to) } else { (start > 0 && d.to <= row_from) || (!last && d.from >= row_to) };
+                if passed {
+                    continue;
+                }
+                let a = if d.from > row_from { lv.x_of(d.from.ch) } else { row_x };
+                let mut b = if d.to <= row_to { lv.x_of(d.to.ch) } else { end_x };
                 if b <= a {
                     b = a + m.char_w;
                 }
+                super::count(super::Count::Squiggles, 1);
                 super::super::terminal::wavy_line(p, layer, text_clip, (x0 + a, x0 + b), y + m.row_h - 2.5, thin, ct.severity_color(d.severity));
             }
             // Carets
             if focused {
                 let caret = |ch: usize| Rect::from_min_size(vec2(x0 + lv.x_of(ch) - 0.5, y), vec2(thin * 1.5, m.row_h));
-                if primary.head.line == line {
+                // (A place where a row starts is on that row, unless it's at the end of the row
+                // before: `Selection::up`)
+                let on_row = |s: &Selection| {
+                    let at = s.head;
+                    at.line == line && ((at.ch >= start && (last || at.ch < end) && !(s.up && seg > 0 && at.ch == start)) || (s.up && !last && at.ch == end))
+                };
+                if on_row(&primary) {
                     ime_rect = Some(caret(primary.head.ch));
                 }
-                for s in near.iter().filter(|s| s.head >= lo && s.head <= hi) {
+                for s in near.iter().filter(|s| s.head >= lo && s.head <= hi && on_row(s)) {
                     if blink_on && !(s.head == primary.head && ed.view.preedit.is_some()) {
                         p.rect(layer, text_clip, caret(s.head.ch), ct.caret, 0.0);
                     }
                 }
             }
-            // The gutter: the line's number, and a marker where a block folds
+            // The gutter: the line's number, and a marker where a block folds (on a wrapped line's
+            // first row)
+            if seg > 0 {
+                continue;
+            }
             let number = (line + 1).to_string();
             let ng = self.ctx.fonts.layout(&number, ed.font, fs, None);
             let nx = m.gutter.max.x - m.fold_w - 4.0 - ng.size.x;
@@ -1412,6 +1788,621 @@ mod tests {
             },
             App { ed, events: Vec::new(), wanted: Vec::new(), on: true },
         )
+    }
+
+    #[test]
+    fn ctrl_space_asks_for_completions_and_one_clicked_in_their_popup_is_put_in() {
+        let mut h = harness("let x = pri");
+        h.click(Role::Code, "main.rs");
+        h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(0, 11))], None, true);
+        h.step();
+        h.shortcut(Modifiers::COMMAND, Key::Space);
+        let Some(&EditorEvent::CompletionAsked { id, at }) = h.state().events.iter().find(|e| matches!(e, EditorEvent::CompletionAsked { .. })) else { panic!("asked") };
+        assert_eq!(at, Pos::new(0, 11));
+        let items = vec![super::super::Completion { detail: "macro".into(), ..super::super::Completion::new("println") }, super::super::Completion::new("print")];
+        assert!(h.state_mut().ed.show_completions(id, items));
+        h.step();
+        assert!(h.query(Role::ToggleButton, "print").is_some() && h.query(Role::Label, "macro").is_some());
+        h.click(Role::ToggleButton, "println").step();
+        assert_eq!(h.state().ed.text(), "let x = println");
+        assert!(h.query(Role::ToggleButton, "print").is_none(), "closed");
+        // Typing goes on in the editor
+        h.type_text("!");
+        assert_eq!(h.state().ed.text(), "let x = println!");
+    }
+
+    /// Completions and signature help show by the caret while the start of its wrapped word
+    /// (or line) is scrolled out of view; with the caret out of view too, the list isn't drawn
+    /// and Enter and Tab are the editor's (2026-12-03: the popups went once the word's first
+    /// row left the view, and the list no one could see still took Enter).
+    #[test]
+    fn completions_and_signature_help_show_by_the_caret_when_its_word_starts_out_of_view() {
+        let word = "w".repeat(600);
+        // (Lines after it, so it can be scrolled to the view's top)
+        let mut h = harness(&format!("{}{word}{}", "x\n".repeat(40), "\ny".repeat(80)));
+        h.state_mut().ed.wrap = true;
+        h.click(Role::Code, "main.rs");
+        let end = Pos::new(40, word.len());
+        h.state_mut().ed.set_selections(vec![Selection::caret(end)], None, true);
+        h.steps(2);
+        let (caret_row, start_row) = (h.state().ed.row_of_pos(end), h.state().ed.row_of_pos(Pos::new(40, 0)));
+        assert!(caret_row > start_row + 1, "the word wraps over several rows");
+        let row_h = row_height(&mut h);
+        h.state_mut().ed.view.scroll.y = caret_row as f32 * row_h;
+        h.step();
+        let r = h.state_mut().ed.request_completions();
+        let label = format!("{word}s");
+        assert!(h.state_mut().ed.show_completions(r.id, vec![super::super::Completion::new(label.clone())]));
+        h.state_mut().ed.show_signature("fn wrapped(a: u8)", Some(11..16));
+        h.step();
+        assert!(h.query(Role::ToggleButton, &label).is_some(), "the list by the caret");
+        // (With the caret on the top row there's room for only one of them: the list. Signature
+        // help shows once it's closed)
+        h.state_mut().ed.close_completions();
+        h.step();
+        assert!(h.query(Role::Paragraph, "fn wrapped(a: u8)").is_some(), "signature help by the caret");
+        let r = h.state_mut().ed.request_completions();
+        assert!(h.state_mut().ed.show_completions(r.id, vec![super::super::Completion::new(label.clone())]));
+        h.step();
+        // The caret out of view too: nothing drawn, and Enter is the editor's
+        h.state_mut().ed.view.scroll.y = 0.0;
+        h.step();
+        assert!(h.query(Role::ToggleButton, &label).is_none());
+        h.press(Key::Enter);
+        assert!(h.state().ed.text().contains(&format!("{word}\n\n")), "a new line, not the completion");
+    }
+
+    /// The text scrolling under a resting pointer closes what was shown about the text that
+    /// was there, and asks again about what's there now once the pointer has rested on it
+    /// (2026-12-03: it kept describing text scrolled away, the pointer not having moved).
+    #[test]
+    fn hover_follows_the_text_scrolling_under_a_resting_pointer() {
+        let text: String = (0..200).map(|i| format!("line{i}\n")).collect();
+        let mut h = harness(&text);
+        h.click(Role::Code, "main.rs");
+        let at = point_of(&mut h, Pos::new(2, 2));
+        h.hover_at(at);
+        let delay = h.ctx().theme.tooltip_delay;
+        let wait = (delay * 60.0) as usize + 5;
+        h.steps(wait);
+        let asked = |h: &Harness<App>| h.state().events.iter().filter_map(|e| match e {
+            EditorEvent::HoverAsked { id, at } => Some((*id, *at)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let (id, place) = *asked(&h).last().expect("asked");
+        assert_eq!(place.line, 2);
+        assert!(h.state_mut().ed.show_hover(id, place, "about line 2"));
+        h.step();
+        assert!(h.state().ed.hover().is_some());
+        // Scrolled ten rows, the pointer still: what was shown goes, and the new line is asked about
+        let row_h = row_height(&mut h);
+        h.state_mut().ed.view.scroll.y += 10.0 * row_h;
+        h.step();
+        assert!(h.state().ed.hover().is_none(), "about text scrolled away");
+        h.steps(wait);
+        let (_, place) = *asked(&h).last().unwrap();
+        assert_eq!(place.line, 12, "asked again about the text under it now");
+    }
+
+    /// A completion list by a caret near the window's right edge is kept in the window, and one
+    /// whose word and caret are scrolled out of view sideways isn't drawn and takes no Enter
+    /// (2026-12-03: only up and down were checked, and the list ran past the window).
+    #[test]
+    fn a_completion_list_is_kept_in_the_window_and_takes_no_keys_scrolled_aside() {
+        let line = format!("{}wor", "a ".repeat(300));
+        let mut h = harness(&line);
+        h.set_size(vec2(800.0, 600.0));
+        h.click(Role::Code, "main.rs");
+        let end = Pos::new(0, line.len());
+        h.state_mut().ed.set_selections(vec![Selection::caret(end)], None, true);
+        h.steps(3);
+        let r = h.state_mut().ed.request_completions();
+        assert!(h.state_mut().ed.show_completions(r.id, vec![super::super::Completion::new("word")]));
+        h.step();
+        let item = h.get(Role::ToggleButton, "word").rect;
+        assert!(item.min.x >= 0.0 && item.max.x <= 800.0, "in the window: {item:?}");
+        // Scrolled back to the line's start: the word and the caret are out of view
+        h.state_mut().ed.view.scroll.x = 0.0;
+        h.step();
+        assert!(h.query(Role::ToggleButton, "word").is_none(), "not drawn");
+        h.press(Key::Enter);
+        assert_eq!(h.state().ed.text(), format!("{line}\n"), "Enter is the editor's");
+    }
+
+    /// Completions answered while the word and the caret are scrolled out of view take no
+    /// Enter in the frame the answer comes in, before the list could be drawn (2026-12-03: it
+    /// was taken as shown until the frame's drawing found it couldn't be).
+    #[test]
+    fn completions_answered_out_of_view_take_no_enter_before_they_are_drawn() {
+        let text: String = std::iter::once("pri".to_string()).chain((0..200).map(|i| format!("line{i}"))).collect::<Vec<_>>().join("\n");
+        let mut h = harness(&text);
+        h.click(Role::Code, "main.rs");
+        h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(0, 3))], None, true);
+        h.steps(2);
+        let r = h.state_mut().ed.request_completions();
+        // Scrolled away, then the answer comes
+        h.state_mut().ed.view.scroll.y = 100.0 * row_height(&mut h);
+        h.step();
+        assert!(h.state_mut().ed.show_completions(r.id, vec![super::super::Completion::new("print")]));
+        h.press(Key::Enter);
+        assert!(h.state().ed.text().starts_with("pri\n\nline0"), "a new line, not the completion: {:?}", &h.state().ed.text()[..12]);
+    }
+
+    /// In a short window the completion list is as tall as the room it has, kept in the window
+    /// with its documentation, and the chosen item is always among those drawn, so the keys
+    /// never choose one no one sees (2026-12-03: it ran off the window's bottom, and Enter took
+    /// an item out of sight).
+    #[test]
+    fn a_completion_list_fits_a_short_window_and_shows_the_one_chosen() {
+        let mut h = harness("a\nb\npa\nc\nd");
+        h.set_size(vec2(300.0, 160.0));
+        h.click(Role::Code, "main.rs");
+        h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(2, 2))], None, true);
+        h.steps(2);
+        let r = h.state_mut().ed.request_completions();
+        let items = (0..30).map(|i| super::super::Completion { documentation: "word ".repeat(200), ..super::super::Completion::new(format!("pa{i:02}")) }).collect();
+        assert!(h.state_mut().ed.show_completions(r.id, items));
+        h.step();
+        let window = Rect::from_min_size(vec2(0.0, 0.0), vec2(300.0, 160.0));
+        let inside = |r: Rect| r.min.x >= window.min.x - 0.5 && r.min.y >= window.min.y - 0.5 && r.max.x <= window.max.x + 0.5 && r.max.y <= window.max.y + 0.5;
+        for k in 0..25 {
+            let chosen = h.state().ed.completions().map(|(l, i)| l[i].label.clone()).unwrap();
+            let shown = h.query(Role::ToggleButton, &chosen).unwrap_or_else(|| panic!("{chosen} is drawn ({k} down)"));
+            assert!(inside(shown.rect) && !shown.offscreen, "{chosen} in the window: {:?}", shown.rect);
+            assert!(h.all(Role::ToggleButton).iter().all(|b| inside(b.rect) || b.offscreen), "every item drawn is in the window");
+            h.press(Key::Down);
+        }
+    }
+
+    /// A completion's long label and detail are cut off at the list's edge: nothing past it is
+    /// drawn or takes the pointer, and a screen reader still hears the whole label (2026-12-03:
+    /// a long one ran past the list, and the window, and a click there chose it).
+    #[test]
+    fn a_long_completion_is_cut_off_at_the_lists_edge() {
+        let mut h = harness("pa");
+        h.set_size(vec2(1200.0, 400.0));
+        h.click(Role::Code, "main.rs");
+        h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(0, 2))], None, true);
+        h.steps(2);
+        let label = format!("pa{}", "x".repeat(300));
+        let r = h.state_mut().ed.request_completions();
+        let item = super::super::Completion { detail: "d".repeat(300), ..super::super::Completion::new(label.clone()) };
+        assert!(h.state_mut().ed.show_completions(r.id, vec![item]));
+        let out = h.step();
+        // Nothing is drawn past the window's right edge (it's drawn only as far as the list)
+        for cmd in &out.cmds {
+            for q in &out.quads[cmd.quads.start as usize..cmd.quads.end as usize] {
+                let seen = Rect::from_min_max(vec2(q.rect[0], q.rect[1]), vec2(q.rect[2], q.rect[3])).intersect(&cmd.clip);
+                assert!(!seen.is_positive() || seen.max.x <= 1200.5, "drawn past the window: {seen:?}");
+            }
+        }
+        let node = h.get(Role::ToggleButton, &label);
+        assert_eq!(node.label, label, "the whole label for a screen reader");
+        // Past the list's width (380 at most) from where it starts, a click chooses nothing
+        let beyond = vec2(node.rect.min.x + 500.0, node.rect.center().y);
+        assert!(node.rect.contains(beyond), "the label itself reaches past the list");
+        h.click_at(beyond);
+        h.step();
+        assert_eq!(h.state().ed.text(), "pa", "nothing chosen");
+    }
+
+    /// An editor scrolled out of a scroll area round it shows no completion list, and its
+    /// list takes no Enter, though its own view still has the caret (2026-12-03: only the
+    /// editor's own view was checked, and the list came out over the page).
+    #[test]
+    fn a_completion_list_of_an_editor_scrolled_out_of_its_area_is_neither_drawn_nor_keyed() {
+        let mut h = Harness::new_state(
+            |ui, ed: &mut CodeEditor| {
+                ui.scroll_area("page", 100.0, |ui| {
+                    ui.add_space(400.0);
+                    let rect = ui.allocate(vec2(300.0, 120.0));
+                    let id = ui.make_id("editor");
+                    ui.code_editor_at(rect, id, ed);
+                });
+            },
+            {
+                let mut ed = CodeEditor::new("pri");
+                ed.label = "main.rs".into();
+                ed
+            },
+        );
+        h.set_size(vec2(600.0, 400.0));
+        h.step();
+        let id = h.get(Role::Code, "main.rs").id;
+        // (Focused as the app might, without scrolling the page to it)
+        h.ctx().request_focus(id);
+        h.state_mut().set_selections(vec![Selection::caret(Pos::new(0, 3))], None, false);
+        h.step();
+        assert!(h.get(Role::Code, "main.rs").offscreen, "the editor is out of the page's view");
+        let r = h.state_mut().request_completions();
+        assert!(h.state_mut().show_completions(r.id, vec![super::super::Completion::new("print")]));
+        h.step();
+        assert!(h.query(Role::ToggleButton, "print").is_none(), "not drawn");
+        // Nor signature help, nor hover (2026-12-03: they came out over the page)
+        h.state_mut().show_signature("fn print(a: u8)", Some(9..14));
+        let id = h.state_mut().request_hover(Pos::new(0, 1));
+        assert!(h.state_mut().show_hover(id, Pos::new(0, 1), "about pri"));
+        h.step();
+        assert!(h.query(Role::Paragraph, "fn print(a: u8)").is_none(), "no signature help");
+        assert!(h.query(Role::Label, "about pri").is_none(), "no hover");
+        h.press(Key::Enter);
+        assert_eq!(h.state().text(), "pri\n", "Enter is the editor's");
+    }
+
+    /// Signature help never covers the completion list: on the first row, where neither fits
+    /// above, the list keeps its place and signature help goes where it doesn't cover it, or
+    /// isn't shown (2026-12-03: it was drawn over the list's first item, which Enter took).
+    #[test]
+    fn signature_help_never_covers_the_completion_list() {
+        let mut h = harness("pri");
+        h.click(Role::Code, "main.rs");
+        h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(0, 3))], None, true);
+        h.steps(2);
+        let r = h.state_mut().ed.request_completions();
+        assert!(h.state_mut().ed.show_completions(r.id, vec![super::super::Completion::new("print"), super::super::Completion::new("println")]));
+        h.state_mut().ed.show_signature("fn print(a: u8)", Some(9..14));
+        h.step();
+        let items: Vec<Rect> = h.all(Role::ToggleButton).iter().map(|n| n.rect).collect();
+        assert_eq!(items.len(), 2, "the list is shown");
+        if let Some(sig) = h.query(Role::Paragraph, "fn print(a: u8)") {
+            for item in &items {
+                assert!(!sig.rect.intersect(item).is_positive(), "signature {:?} over an item {item:?}", sig.rect);
+            }
+        }
+    }
+
+    /// Hover never covers the completion list: it goes where it doesn't, or isn't shown while
+    /// the list is (2026-12-03: it opened under the same row, over the list's items, taking
+    /// their clicks).
+    #[test]
+    fn hover_never_covers_the_completion_list() {
+        let mut h = harness("pri");
+        h.click(Role::Code, "main.rs");
+        h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(0, 3))], None, true);
+        h.steps(2);
+        let r = h.state_mut().ed.request_completions();
+        assert!(h.state_mut().ed.show_completions(r.id, vec![super::super::Completion::new("print"), super::super::Completion::new("println")]));
+        let id = h.state_mut().ed.request_hover(Pos::new(0, 1));
+        assert!(h.state_mut().ed.show_hover(id, Pos::new(0, 1), "about pri"));
+        h.step();
+        let items: Vec<Rect> = h.all(Role::ToggleButton).iter().map(|n| n.rect).collect();
+        assert_eq!(items.len(), 2, "the list is shown");
+        if let Some(hover) = h.query(Role::Label, "about pri") {
+            for item in &items {
+                assert!(!hover.rect.intersect(item).is_positive(), "hover {:?} over an item {item:?}", hover.rect);
+            }
+        }
+    }
+
+    /// Hover never covers signature help: on the top row both go below it, and hover goes
+    /// where signature help isn't, or isn't shown (2026-12-03: it kept off the list only).
+    #[test]
+    fn hover_never_covers_signature_help() {
+        let mut h = harness("f(pri");
+        h.click(Role::Code, "main.rs");
+        h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(0, 5))], None, true);
+        h.steps(2);
+        h.state_mut().ed.show_signature("fn f(a: u8)", Some(5..10));
+        let id = h.state_mut().ed.request_hover(Pos::new(0, 3));
+        assert!(h.state_mut().ed.show_hover(id, Pos::new(0, 3), "about pri"));
+        h.step();
+        let sig = h.query(Role::Paragraph, "fn f(a: u8)").expect("signature help shown").rect;
+        if let Some(hover) = h.query(Role::Label, "about pri") {
+            assert!(!hover.rect.intersect(&sig).is_positive(), "hover {:?} over signature help {sig:?}", hover.rect);
+        }
+    }
+
+    /// Focus leaving the editor, or the editor drawn disabled, closes its completion list and
+    /// drops a request waiting, so an answer coming after opens nothing; a click on its own
+    /// list still chooses (2026-12-03: the list stayed over the field focus went to).
+    #[test]
+    fn completions_close_when_focus_leaves_the_editor() {
+        let mut h = Harness::new_state(
+            |ui, a: &mut (CodeEditor, String, bool)| {
+                ui.add_enabled(a.2, |ui| {
+                    let rect = ui.allocate(vec2(300.0, 120.0));
+                    let id = ui.make_id("editor");
+                    ui.code_editor_at(rect, id, &mut a.0);
+                });
+                ui.text_edit(&mut a.1, "Other");
+            },
+            {
+                let mut ed = CodeEditor::new("pri");
+                ed.label = "main.rs".into();
+                (ed, String::new(), true)
+            },
+        );
+        h.click(Role::Code, "main.rs");
+        h.state_mut().0.set_selections(vec![Selection::caret(Pos::new(0, 3))], None, true);
+        h.step();
+        let show = |h: &mut Harness<(CodeEditor, String, bool)>| {
+            let r = h.state_mut().0.request_completions();
+            assert!(h.state_mut().0.show_completions(r.id, vec![super::super::Completion::new("print")]));
+            h.step();
+            assert!(h.query(Role::ToggleButton, "print").is_some(), "shown");
+        };
+        // A click on its own list still chooses
+        show(&mut h);
+        h.click(Role::ToggleButton, "print");
+        assert_eq!(h.state().0.text(), "print");
+        h.state_mut().0.set_selections(vec![Selection::caret(Pos::new(0, 5))], None, true);
+        // Focus going to another field: signature help goes too (2026-12-03: it stayed)
+        show(&mut h);
+        h.state_mut().0.show_signature("fn print(a: u8)", Some(9..14));
+        h.click(Role::TextInput, "Other");
+        assert!(h.query(Role::ToggleButton, "print").is_none(), "closed");
+        assert!(h.state().0.completions().is_none());
+        assert!(h.state().0.signature().is_none(), "signature help closed");
+        // A request waiting as focus leaves: its answer opens nothing
+        h.click(Role::Code, "main.rs");
+        h.state_mut().0.set_selections(vec![Selection::caret(Pos::new(0, 5))], None, true);
+        h.step();
+        let r = h.state_mut().0.request_completions();
+        h.click(Role::TextInput, "Other");
+        assert!(!h.state_mut().0.show_completions(r.id, vec![super::super::Completion::new("print")]));
+        // Drawn disabled
+        h.click(Role::Code, "main.rs");
+        h.state_mut().0.set_selections(vec![Selection::caret(Pos::new(0, 5))], None, true);
+        h.step();
+        show(&mut h);
+        h.state_mut().2 = false;
+        h.step();
+        assert!(h.query(Role::ToggleButton, "print").is_none(), "closed when disabled");
+    }
+
+    /// Hover and signature help by a caret near a narrow, short window's right edge are kept in
+    /// the window across, no wider than it, and long ones scroll in the room there is rather
+    /// than running past it (2026-12-03: they ran past its right edge and bottom).
+    #[test]
+    fn hover_and_signature_help_stay_in_a_small_window() {
+        let line = format!("{}xy", "a ".repeat(20));
+        let mut h = harness(&format!("{line}\n{}", "b\n".repeat(3)));
+        h.set_size(vec2(320.0, 150.0));
+        h.click(Role::Code, "main.rs");
+        let at = Pos::new(0, line.len());
+        h.state_mut().ed.set_selections(vec![Selection::caret(at)], None, true);
+        h.steps(2);
+        let window = Rect::from_min_size(vec2(0.0, 0.0), vec2(320.0, 150.0));
+        let inside = |r: Rect| r.min.x >= -0.5 && r.max.x <= window.max.x + 0.5 && r.min.y >= -0.5 && r.max.y <= window.max.y + 0.5;
+        let long = "word ".repeat(120);
+        h.state_mut().ed.show_signature(format!("fn f({long})"), None);
+        h.step();
+        let sig = h.all(Role::Paragraph).into_iter().find(|n| n.label.starts_with("fn f(")).expect("signature help shown");
+        assert!(sig.rect.min.x >= -0.5 && sig.rect.max.x <= window.max.x + 0.5, "across: {:?}", sig.rect);
+        h.state_mut().ed.close_signature();
+        // (The pointer resting on the text, as hover needs)
+        let code = h.get(Role::Code, "main.rs").rect;
+        h.hover_at(vec2(code.max.x - 40.0, code.min.y + 8.0));
+        h.steps(2);
+        let id = h.state_mut().ed.request_hover(Pos::new(0, line.len() - 1));
+        assert!(h.state_mut().ed.show_hover(id, Pos::new(0, line.len() - 1), long.clone()));
+        h.step();
+        let hover = h.get(Role::Label, &long);
+        assert!(hover.rect.min.x >= -0.5 && hover.rect.max.x <= window.max.x + 0.5, "across: {:?}", hover.rect);
+        // Taller than the room: in a scroll area that is in the window
+        let views: Vec<Rect> = h.all(Role::ScrollView).into_iter().map(|n| n.rect).filter(|r| r.intersect(&hover.rect).is_positive()).collect();
+        assert!(inside(hover.rect) || views.iter().any(|v| inside(*v)), "down: {:?} in {views:?}", hover.rect);
+    }
+
+    #[test]
+    fn the_pointer_resting_on_the_text_asks_once_for_a_description_shown_until_a_key() {
+        let mut h = harness("fn main() {}");
+        h.click(Role::Code, "main.rs");
+        let at = point_of(&mut h, Pos::new(0, 4));
+        h.hover_at(at);
+        let delay = h.ctx().theme.tooltip_delay;
+        h.steps((delay * 60.0) as usize + 5);
+        let asked: Vec<_> = h.state().events.iter().filter(|e| matches!(e, EditorEvent::HoverAsked { .. })).cloned().collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let EditorEvent::HoverAsked { id, at: place } = asked[0] else { unreachable!() };
+        assert_eq!(place.line, 0);
+        assert!(h.state_mut().ed.show_hover(id, place, "fn main()"));
+        h.step();
+        assert!(h.query(Role::Label, "fn main()").is_some());
+        assert_eq!(h.get(Role::Code, "main.rs").description.as_deref(), Some("fn main()"));
+        h.press(Key::End);
+        assert!(h.query(Role::Label, "fn main()").is_none(), "closed by a key");
+        // Signature help above the line, closed with Escape
+        h.state_mut().ed.show_signature("fn open(path: &str)", Some(8..18));
+        h.step();
+        assert_eq!(h.get(Role::Code, "main.rs").description.as_deref(), Some("fn open(path: &str)"));
+        h.press(Key::Escape);
+        assert!(h.state().ed.signature().is_none());
+    }
+
+    /// An editor 300 points wide wrapping its lines.
+    fn wrapped<'a>(text: &str) -> Harness<'a, CodeEditor> {
+        let mut ed = CodeEditor::new(text);
+        ed.label = "main.rs".into();
+        ed.wrap = true;
+        let mut h = Harness::new_state(
+            |ui, ed: &mut CodeEditor| {
+                let rect = ui.allocate(vec2(300.0, 200.0));
+                let id = ui.make_id("editor");
+                ui.code_editor_at(rect, id, ed);
+            },
+            ed,
+        );
+        h.step();
+        h
+    }
+
+    /// A tab wider than a wrapped row is drawn only as wide as the row: the caret after a tab
+    /// at a row's start, alone, or at its end is never further across than the caret at the end
+    /// of a full row, and a click there finds the place after it (2026-12-03: a tab took its
+    /// whole width, and with wrapping nothing scrolls across to the caret past the edge).
+    #[test]
+    fn a_tab_wider_than_a_wrapped_row_keeps_the_caret_in_view() {
+        let caret_after = |text: &str, at: usize, tab: usize| {
+            let mut h = wrapped(text);
+            h.state_mut().tab_width = tab;
+            h.click(Role::Code, "main.rs");
+            h.state_mut().set_selections(vec![Selection::caret(Pos::new(0, at))], None, true);
+            let caret = h.step().ime.expect("the caret's place").rect;
+            (h, caret)
+        };
+        let (h, _) = caret_after("x", 1, 4);
+        let cols = h.state().wrapping.as_ref().unwrap().cols;
+        let full = "M".repeat(cols);
+        let (_, edge) = caret_after(&full, cols, 4);
+        for (text, at) in [("\t", 1), ("\tab\t", 4), ("ab\t", 3)] {
+            let (mut h, caret) = caret_after(text, at, 64);
+            assert!(caret.max.x <= edge.max.x + 0.5, "{text:?}: caret at {caret:?}, a full row's end at {edge:?}");
+            assert_eq!(h.state().view.scroll.x, 0.0, "nothing scrolls across");
+            // A click by the caret finds the place after the tab
+            h.click_at(vec2(caret.min.x + 0.5, caret.center().y));
+            assert_eq!(h.state().primary_selection().head, Pos::new(0, at), "{text:?}");
+        }
+    }
+
+    /// The frame wrapping is turned on draws and takes clicks with the tab width it wraps with
+    /// (2026-12-03: its drawing and clicks counted tabs as before, for one frame, and a click
+    /// then found the wrong place).
+    #[test]
+    fn the_frame_wrapping_starts_takes_clicks_as_it_draws() {
+        // Where the place after a wide tab is, wrapped
+        let mut h = wrapped("\t");
+        h.state_mut().tab_width = 64;
+        h.click(Role::Code, "main.rs");
+        h.state_mut().set_selections(vec![Selection::caret(Pos::new(0, 1))], None, true);
+        let after_tab = h.step().ime.expect("the caret's place").rect;
+        // Not wrapped, then wrapped in the frame a click comes in
+        let mut h = wrapped("\t");
+        h.state_mut().tab_width = 64;
+        h.state_mut().wrap = false;
+        h.click(Role::Code, "main.rs");
+        h.step();
+        // (Just short of the end of the tab, where the caret after it goes)
+        let at = vec2(after_tab.min.x - 3.0, after_tab.center().y);
+        h.hover_at(at);
+        h.state_mut().wrap = true;
+        // (The press in the very frame wrapping starts)
+        h.run(crate::input::UiInput { pointer: Some(at), primary: crate::input::ButtonState { down: true, pressed: true, released: false }, ..Default::default() });
+        h.run(crate::input::UiInput { pointer: Some(at), primary: crate::input::ButtonState { down: false, pressed: false, released: true }, ..Default::default() });
+        assert_eq!(h.state().primary_selection().head, Pos::new(0, 1));
+    }
+
+    /// A diagnostic of no length where a wrapped line breaks is drawn on the row a caret there
+    /// is on, once (2026-12-03: the row before passed it over as at its end, the row after as at
+    /// its start, and it wasn't drawn at all). One across the break is drawn on both rows.
+    #[test]
+    fn a_diagnostic_of_no_length_at_a_wrap_is_drawn_on_the_row_it_starts() {
+        use super::super::{Count, Diagnostic, Severity, take_count};
+        let mut h = wrapped(WORDS);
+        let b = h.state().wrapping.as_ref().unwrap().starts(0)[0];
+        let at = Pos::new(0, b);
+        let diag = |from: Pos, to: Pos| Diagnostic { from, to, severity: Severity::Error, message: "here".into() };
+        h.state_mut().set_diagnostics(vec![diag(at, at)]);
+        take_count(Count::Squiggles);
+        h.step();
+        assert_eq!(take_count(Count::Squiggles), 1, "drawn once");
+        h.state_mut().set_diagnostics(vec![diag(Pos::new(0, b - 2), Pos::new(0, b + 2))]);
+        take_count(Count::Squiggles);
+        h.step();
+        assert_eq!(take_count(Count::Squiggles), 2, "across the break: on both rows");
+    }
+
+    /// Wrapped, letters wider than the column `M` sets are placed column by column as wrapping
+    /// counts them: a row that fits the columns fits the view, its caret in view and a click
+    /// finding each place (2026-12-03: drawn at their own widths, a row of wide letters ran past
+    /// the view, and with wrapping nothing scrolls across).
+    #[test]
+    fn wrapped_rows_of_wide_letters_stay_in_view() {
+        let caret_after = |text: &str, at: usize| {
+            let mut h = wrapped(text);
+            h.click(Role::Code, "main.rs");
+            h.state_mut().set_selections(vec![Selection::caret(Pos::new(0, at))], None, true);
+            let caret = h.step().ime.expect("the caret's place").rect;
+            (h, caret)
+        };
+        let (h, _) = caret_after("x", 1);
+        let cols = h.state().wrapping.as_ref().unwrap().cols;
+        let full = "M".repeat(cols);
+        let (_, edge) = caret_after(&full, cols);
+        let wide = "\u{428}".repeat(cols);
+        let (mut h, caret) = caret_after(&wide, wide.len());
+        assert!(h.state().wrapping.as_ref().unwrap().starts(0).is_empty(), "one row");
+        assert!(caret.max.x <= edge.max.x + 0.5, "caret at {caret:?}, a full row's end at {edge:?}");
+        // A click on a letter's left half finds the place before it
+        let before_last = wide.len() - 2;
+        h.state_mut().set_selections(vec![Selection::caret(Pos::new(0, before_last))], None, true);
+        let at = h.step().ime.unwrap().rect;
+        h.click_at(vec2(at.min.x + 2.0, at.center().y));
+        assert_eq!(h.state().primary_selection().head, Pos::new(0, before_last));
+    }
+
+    const WORDS: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma";
+
+    #[test]
+    fn a_wrapped_line_takes_a_row_for_each_part_and_never_scrolls_across() {
+        let mut h = wrapped(&format!("{WORDS}\nshort"));
+        let rows = h.state().row_count();
+        assert!(rows > 3, "{rows} rows");
+        let starts = h.state().wrapping.as_ref().unwrap().starts(0).to_vec();
+        assert_eq!(starts, super::super::wrap_breaks(WORDS, 4, h.state().wrapping.as_ref().unwrap().cols));
+        // Each row after the first starts with a word
+        assert!(starts.iter().all(|&b| WORDS.as_bytes()[b - 1] == b' ' && WORDS.as_bytes()[b] != b' '));
+        assert_eq!(h.state().row_line(rows - 1), (1, 0));
+        // The caret at the line's end is on its last row, and nothing scrolls across to it
+        h.state_mut().set_selections(vec![Selection::caret(Pos::new(0, WORDS.len()))], None, true);
+        h.steps(2);
+        assert_eq!(h.state().view.scroll.x, 0.0);
+        assert_eq!(h.state().row_of_pos(Pos::new(0, WORDS.len())), rows - 2);
+        // Typed into, it breaks again; unwrapped, a line is a row
+        h.state_mut().apply_edit(vec![Change::insert(Pos::new(1, 5), format!(" {WORDS}"))], Vec::new(), 0.0);
+        h.step();
+        assert!(h.state().row_count() > rows + 2);
+        h.state_mut().wrap = false;
+        h.step();
+        assert_eq!(h.state().row_count(), 2);
+    }
+
+    #[test]
+    fn up_and_down_move_by_rows_keeping_the_column_in_the_row_and_a_click_finds_its_row() {
+        let mut h = wrapped(WORDS);
+        let starts = h.state().wrapping.as_ref().unwrap().starts(0).to_vec();
+        h.click(Role::Code, "main.rs");
+        h.state_mut().set_selections(vec![Selection::caret(Pos::new(0, 2))], None, true);
+        h.step();
+        h.press(Key::Down);
+        assert_eq!(h.state().primary_selection().head, Pos::new(0, starts[0] + 2), "two columns into the second row");
+        h.press(Key::Down);
+        assert_eq!(h.state().primary_selection().head, Pos::new(0, starts[1] + 2));
+        h.press(Key::Up).press(Key::Up);
+        assert_eq!(h.state().primary_selection().head, Pos::new(0, 2));
+        // A click at the start of the second row
+        let n = h.get(Role::Code, "main.rs");
+        let fs = h.ctx().theme.text_size;
+        let row_h = ((h.ctx().fonts.line_height(FontId::DEFAULT, fs) * h.ctx().pixels_per_point()).round() / h.ctx().pixels_per_point()).max(1.0);
+        let char_w = h.ctx().fonts.measure("M", FontId::DEFAULT, fs).x;
+        let text_x = n.rect.min.x + 2.0 * char_w + (row_h * 0.8).round() + 12.0 + 6.0;
+        h.click_at(vec2(text_x + 1.0, n.rect.min.y + row_h * 1.5));
+        assert_eq!(h.state().primary_selection().head, Pos::new(0, starts[0]));
+        // Past the end of the first row, the caret is at its end, on it: where the second row
+        // starts, on the first (2026-12-03: it was before the row's last character)
+        h.click_at(vec2(n.rect.max.x - 20.0, n.rect.min.y + row_h * 0.5));
+        let s = h.state().primary_selection();
+        assert_eq!((s.head, s.up), (Pos::new(0, starts[0]), true));
+        assert_eq!(h.state().head_row(&s), 0);
+        // A drag from the first row's start to past its end selects all of it
+        let start = vec2(text_x + 1.0, n.rect.min.y + row_h * 0.5);
+        h.drag_at(start, vec2(n.rect.max.x - 20.0, n.rect.min.y + row_h * 0.5), 8);
+        let s = h.state().primary_selection();
+        assert_eq!((s.from(), s.to()), (Pos::new(0, 0), Pos::new(0, starts[0])), "the row's last character selected");
+        // Down from the row's end goes to the next row
+        h.click_at(vec2(n.rect.max.x - 20.0, n.rect.min.y + row_h * 0.5));
+        h.press(Key::Down);
+        let s = h.state().primary_selection();
+        assert_eq!(h.state().head_row(&s), 1, "{s:?}");
+        // A column drag (Alt+Shift) along the first row to past its end selects that row
+        // only, to its end (2026-12-03: the end read as the second row's start, and both rows
+        // were selected)
+        h.click_at(start);
+        h.hold(Modifiers { alt: true, shift: true, ..Default::default() });
+        h.drag_at(start, vec2(n.rect.max.x - 20.0, n.rect.min.y + row_h * 0.5), 8);
+        h.hold(Modifiers::NONE);
+        let sels = h.state().selections().to_vec();
+        assert_eq!(sels.iter().map(|s| (s.from(), s.to())).collect::<Vec<_>>(), vec![(Pos::new(0, 0), Pos::new(0, starts[0]))], "{sels:?}");
     }
 
     /// Focused; a click on a field drawn after it, then a screen reader focusing it again,
@@ -2130,6 +3121,19 @@ mod tests {
         assert_eq!(h.state().ed.folds().len(), 2);
         h.shortcut(Modifiers::COMMAND, Key::K).shortcut(Modifiers::COMMAND, Key::J);
         assert!(h.state().ed.folds().is_empty());
+        // A press, or focus leaving and coming back, ends a chord begun: Ctrl+0 after is a key of
+        // its own (2026-12-03: it folded everything)
+        h.shortcut(Modifiers::COMMAND, Key::K);
+        h.click_at(vec2(text_x + 1.0, n.rect.min.y + row_h * 0.5));
+        h.shortcut(Modifiers::COMMAND, Key::Num0);
+        assert!(h.state().ed.folds().is_empty(), "after a press");
+        h.shortcut(Modifiers::COMMAND, Key::K);
+        h.ctx().surrender_focus(n.id);
+        h.step();
+        h.ctx().request_focus(n.id);
+        h.step();
+        h.shortcut(Modifiers::COMMAND, Key::Num0);
+        assert!(h.state().ed.folds().is_empty(), "after focus left and came back");
     }
 
     #[test]
@@ -2264,7 +3268,7 @@ mod tests {
 
     /// `line` as drawn scrolled `from_x` across, in the default font at 14 points.
     fn view_at<'a>(fonts: &mut Fonts, line: &'a str, tab: usize, char_w: f32, from_x: f32) -> LineView<'a> {
-        let look = Look { font: FontId::DEFAULT, size: 14.0, char_w, tab };
+        let look = Look { font: FontId::DEFAULT, size: 14.0, char_w, tab, grid: false };
         LineView::new(fonts, line, column_index(&mut BTreeMap::new(), 0, line, tab), look, from_x)
     }
 
@@ -2678,5 +3682,34 @@ mod tests {
             h.step();
         }
         assert_eq!(h.state().ed.selections(), &[Selection::caret(Pos::new(0, 11))], "a caret, not the word");
+    }
+
+    /// Every row of a long wrapped line of clusters of many bytes (families, stacked marks,
+    /// flags) is mapped and laid out, as is the part of one scrolled across to (2026-12-03:
+    /// the bytes mapped ended before the row, and most rows were drawn blank).
+    #[test]
+    fn rows_of_clusters_of_many_bytes_are_laid_out() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let marks = format!("e{}", "\u{301}".repeat(24));
+        for unit in [family.to_string(), marks, "\u{1F1FA}\u{1F1F8}".to_string()] {
+            let line = unit.repeat(2000);
+            let lines = vec![line.clone()];
+            let mut h = harness("x");
+            let fs = h.ctx().theme.text_size;
+            let char_w = h.ctx().fonts.measure("M", FontId::DEFAULT, fs).x;
+            let look = Look { font: FontId::DEFAULT, size: fs, char_w, tab: 4, grid: true };
+            let starts = super::super::wrap_breaks(&line, 4, 80);
+            let mut columns = BTreeMap::new();
+            for (k, &start) in starts.iter().enumerate() {
+                let end = starts.get(k + 1).copied().unwrap_or(line.len());
+                let (lv, _) = row_view(&mut h.ctx().fonts, &mut columns, &lines, true, 0, start, look, 0.0);
+                assert!(lv.bytes[lv.first] <= start && lv.bytes[lv.last] >= end, "{} bytes a cluster: row {k} ({start}..{end}) not laid out", unit.len());
+            }
+            // Scrolled across, not wrapped: the part at the view's left edge
+            let at = starts[starts.len() / 2];
+            let col = text::column_of(&line, at, 4);
+            let (lv, _) = row_view(&mut h.ctx().fonts, &mut columns, &lines, false, 0, 0, look, col as f32 * char_w);
+            assert!(lv.bytes[lv.first] <= at && lv.bytes[lv.last] > at, "{} bytes a cluster: scrolled to {at}", unit.len());
+        }
     }
 }

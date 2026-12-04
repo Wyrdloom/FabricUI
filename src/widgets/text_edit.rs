@@ -860,8 +860,11 @@ impl Ui<'_> {
             let (from, to) = spoken_part(text, st.cursor);
             match a {
                 AccessAction::SetValue(v) => {
-                    // Setting it replaces the text, or the part given
-                    let v = if multiline { v } else { v.replace(['\n', '\r'], " ") };
+                    // Setting it replaces the text, or the part given, as typed text is taken (its
+                    // line breaks as the field keeps them, 2026-12-03: a CR stayed), and ends
+                    // what an input method composed
+                    let v = as_typed(&v, multiline);
+                    st.preedit = None;
                     // (The same text is no edit: no undo step, the redo steps kept)
                     if text[from..to] != v {
                         let at = st.cursor;
@@ -880,6 +883,8 @@ impl Ui<'_> {
                     // Never inside a cluster (between a letter and its accent), so an edit
                     // after takes the cluster whole
                     let byte = |c: usize| snap(text, text[from..to].char_indices().nth(c).map_or(to, |(b, _)| from + b));
+                    // (Moving the caret ends what an input method composed, 2026-12-03: it stayed)
+                    st.preedit = None;
                     st.anchor = byte(a);
                     st.cursor = byte(b);
                     st.goal_x = None;
@@ -1193,11 +1198,87 @@ impl Ui<'_> {
         self.text_edit_impl(text, hint, false, 1)
     }
 
+    /// A one-line field for a secret (a password or token): what's typed or pasted is added at
+    /// its end and Backspace takes the last character off (Ctrl+Backspace all of it), and it's
+    /// drawn as a dot a character, so it can't be read over a shoulder or copied out. `hint`
+    /// shows while it's empty and names it for screen readers, which aren't given its value.
+    pub fn secret_edit(&mut self, text: &mut String, hint: &str) -> Response {
+        let theme = self.theme().clone();
+        let rect = self.allocate(vec2(f32::INFINITY, theme.row_height));
+        let id = self.next_id();
+        let mut r = self.interact(rect, id, Sense::FOCUS);
+        if r.has_focus && r.enabled {
+            let ours = |e: &InputEvent| matches!(e, InputEvent::Text(_) | InputEvent::Paste(_) | InputEvent::Key(Key::Backspace));
+            while let Some(event) = self.take_event(ours) {
+                match event {
+                    // (One line: line breaks a paste brings are left out)
+                    InputEvent::Text(t) | InputEvent::Paste(t) => text.extend(t.chars().filter(|c| !c.is_control())),
+                    InputEvent::Key(Key::Backspace) if self.ctx.input.modifiers.command => text.clear(),
+                    _ => {
+                        text.pop();
+                    }
+                }
+                r.changed = true;
+            }
+        }
+        let v = if r.has_focus { theme.field_border_focused } else { theme.separator };
+        self.paint_rect(rect, if r.hovered { theme.field_bg_hovered } else { theme.field_bg }, theme.radius);
+        self.paint_stroke(rect, v, theme.radius, 1.0);
+        let pad = theme.button_padding.x.min(6.0);
+        let shown = "•".repeat(text.chars().count());
+        let (label, color) = if shown.is_empty() { (hint.to_string(), theme.weak_text) } else { (shown, theme.text) };
+        let g = self.layout_text(&label, theme.text_size, None);
+        let saved = self.clip;
+        self.clip = self.clip.intersect(&rect.expand(-2.0));
+        let at = vec2(rect.min.x + pad, rect.center().y - g.size.y * 0.5);
+        self.paint_galley(at, &g, color);
+        if r.has_focus {
+            let x = if text.is_empty() { at.x } else { at.x + g.size.x + 1.0 };
+            self.paint_rect(Rect::from_min_size(vec2(x, at.y), vec2(1.5, g.size.y)), theme.text, 0.0);
+        }
+        self.clip = saved;
+        if r.hovered && r.enabled {
+            self.set_cursor_icon(CursorIcon::Text);
+        }
+        self.access(&r, Role::TextInput, hint);
+        r
+    }
+
     /// A text field `rows` lines tall that wraps and accepts Enter. Home and End go to the
     /// row's ends (with Ctrl, the text's), Up and Down move by rows, Page Up and Page Down by
     /// `rows`.
     pub fn text_edit_multiline(&mut self, text: &mut String, hint: &str, rows: usize) -> Response {
         self.text_edit_impl(text, hint, true, rows)
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use crate::input::{InputEvent, Key, UiInput};
+    use crate::{Context, Rect, vec2};
+
+    fn frame(ctx: &mut Context, events: Vec<InputEvent>, text: &mut String) -> crate::ui::Response {
+        ctx.begin_frame(UiInput { events, ..Default::default() });
+        let r;
+        {
+            let mut ui = ctx.ui(Rect::from_min_size(vec2(0.0, 0.0), vec2(300.0, 100.0)), "t");
+            r = ui.secret_edit(text, "Token");
+        }
+        ctx.end_frame();
+        r
+    }
+
+    #[test]
+    fn a_secret_takes_what_is_typed_and_pasted_and_backspace_at_its_end() {
+        let mut ctx = Context::new();
+        let mut text = String::new();
+        let r = frame(&mut ctx, Vec::new(), &mut text);
+        ctx.request_focus(r.id);
+        frame(&mut ctx, vec![InputEvent::Text(String::from("ab")), InputEvent::Paste(String::from("c\nd"))], &mut text);
+        assert_eq!(text, "abcd");
+        let r = frame(&mut ctx, vec![InputEvent::Key(Key::Backspace)], &mut text);
+        assert_eq!(text, "abc");
+        assert!(r.changed);
     }
 }
 
@@ -2562,5 +2643,31 @@ mod tests {
         let asked = (0..20).filter(|_| h.step().needs_repaint).count();
         h.release_at(pad);
         assert_eq!(asked, 0);
+    }
+
+    /// A screen reader setting a field's text gives its line breaks as the field keeps them,
+    /// and setting the text or the selection ends what an input method composed (2026-12-03:
+    /// a CR stayed, and the composition stayed drawn over the text).
+    #[test]
+    fn a_screen_readers_edits_are_taken_as_typed_and_end_a_composition() {
+        use crate::harness::Harness;
+        let mut h = Harness::new_state(
+            |ui, s: &mut String| {
+                ui.text_edit_multiline(s, "Notes", 4);
+            },
+            String::from("ab"),
+        );
+        let compose = |h: &mut Harness<'_, String>| {
+            h.click(Role::MultilineTextInput, "Notes");
+            h.events(vec![InputEvent::Ime(Ime::Preedit { text: "ni".into(), cursor: Some((2, 2)) })], Modifiers::NONE);
+            assert!(h.get(Role::MultilineTextInput, "Notes").text_rows.is_empty(), "composing");
+        };
+        compose(&mut h);
+        h.request(Role::MultilineTextInput, "Notes", AccessAction::SetValue("a\r\nb\rc".into()));
+        assert_eq!(h.state(), "a\nb\nc");
+        assert!(!h.get(Role::MultilineTextInput, "Notes").text_rows.is_empty(), "no longer composing");
+        compose(&mut h);
+        h.request(Role::MultilineTextInput, "Notes", AccessAction::SetTextSelection(0, 1));
+        assert!(!h.get(Role::MultilineTextInput, "Notes").text_rows.is_empty(), "no longer composing");
     }
 }

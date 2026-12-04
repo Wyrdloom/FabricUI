@@ -34,6 +34,20 @@ pub enum Category {
 impl Category {
     /// Every category, in the order Task Proxy shows them.
     pub const ALL: [Category; 8] = [Category::Classic, Category::Colors, Category::Organic, Category::Electric, Category::Earth, Category::Sky, Category::Space, Category::Ocean];
+
+    /// Its name, as a picker shows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Classic => "Classic",
+            Category::Colors => "Colors",
+            Category::Organic => "Organic",
+            Category::Electric => "Electric",
+            Category::Earth => "Earth",
+            Category::Sky => "Sky",
+            Category::Space => "Space",
+            Category::Ocean => "Ocean",
+        }
+    }
 }
 
 /// One of Task Proxy's themes, as data: `theme()` makes the `Theme`.
@@ -80,6 +94,12 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_category_has_its_name() {
+        let names: Vec<&str> = Category::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(names, ["Classic", "Colors", "Organic", "Electric", "Earth", "Sky", "Space", "Ocean"]);
+    }
     use crate::look::{HeadingStyle, SegmentLook};
     use crate::theme::tests::unreadable;
     use std::collections::HashSet;

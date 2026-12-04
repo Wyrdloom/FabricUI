@@ -53,6 +53,9 @@ pub struct TableSort {
 }
 
 /// The cell being drawn, as the cell closure gets it.
+/// What `Ui::table_with_detail` draws under one row: the row, and what draws there.
+pub type RowDetail<'d> = (usize, &'d mut dyn FnMut(&mut Ui));
+
 #[derive(Copy, Clone, Debug)]
 pub struct TableCell {
     pub row: usize,
@@ -227,7 +230,16 @@ impl Ui<'_> {
     /// or a row measured again coming out another height. A change only to cells out of sight
     /// sideways can't be seen until then: an app that changes rows in place says so with
     /// `ListOptions::version`.
-    pub fn table(&mut self, id_source: impl Hash, options: ListOptions, columns: &[Column], sort: &mut Option<TableSort>, selection: &mut Selection, mut cell: impl FnMut(&mut Ui, &TableCell)) -> TableResponse {
+    pub fn table(&mut self, id_source: impl Hash, options: ListOptions, columns: &[Column], sort: &mut Option<TableSort>, selection: &mut Selection, cell: impl FnMut(&mut Ui, &TableCell)) -> TableResponse {
+        self.table_with_detail(id_source, options, columns, sort, selection, cell, None)
+    }
+
+    /// `table`, with `detail` drawn across the rows' width under row `detail.0` (more about the
+    /// row chosen, say), scrolled with the rows and as tall as what's drawn in it: the rows are
+    /// measured (`ListOptions::measured`) while there's one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn table_with_detail(&mut self, id_source: impl Hash, options: ListOptions, columns: &[Column], sort: &mut Option<TableSort>, selection: &mut Selection, mut cell: impl FnMut(&mut Ui, &TableCell), mut detail: Option<RowDetail<'_>>) -> TableResponse {
+        let options = if detail.is_some() { ListOptions { measured: true, ..options } } else { options };
         let theme = self.theme().clone();
         let id = self.make_id(("table", id_source));
         let start = self.cursor();
@@ -607,6 +619,21 @@ impl Ui<'_> {
                     // (A measured row is as tall as its tallest cell)
                     bottom = bottom.max(top.y + m.height());
                 }
+                // The detail under its row, across the rows' width
+                if let Some((at, draw)) = detail.as_mut()
+                    && *at == row.index
+                {
+                    let area = Rect::from_min_max(vec2(row.rect.min.x + 6.0, bottom + 4.0), vec2(rows_right - 4.0, bottom + 1e5));
+                    let detail_id = ui.id.with("detail");
+                    let used = {
+                        let mut child = ui.child_ui(area, Direction::Vertical);
+                        child.clip = child.clip.intersect(&Rect::from_min_max(vec2(row.rect.min.x, child.clip.min.y), vec2(rows_right, child.clip.max.y)));
+                        child.id = detail_id;
+                        draw(&mut child);
+                        child.used_rect()
+                    };
+                    bottom = bottom.max(used.max.y + 4.0);
+                }
                 ui.reserve(Rect::from_min_max(top, vec2(top.x + 1.0, bottom)));
             })
         });
@@ -955,6 +982,34 @@ mod tests {
         let bar = h.get(Role::ScrollBar, "Scroll sideways").rect;
         right_drag(&mut h, vec2(bar.min.x + 2.0, bar.center().y), vec2(bar.min.x + 60.0, bar.center().y));
         assert_eq!(h.get(Role::ScrollBar, "Scroll sideways").numeric.unwrap().value, before, "nor does it scroll");
+    }
+
+    #[test]
+    fn a_detail_shows_under_its_row_and_pushes_the_rows_after_it_down() {
+        use crate::harness::Harness;
+        let columns = [Column::new("name", "Name", 120.0)];
+        let draw = |ui: &mut Ui, detail: bool| {
+            let mut sort = None;
+            let mut selection = Selection::default();
+            let mut more = |ui: &mut Ui| {
+                ui.label("More about b");
+                ui.label("And another line");
+            };
+            ui.table_with_detail("t", ListOptions::new("Things", 3), &columns, &mut sort, &mut selection, |ui, c| {
+                ui.label(["a", "b", "c"][c.row]);
+            }, detail.then_some((1usize, &mut more as &mut dyn FnMut(&mut Ui))));
+        };
+        let mut plain = Harness::new(|ui| draw(ui, false));
+        plain.steps(2);
+        let c_before = plain.get(Role::Label, "c").rect;
+        assert!(plain.query(Role::Label, "More about b").is_none());
+        let mut with = Harness::new(|ui| draw(ui, true));
+        with.steps(2);
+        let b = with.get(Role::Label, "b").rect;
+        let more = with.get(Role::Label, "More about b").rect;
+        let c = with.get(Role::Label, "c").rect;
+        assert!(more.min.y >= b.max.y && c.min.y >= more.max.y, "b, then its detail, then c");
+        assert!(c.min.y > c_before.min.y + 20.0, "the rows after it move down");
     }
 
     #[test]

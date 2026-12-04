@@ -4,14 +4,14 @@
 use crate::context::{self, Want, next};
 use crate::gsub::{in_array, within};
 use crate::layout::{Gdef, IGNORABLE, Lookup, MARK, Table, ZWJ, class_read, coverage, held, i16_at, offset, op, sub, u16_at};
-use crate::{Formed, Glyph, Work};
+use crate::{Glyph, MULTIPLIED, Work};
 
 const EXTENSION: u16 = 9;
 
 /// Applies lookup `index` to the glyphs whose mask meets `mask`. Each glyph passed over is a unit
 /// of work, as is each subtable tried and each step `apply_at` takes.
 /// `auto_zwj` says whether its input passes over ZWJ (its features aren't "manual ZWJ").
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the table, GDEF, run, lookup and work a lookup step needs, as HarfBuzz's apply context carries them")]
 pub(crate) fn apply_lookup(t: &Table, gdef: &Gdef, buf: &mut [Glyph], index: u16, mask: u32, auto_zwj: bool, work: &Work, rtl: bool) {
     let Some(mut lookup) = t.lookup(index, EXTENSION, work) else { return };
     lookup.auto_zwj = auto_zwj;
@@ -52,7 +52,7 @@ impl Targets {
         // tried a unit of work. Its base coverage left out (a null offset) covers no glyph, so
         // every later glyph is passed over, as HarfBuzz reads it; one that can't be read places
         // nothing, never moving on to a later subtable's.
-        let bases = if lookup.kind == 4 {
+        let bases = if matches!(lookup.kind, 4 | 5) {
             let mut found = None;
             for &s in &lookup.subtables {
                 if !work.spend(1) {
@@ -86,12 +86,72 @@ impl Targets {
     }
 }
 
+/// How far above the baseline glyph `j` is now, as HarfBuzz reads it placing a mark on it: its
+/// own move ([`own_y`]) with those of the glyphs it's cursively joined to, along the chain to a
+/// glyph that isn't (a mark's chain is the mark alone).
+pub(crate) fn height(buf: &[Glyph], j: usize) -> f32 {
+    let mut y = own_y(&buf[j]);
+    let mut k = j;
+    // (A chain joined in a circle, which HarfBuzz would follow for ever, ends where it comes
+    // back round)
+    for _ in 0..buf.len() {
+        if buf[k].attach.is_some() {
+            break;
+        }
+        let Some((parent, _)) = buf[k].cursive else { break };
+        if parent >= buf.len() || parent == j {
+            break;
+        }
+        k = parent;
+        y += own_y(&buf[k]);
+    }
+    y
+}
+
+/// A glyph's move across the line as HarfBuzz keeps it while positioning: a mark's height when
+/// placed, a cursively joined glyph's move to meet the glyph it's joined to, and its own moves
+/// since (a glyph is placed on one other glyph at most, as a mark or cursively).
+fn own_y(g: &Glyph) -> f32 {
+    match (g.attach, g.cursive) {
+        (Some((_, _, height)), _) => height + g.y_offset,
+        (None, Some((_, dy))) => dy + g.y_offset,
+        (None, None) => g.y_offset,
+    }
+}
+
+/// A glyph's move along the line as HarfBuzz keeps it while positioning: a mark's from where
+/// its anchor meets its glyph's, with its own moves since.
+fn own_x(g: &Glyph) -> f32 {
+    g.attach.map_or(0.0, |a| a.1) + g.x_offset
+}
+
+/// Takes glyph `g` off the glyph it's placed on, keeping its moves as HarfBuzz keeps them.
+fn detach(g: &mut Glyph) {
+    let (x, y) = (own_x(g), own_y(g));
+    g.attach = None;
+    g.cursive = None;
+    g.x_offset = x;
+    g.y_offset = y;
+}
+
+/// Whether HarfBuzz can keep glyph `from`'s link to glyph `to`: it keeps the distance as a
+/// 16-bit number.
+fn linkable(from: usize, to: usize) -> bool {
+    i16::try_from(to as i64 - from as i64).is_ok()
+}
+
+/// HarfBuzz's limit on how far it follows a chain of glyphs placed on each other.
+const MAX_NESTING: usize = 64;
+
 /// Whether glyph `j` is one of a multiple substitution's glyphs after its first (with the one
-/// before it right before it), which a mark looking for its base passes over unless the subtable
-/// places marks on it (as HarfBuzz does, its issues 740 and 4124).
+/// before it right before it), which a mark looking for its base or ligature passes over unless
+/// the subtable places marks on it (as HarfBuzz does, its issues 740, 1020 and 4124).
 fn later_part(buf: &[Glyph], j: usize) -> bool {
-    let Formed::Part(k) = buf[j].formed else { return false };
-    k != 0 && j > 0 && buf[j - 1].class != MARK && buf[j - 1].formed == Formed::Part(k - 1)
+    let (g, multiplied) = (&buf[j], |g: &Glyph| g.props & MULTIPLIED != 0);
+    multiplied(g) && g.lig_comp() != 0 && j > 0 && {
+        let before = &buf[j - 1];
+        before.class != MARK && multiplied(before) && g.lig_id() == before.lig_id() && g.lig_comp() == before.lig_comp() + 1
+    }
 }
 
 /// A default-ignorable character a mark lookup passes over looking for the glyph a mark goes on
@@ -132,7 +192,7 @@ fn anchor(d: &[u8], at: usize) -> Option<(f32, f32)> {
 
 /// Applies `lookup` at glyph `i`: where to carry on after it, when it applied. `target` is the
 /// glyph a mark there goes on, when the caller knows it (Some(None): there's none).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the table, GDEF, run, lookup and work a lookup step needs, as HarfBuzz's apply context carries them")]
 fn apply_at(t: &Table, gdef: &Gdef, buf: &mut [Glyph], i: usize, lookup: &Lookup, depth: u8, work: &Work, rtl: bool, target: Option<Option<usize>>) -> Option<usize> {
     let d = t.data;
     for &s in &lookup.subtables {
@@ -215,81 +275,107 @@ pub(crate) fn entry_exit(d: &[u8], s: usize, glyph: u16) -> Option<(Option<Ancho
 /// Cursive attachment: glyph `i`'s entry anchor meets the exit anchor of the glyph before it
 /// (the one it joins, in logical order). Advances and offsets are set so the two points meet
 /// when the run is laid out left to right in visual order; the vertical move is kept, to add up
-/// along the joined glyphs once every lookup has run.
-#[allow(clippy::too_many_arguments)]
+/// along the joined glyphs once every lookup has run ([`resolve_attachments`]). As HarfBuzz
+/// joins them, the glyph that moves (the child) is taken off what it was on: a chain it was
+/// joined to the end of is turned round to hang from it, and its own moves up or down before
+/// are replaced by the move that joins it.
+#[allow(clippy::too_many_arguments, reason = "the table, GDEF, run, lookup and work a lookup step needs, as HarfBuzz's apply context carries them")]
 fn cursive(d: &[u8], s: usize, buf: &mut [Glyph], i: usize, lookup: &Lookup, gdef: &Gdef, rtl: bool, work: &Work) -> Option<usize> {
     let (Some(entry), _) = entry_exit(d, s, buf[i].id)? else { return None };
     let p = context::prev(&*buf, i, lookup, gdef, work, Want::INPUT)?;
     let (_, Some(exit)) = entry_exit(d, s, buf[p].id)? else { return None };
     if rtl {
-        let shift = exit.0 + buf[p].x_offset;
+        let shift = exit.0 + own_x(&buf[p]);
         buf[p].advance -= shift;
         buf[p].x_offset -= shift;
-        buf[i].advance = entry.0 + buf[i].x_offset;
+        buf[i].advance = entry.0 + own_x(&buf[i]);
     } else {
-        buf[p].advance = exit.0 + buf[p].x_offset;
-        let shift = entry.0 + buf[i].x_offset;
+        buf[p].advance = exit.0 + own_x(&buf[p]);
+        let shift = entry.0 + own_x(&buf[i]);
         buf[i].advance -= shift;
         buf[i].x_offset -= shift;
     }
     // Which glyph moves up or down to meet the other: the lookup's RightToLeft flag says the
     // later one (logically) stays put
-    if lookup.flag & 0x01 != 0 {
-        buf[p].cursive = Some((i, entry.1 - exit.1));
-    } else {
-        buf[i].cursive = Some((p, exit.1 - entry.1));
+    let (child, parent, dy) = if lookup.flag & 0x01 != 0 { (p, i, entry.1 - exit.1) } else { (i, p, exit.1 - entry.1) };
+    reverse_chain(buf, child, parent, 0);
+    detach(&mut buf[child]);
+    if linkable(child, parent) {
+        buf[child].cursive = Some((parent, dy));
+        buf[child].y_offset = 0.0;
     }
     Some(i + 1)
 }
 
-/// Adds each cursively joined glyph's vertical move to the glyph it's joined to's, along the
-/// chain, into its y offset. Each glyph is followed once, so a chain as long as the run is no
-/// slower than many short ones; it returns the steps taken.
-pub(crate) fn resolve_cursive(buf: &mut [Glyph]) -> usize {
-    #[derive(Clone, Copy, PartialEq)]
-    enum State {
-        Unseen,
-        OnChain,
-        Done,
+/// Turns round the chain glyph `i` is cursively joined to the end of, so each glyph along it
+/// hangs from the one that hung from it, as far below it as that one was above, up to
+/// `new_parent` (HarfBuzz's `reverse_cursive_minor_offset`).
+fn reverse_chain(buf: &mut [Glyph], i: usize, new_parent: usize, depth: usize) {
+    if depth > MAX_NESTING || buf[i].attach.is_some() {
+        return;
     }
+    let Some((j, _)) = buf[i].cursive else { return };
+    detach(&mut buf[i]);
+    if j >= buf.len() || j == new_parent || !linkable(j, i) {
+        return;
+    }
+    reverse_chain(buf, j, new_parent, depth + 1);
+    let below = -buf[i].y_offset;
+    let g = &mut buf[j];
+    detach(g);
+    g.cursive = Some((i, below));
+    g.y_offset = 0.0;
+}
+
+/// Adds up the moves across the line of glyphs placed on others, once every lookup has run, as
+/// HarfBuzz does: each cursively joined glyph's to the glyph it's joined to's (into its y offset),
+/// following each chain from its first glyph in the run's direction at most 64 glyphs deep. A
+/// glyph past that stays where it is, and a mark there is no longer placed on its glyph. A mark
+/// keeps the height it was placed at. Each glyph is followed once; it returns the steps taken.
+pub(crate) fn resolve_attachments(buf: &mut [Glyph], rtl: bool) -> usize {
     let n = buf.len();
-    let mut total = vec![0f32; n];
-    let mut state = vec![State::Unseen; n];
+    let mut y: Vec<f32> = buf.iter().map(own_y).collect();
+    let mut open: Vec<bool> = buf.iter().map(|g| g.attach.is_some() || g.cursive.is_some()).collect();
+    let mut cut = vec![false; n];
     let mut steps = 0;
     let mut chain = Vec::new();
-    for start in 0..n {
-        // Follow the chain to a glyph already worked out (or its end), then come back down it
+    for at in 0..n {
+        let start = if rtl { n - 1 - at } else { at };
         let mut k = start;
-        while state[k] == State::Unseen {
+        let mut left = MAX_NESTING;
+        while open[k] {
             steps += 1;
-            match buf[k].cursive {
-                Some((parent, _)) if parent < n => {
-                    state[k] = State::OnChain;
-                    chain.push(k);
-                    match state[parent] {
-                        // Joined in a circle: it ends where it meets itself
-                        State::OnChain => {
-                            total[parent] = 0.0;
-                            break;
-                        }
-                        _ => k = parent,
-                    }
-                }
-                _ => {
-                    total[k] = 0.0;
-                    state[k] = State::Done;
-                }
+            open[k] = false;
+            let j = match (buf[k].attach, buf[k].cursive) {
+                (Some((base, ..)), _) => base,
+                (None, Some((parent, _))) => parent,
+                (None, None) => break,
+            };
+            if j >= n || left == 0 {
+                cut[k] = true;
+                break;
+            }
+            chain.push((k, j));
+            left -= 1;
+            k = j;
+        }
+        while let Some((k, j)) = chain.pop() {
+            steps += 1;
+            if buf[k].attach.is_none() {
+                y[k] += y[j];
             }
         }
-        while let Some(c) = chain.pop() {
-            steps += 1;
-            let (parent, dy) = buf[c].cursive.unwrap();
-            total[c] = total[parent] + dy;
-            state[c] = State::Done;
-        }
     }
-    for (g, t) in buf.iter_mut().zip(total) {
-        g.y_offset += t;
+    // (Links followed are kept, saying what was joined to what)
+    for (k, g) in buf.iter_mut().enumerate() {
+        if g.attach.is_none() || cut[k] {
+            g.x_offset = own_x(g);
+            g.y_offset = y[k];
+            g.attach = None;
+        }
+        if cut[k] {
+            g.cursive = None;
+        }
     }
     steps
 }
@@ -347,7 +433,7 @@ fn pair(d: &[u8], s: usize, buf: &mut [Glyph], i: usize, lookup: &Lookup, gdef: 
 
 /// Mark attachment: a mark (glyph `i`) on the base, ligature or mark before it (`target`, when
 /// the caller knows it).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the table, GDEF, run, lookup and work a lookup step needs, as HarfBuzz's apply context carries them")]
 fn mark(d: &[u8], s: usize, buf: &mut [Glyph], i: usize, lookup: &Lookup, gdef: &Gdef, target: Option<Option<usize>>, work: &Work) -> Option<usize> {
     let kind = lookup.kind;
     if u16_at(d, s)? != 1 {
@@ -375,16 +461,21 @@ fn mark(d: &[u8], s: usize, buf: &mut [Glyph], i: usize, lookup: &Lookup, gdef: 
                 return None;
             }
         } else if g.class != MARK {
-            if kind == 4 && later_part(buf, j) && coverage(d, sub(d, s, s + 4)?, g.id).is_none() {
+            if kind != 6 && later_part(buf, j) && coverage(d, sub(d, s, s + 4)?, g.id).is_none() {
                 continue;
             }
             break j;
         }
     } };
     // A mark goes on a mark only on the same letter: both outside a ligature, or on the same
-    // letter of one (as HarfBuzz checks)
-    if kind == 6 && buf[target].component != buf[i].component {
-        return None;
+    // letter of one, or when either is itself a ligature of marks with its own id (as HarfBuzz
+    // checks)
+    if kind == 6 {
+        let (id1, comp1, id2, comp2) = (buf[i].lig_id(), buf[i].lig_comp(), buf[target].lig_id(), buf[target].lig_comp());
+        let same = if id1 == id2 { id1 == 0 || comp1 == comp2 } else { (id1 > 0 && comp1 == 0) || (id2 > 0 && comp2 == 0) };
+        if !same {
+            return None;
+        }
     }
     let base_index = coverage(d, sub(d, s, s + 4)?, buf[target].id)?;
     let classes = u16_at(d, s + 6)? as usize;
@@ -420,15 +511,23 @@ fn mark(d: &[u8], s: usize, buf: &mut [Glyph], i: usize, lookup: &Lookup, gdef: 
         // A ligature: the anchor on its last component
         let lig = sub(d, bases, bases + 2 + base_index * 2)?;
         let comps = u16_at(d, lig)? as usize;
-        // The letter the mark was on when the ligature formed, else (a mark after it) its last
-        let comp = buf[i].component.map(|c| c as usize).filter(|&c| c < comps).or(comps.checked_sub(1))?;
+        // The letter the mark was on when the ligature formed (when it has the ligature's id),
+        // else (a mark after it) its last
+        let (id, comp) = (buf[target].lig_id(), buf[i].lig_comp() as usize);
+        let comp = if id != 0 && id == buf[i].lig_id() && comp > 0 { comp.min(comps) } else { comps }.checked_sub(1)?;
         sub(d, lig, record_at(lig + 2, comp.checked_mul(classes)?.checked_add(mark_class)?, 2)?)?
     } else {
         sub(d, bases, record_at(bases + 2, base_index.checked_mul(classes)?.checked_add(mark_class)?, 2)?)?
     };
     let base_anchor = anchor(d, base_anchor_at)?;
+    let from = height(buf, target);
+    // (Too far from its glyph for HarfBuzz to keep the link, it's left as it was)
+    if !linkable(i, target) {
+        return Some(i + 1);
+    }
     let g = &mut buf[i];
-    g.attach = Some((target, base_anchor.0 - mark_anchor.0, base_anchor.1 - mark_anchor.1));
+    g.attach = Some((target, base_anchor.0 - mark_anchor.0, from + base_anchor.1 - mark_anchor.1));
+    g.cursive = None;
     g.x_offset = 0.0;
     g.y_offset = 0.0;
     Some(i + 1)
@@ -444,6 +543,14 @@ mod tests {
         Work::new(1 << 20)
     }
 
+    /// Glyph `id`, the `k`th (from 0) a multiple substitution put in place of one.
+    fn part(id: u16, k: usize) -> Glyph {
+        let mut g = glyph(id, BASE);
+        g.props |= crate::MULTIPLIED;
+        g.set_lig_for_mark(0, k);
+        g
+    }
+
     #[test]
     fn value_records_read_only_the_fields_their_format_names() {
         // x placement and x advance (bits 1 and 4), then a device table offset (bit 0x10)
@@ -456,7 +563,7 @@ mod tests {
     fn a_kerning_pair_moves_the_first_glyphs_advance() {
         // Format 1: A (1) before V (2) has its advance cut by 80
         let d = words(&[1, 12, 4, 0, 1, 18, 1, 1, 1, 1, 2, -80]);
-        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         let mut buf = vec![glyph(1, BASE), glyph(2, BASE)];
         buf[0].advance = 600.0;
         assert_eq!(pair(&d, 0, &mut buf, 0, &lookup, &Gdef::default(), &work()), Some(1));
@@ -470,7 +577,7 @@ mod tests {
         // As a_kerning_pair_moves_the_first_glyphs_advance, the pair set's count 100 for its one
         // pair the data holds
         let d = words(&[1, 12, 4, 0, 1, 18, 1, 1, 1, 100, 2, -80]);
-        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         let mut buf = vec![glyph(1, BASE), glyph(2, BASE)];
         assert_eq!(pair(&d, 0, &mut buf, 0, &lookup, &Gdef::default(), &work()), Some(1));
         assert_eq!(buf[0].advance, -80.0);
@@ -482,7 +589,7 @@ mod tests {
         // The header, the 2 x 2 records (only classes 1 and 1 adjust), coverage, then the classes
         let mut d = words(&[2, 24, 4, 0, 30, 38, 2, 2, 0, 0, 0, -50]);
         d.extend(words(&[1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1]));
-        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         let mut buf = vec![glyph(1, BASE), glyph(2, BASE)];
         pair(&d, 0, &mut buf, 0, &lookup, &Gdef::default(), &work()).unwrap();
         assert_eq!(buf[0].advance, -50.0);
@@ -490,7 +597,7 @@ mod tests {
 
     #[test]
     fn a_kerning_pairs_class_table_the_font_leaves_out_classes_every_glyph_0() {
-        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind: 2, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         // No first class table: class 0 (glyph 1) before class 1 (glyph 2) adjusts by -50
         let d = words(&[2, 20, 4, 0, 0, 26, 1, 2, 0, -50, 1, 1, 1, 1, 2, 1, 1]);
         let mut buf = vec![glyph(1, BASE), glyph(2, BASE)];
@@ -507,7 +614,7 @@ mod tests {
     fn a_mark_is_attached_where_its_anchor_meets_the_bases() {
         // Mark 9 on base 1: base anchor (250, 500), mark anchor (50, 0)
         let d = words(&[1, 12, 18, 1, 24, 36, 1, 1, 9, 1, 1, 1, 1, 0, 6, 1, 50, 0, 1, 4, 1, 250, 500]);
-        let lookup = Lookup { kind: 4, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind: 4, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         let mut buf = vec![glyph(1, BASE), glyph(9, MARK)];
         assert_eq!(mark(&d, 0, &mut buf, 1, &lookup, &Gdef::default(), None, &work()), Some(2));
         assert_eq!(buf[1].attach, Some((0, 200.0, 500.0)));
@@ -522,7 +629,7 @@ mod tests {
         // of 1 looked like an anchor's format), then with anchors of formats 0 and 4: as in
         // HarfBuzz, a mark's anchor left out, and any anchor of a format there isn't, is at
         // (0, 0); a base's anchor left out places nothing
-        let lookup = Lookup { kind: 4, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind: 4, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         let placed = |at: usize, v: i32| {
             let mut d = words(&MARK_ON_BASE);
             d[at * 2..at * 2 + 2].copy_from_slice(&(v as u16).to_be_bytes());
@@ -542,20 +649,19 @@ mod tests {
 
     #[test]
     fn a_mark_passes_over_a_multiple_substitutions_later_glyphs_its_subtable_has_no_anchor_on() {
-        use crate::Formed::{Other, Part};
         use crate::testing::{layout, lookup_list};
         // Mark 9 on base 1: base anchor (250, 500), mark anchor (50, 0)
         let d = words(&[1, 12, 18, 1, 24, 36, 1, 1, 9, 1, 1, 1, 1, 0, 6, 1, 50, 0, 1, 4, 1, 250, 500]);
-        let lookup = Lookup { kind: 4, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind: 4, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         let gpos = layout(b"mark", 1, &[0], lookup_list(&[(4, 0, vec![d.clone()])]));
         let t = Table::parse(&gpos).unwrap();
-        let run = |before: &[(u16, crate::Formed)]| {
-            let mut buf: Vec<Glyph> = before.iter().map(|&(id, formed)| Glyph { formed, ..glyph(id, BASE) }).collect();
+        let run = |before: &[(u16, Option<usize>)]| {
+            let mut buf: Vec<Glyph> = before.iter().map(|&(id, k)| k.map_or(glyph(id, BASE), |k| part(id, k))).collect();
             buf.push(glyph(9, MARK));
             buf
         };
         // Looking back for it as a mark lookup passes over the run, and from a contextual lookup
-        let placed = |before: &[(u16, crate::Formed)]| {
+        let placed = |before: &[(u16, Option<usize>)]| {
             let mut buf = run(before);
             apply_lookup(&t, &Gdef::default(), &mut buf, 0, 1, true, &work(), false);
             let mut alone = run(before);
@@ -565,46 +671,59 @@ mod tests {
             buf[at].attach
         };
         // 1 and 2 put in place of one glyph: the mark goes on 1, the first
-        assert_eq!(placed(&[(1, Part(0)), (2, Part(1))]), Some((0, 200.0, 500.0)));
-        assert_eq!(placed(&[(1, Part(0)), (2, Part(1)), (2, Part(2))]), Some((0, 200.0, 500.0)));
+        assert_eq!(placed(&[(1, Some(0)), (2, Some(1))]), Some((0, 200.0, 500.0)));
+        assert_eq!(placed(&[(1, Some(0)), (2, Some(1)), (2, Some(2))]), Some((0, 200.0, 500.0)));
         // Not past a glyph the subtable places marks on, nor past one not of the same sequence
-        assert_eq!(placed(&[(1, Part(0)), (1, Part(1))]), Some((1, 200.0, 500.0)));
-        assert_eq!(placed(&[(1, Other), (2, Other)]), None);
-        assert_eq!(placed(&[(1, Part(0)), (2, Part(0))]), None);
-        assert_eq!(placed(&[(1, Other), (2, Part(1))]), None);
+        assert_eq!(placed(&[(1, Some(0)), (1, Some(1))]), Some((1, 200.0, 500.0)));
+        assert_eq!(placed(&[(1, None), (2, None)]), None);
+        assert_eq!(placed(&[(1, Some(0)), (2, Some(0))]), None);
+        assert_eq!(placed(&[(1, None), (2, Some(1))]), None);
     }
 
     #[test]
     fn a_mark_on_a_ligature_goes_on_the_letter_it_was_on() {
         // Mark 9 on ligature 50 of two letters: anchors at x 100 and 400; the mark's at x 50
         let d = words(&[1, 12, 18, 1, 24, 36, 1, 1, 9, 1, 1, 50, 1, 0, 6, 1, 50, 0, 1, 4, 2, 6, 12, 1, 100, 500, 1, 400, 500]);
-        let lookup = Lookup { kind: 5, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
-        let mut first = vec![glyph(50, crate::layout::LIGATURE), glyph(9, MARK)];
-        first[1].component = Some(0);
-        mark(&d, 0, &mut first, 1, &lookup, &Gdef::default(), None, &work()).unwrap();
-        assert_eq!(first[1].attach, Some((0, 50.0, 500.0)), "over the first letter");
-        let mut after = vec![glyph(50, crate::layout::LIGATURE), glyph(9, MARK)];
-        mark(&d, 0, &mut after, 1, &lookup, &Gdef::default(), None, &work()).unwrap();
-        assert_eq!(after[1].attach, Some((0, 350.0, 500.0)), "a mark after it goes on the last letter");
+        let lookup = Lookup { kind: 5, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
+        // The ligature's id 3; the mark's id and letter (from 1)
+        let on = |id: u8, comp: usize| {
+            let mut buf = vec![glyph(50, crate::layout::LIGATURE), glyph(9, MARK)];
+            buf[0].set_lig_for_ligature(3, 2);
+            buf[1].set_lig_for_mark(id, comp);
+            mark(&d, 0, &mut buf, 1, &lookup, &Gdef::default(), None, &work()).unwrap();
+            buf[1].attach.map(|a| a.1)
+        };
+        assert_eq!(on(3, 1), Some(50.0), "over the first letter");
+        assert_eq!(on(3, 2), Some(350.0), "over the second");
+        assert_eq!(on(3, 5), Some(350.0), "a letter past its last is its last");
+        assert_eq!(on(0, 0), Some(350.0), "a mark after it goes on the last letter");
+        assert_eq!(on(4, 1), Some(350.0), "as does a mark on another ligature's letter");
     }
 
     #[test]
     fn a_mark_goes_on_a_mark_only_on_the_same_letter() {
         // Mark 9 on mark 8: mark 8's anchor (250, 500), 9's (50, 0)
         let d = words(&[1, 12, 18, 1, 24, 36, 1, 1, 9, 1, 1, 8, 1, 0, 6, 1, 50, 0, 1, 4, 1, 250, 500]);
-        let lookup = Lookup { kind: 6, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
-        let on = |under: Option<u8>, over: Option<u8>| {
+        let lookup = Lookup { kind: 6, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
+        // Each mark's ligature id and letter (from 1), or (with 0) a ligature of marks it is
+        let on = |under: (u8, usize), over: (u8, usize)| {
             let mut buf = vec![glyph(50, crate::layout::LIGATURE), glyph(8, MARK), glyph(9, MARK)];
-            buf[1].component = under;
-            buf[2].component = over;
+            buf[0].set_lig_for_ligature(1, 2);
+            for (g, (id, comp)) in [(1, under), (2, over)] {
+                if comp == 0 { buf[g].set_lig_for_ligature(id, 2) } else { buf[g].set_lig_for_mark(id, comp) }
+            }
             mark(&d, 0, &mut buf, 2, &lookup, &Gdef::default(), None, &work()).map(|_| buf[2].attach)
         };
-        assert_eq!(on(None, None), Some(Some((1, 200.0, 500.0))));
-        assert_eq!(on(Some(1), Some(1)), Some(Some((1, 200.0, 500.0))));
+        let placed = Some(Some((1, 200.0, 500.0)));
+        assert_eq!(on((0, 0), (0, 0)), placed, "both on no ligature");
+        assert_eq!(on((1, 1), (1, 1)), placed, "both on its first letter");
         // A mark after a ligature doesn't go on a mark of one of its letters (it goes on the
         // ligature's last letter instead), nor do marks of two letters stack
-        assert_eq!(on(Some(0), None), None);
-        assert_eq!(on(Some(0), Some(1)), None);
+        assert_eq!(on((1, 1), (0, 0)), None);
+        assert_eq!(on((1, 1), (1, 2)), None);
+        // Unless one of them is a ligature of marks with its own id
+        assert_eq!(on((1, 1), (2, 0)), placed);
+        assert_eq!(on((2, 0), (1, 1)), placed);
     }
 
     #[test]
@@ -615,23 +734,86 @@ mod tests {
     }
 
     #[test]
-    fn a_cursive_chain_as_long_as_the_run_is_followed_once() {
-        // Each glyph joined to the next, as a lookup with the RightToLeft flag joins them: the
-        // first glyph's chain is the whole run
+    fn cursive_chains_are_followed_once_and_at_most_64_glyphs_deep_as_harfbuzz_follows_them() {
+        // Each glyph joined to the next 1 below it, the first glyph's chain the whole run.
+        // Left to right, HarfBuzz follows each chain from its first glyph 64 glyphs deep: the
+        // glyph past that stays at its own move, and the next chain starts after it
         let n = 10_000;
-        let mut buf: Vec<Glyph> = (0..n).map(|_| glyph(1, BASE)).collect();
-        for (k, g) in buf.iter_mut().enumerate().take(n - 1) {
-            g.cursive = Some((k + 1, 1.0));
-        }
-        let steps = resolve_cursive(&mut buf);
-        assert!(steps <= 3 * n, "{steps} steps");
-        assert_eq!((buf[0].y_offset, buf[n - 2].y_offset, buf[n - 1].y_offset), ((n - 1) as f32, 1.0, 0.0));
+        let chain = |rtl: bool| {
+            let mut buf: Vec<Glyph> = (0..n).map(|_| glyph(1, BASE)).collect();
+            for (k, g) in buf.iter_mut().enumerate().take(n - 1) {
+                g.cursive = Some((k + 1, 1.0));
+            }
+            let steps = resolve_attachments(&mut buf, rtl);
+            assert!(steps <= 3 * n, "{steps} steps");
+            buf.iter().map(|g| g.y_offset).collect::<Vec<_>>()
+        };
+        let y = chain(false);
+        assert_eq!((y[0], y[63], y[64], y[65], y[n - 2], y[n - 1]), (65.0, 2.0, 1.0, 65.0, 1.0, 0.0));
+        // Right to left, from the run's end: each glyph's chain is already added up
+        let y = chain(true);
+        assert_eq!((y[0], y[n - 2], y[n - 1]), ((n - 1) as f32, 1.0, 0.0));
         // Two glyphs joined to each other end where the chain meets itself
         let mut circle = vec![glyph(1, BASE), glyph(1, BASE)];
         circle[0].cursive = Some((1, 1.0));
         circle[1].cursive = Some((0, 2.0));
-        resolve_cursive(&mut circle);
-        assert_eq!((circle[0].y_offset, circle[1].y_offset), (3.0, 2.0));
+        resolve_attachments(&mut circle, false);
+        assert_eq!((circle[0].y_offset, circle[1].y_offset), (4.0, 3.0));
+    }
+
+    #[test]
+    fn a_mark_past_how_deep_harfbuzz_follows_a_chain_is_no_longer_placed_on_its_glyph() {
+        // Right to left, a chain from the run's end down to mark 1 on base 0: 64 glyphs joined
+        // before it, and the mark is past the limit; one fewer, and it's placed
+        let placed = |joined: usize| {
+            let mut buf: Vec<Glyph> = (0..joined + 2).map(|_| glyph(1, BASE)).collect();
+            buf[1] = glyph(9, MARK);
+            buf[1].attach = Some((0, 40.0, 500.0));
+            buf[1].x_offset = 5.0;
+            for (k, g) in buf.iter_mut().enumerate().skip(2) {
+                g.cursive = Some((k - 1, 1.0));
+            }
+            resolve_attachments(&mut buf, true);
+            (buf[1].attach, buf[1].x_offset, buf[1].y_offset)
+        };
+        assert_eq!(placed(63), (Some((0, 40.0, 500.0)), 5.0, 0.0));
+        assert_eq!(placed(64), (None, 45.0, 500.0));
+    }
+
+    /// Glyph 1's exit anchor at (500, 100), glyph 2's entry anchor at (0, 0) and its exit
+    /// anchor glyph 1's.
+    const CURSIVE: [i32; 17] = [1, 14, 2, 0, 22, 28, 22, 1, 2, 1, 2, 1, 500, 100, 1, 0, 0];
+
+    fn join(buf: &mut [Glyph], i: usize, flag: u16) {
+        let lookup = Lookup { kind: 3, flag, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
+        assert_eq!(cursive(&words(&CURSIVE), 0, buf, i, &lookup, &Gdef::default(), false, &work()), Some(i + 1));
+    }
+
+    #[test]
+    fn a_cursively_joined_glyph_drops_its_earlier_moves_and_moves_with_its_glyphs_later_ones() {
+        // Glyph 2 moved up 30, then joined to glyph 1, 100 above it: HarfBuzz replaces the 30.
+        // Moves made after (glyph 1 up 50, glyph 2 up 7) all count, for a mark placed on glyph
+        // 2 and in the end
+        let mut buf = vec![glyph(1, BASE), glyph(2, BASE)];
+        buf[1].y_offset = 30.0;
+        join(&mut buf, 1, 0);
+        buf[0].y_offset += 50.0;
+        buf[1].y_offset += 7.0;
+        assert_eq!(height(&buf, 1), 157.0);
+        resolve_attachments(&mut buf, false);
+        assert_eq!((buf[0].y_offset, buf[1].y_offset), (50.0, 157.0));
+    }
+
+    #[test]
+    fn a_glyph_joined_again_turns_its_old_chain_round_to_hang_from_it() {
+        // Glyph 1 (the run's second) hangs from glyph 0, 100 above it; then a lookup with the
+        // RightToLeft flag hangs it from glyph 2, 100 below that: glyph 0 now hangs from it,
+        // 100 below, as HarfBuzz turns the chain round
+        let mut buf = vec![glyph(1, BASE), glyph(2, BASE), glyph(2, BASE)];
+        join(&mut buf, 1, 0);
+        join(&mut buf, 2, 0x01);
+        resolve_attachments(&mut buf, false);
+        assert_eq!(buf.iter().map(|g| g.y_offset).collect::<Vec<_>>(), vec![-200.0, -100.0, 0.0]);
     }
 
     /// Nastaliq joins its letters by cursive anchors: shaped right to left and laid out in
@@ -678,7 +860,7 @@ mod tests {
     /// Mark 9 on base, ligature or mark 1 (by `kind`): the mark array's count is word 12, the
     /// mark's class word 13, the base, ligature or mark array's count word 18.
     fn mark_on(kind: u16, d: &[u8]) -> Option<(usize, f32, f32)> {
-        let lookup = Lookup { kind, flag: 0, mark_set: None, gpos: true, auto_zwj: true, subtables: vec![0] };
+        let lookup = Lookup { kind, flag: 0, mark_set: None, gpos: true, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: vec![0] };
         let under = if kind == 5 { crate::layout::LIGATURE } else if kind == 6 { MARK } else { BASE };
         let mut buf = vec![glyph(1, under), glyph(9, MARK)];
         mark(d, 0, &mut buf, 1, &lookup, &Gdef::default(), Some(Some(0)), &work());
@@ -781,7 +963,6 @@ mod tests {
 
     #[test]
     fn a_mark_looks_for_its_base_by_the_first_subtable_of_format_1_that_covers_it() {
-        use crate::Formed::Part;
         use crate::testing::{layout, lookup_list};
         // Mark 9 on base 1 or 2, anchors as above; the same subtable of format 2 before it,
         // with anchors on base 1 only (which as format 1 would pass over glyph 2, a multiple
@@ -790,14 +971,13 @@ mod tests {
         let one = with(&words(&MARK_ON_BASE), 0, 2);
         let gpos = layout(b"mark", 1, &[0], lookup_list(&[(4, 0, vec![one, both])]));
         let t = Table::parse(&gpos).unwrap();
-        let mut buf = vec![Glyph { formed: Part(0), ..glyph(1, BASE) }, Glyph { formed: Part(1), ..glyph(2, BASE) }, glyph(9, MARK)];
+        let mut buf = vec![part(1, 0), part(2, 1), glyph(9, MARK)];
         apply_lookup(&t, &Gdef::default(), &mut buf, 0, 1, true, &work(), false);
         assert_eq!(buf[2].attach, Some((1, 200.0, 500.0)));
     }
 
     #[test]
     fn a_mark_passes_over_every_later_glyph_when_its_first_subtable_has_no_base_coverage() {
-        use crate::Formed::Part;
         use crate::testing::{layout, lookup_list};
         // The first subtable covering mark 9 leaves its base coverage out (a null offset), so it
         // places marks on no base: the mark passes over glyph 2, a multiple substitution's second
@@ -806,7 +986,7 @@ mod tests {
         let both = words(&[1, 12, 18, 1, 26, 38, 1, 1, 9, 1, 2, 1, 2, 1, 0, 6, 1, 50, 0, 2, 6, 6, 1, 250, 500]);
         let gpos = layout(b"mark", 1, &[0], lookup_list(&[(4, 0, vec![none, both])]));
         let t = Table::parse(&gpos).unwrap();
-        let mut buf = vec![Glyph { formed: Part(0), ..glyph(1, BASE) }, Glyph { formed: Part(1), ..glyph(2, BASE) }, glyph(9, MARK)];
+        let mut buf = vec![part(1, 0), part(2, 1), glyph(9, MARK)];
         apply_lookup(&t, &Gdef::default(), &mut buf, 0, 1, true, &work(), false);
         assert_eq!(buf[2].attach, Some((0, 200.0, 500.0)));
     }

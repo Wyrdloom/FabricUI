@@ -103,11 +103,11 @@ impl<'a> BoolDecoder<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Encodes bits the way RFC 6386 section 7.3 does, to check the decoder against.
-    fn encode(bits: &[(bool, u8)]) -> Vec<u8> {
+    pub(crate) fn encode(bits: &[(bool, u8)]) -> Vec<u8> {
         let (mut out, mut range, mut bottom, mut bit_count) = (Vec::new(), 255u32, 0u32, 24i32);
         fn add_one(out: &mut [u8]) {
             let mut i = out.len();

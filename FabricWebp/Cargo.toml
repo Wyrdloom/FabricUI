@@ -1,6 +1,6 @@
 [package]
 name = "fabric_webp"
-version = "0.1.56"
+version = "0.1.57"
 license.workspace = true
 edition = "2024"
 description = "Fabric UI's WebP decoder: lossy, lossless, alpha and animation, with no dependencies."

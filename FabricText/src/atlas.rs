@@ -205,7 +205,11 @@ impl crate::Fonts {
 /// Atlas changes for a renderer on another thread: the RGBA texels of `region` (row by row), and
 /// the atlas (its id), size and generation they belong to (a new generation means a new, larger
 /// atlas, sent whole). They bring a copy that had every change up to `since` up to `seen`.
+///
+/// Only the atlas makes them: read, never built elsewhere, so fields can be added without
+/// breaking code that uses it (`since` and `seen` were, 2026-12-03).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AtlasUpdate {
     pub atlas: u64,
     pub size: u32,

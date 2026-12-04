@@ -161,7 +161,8 @@ impl Ui<'_> {
         let bar = theme.item_spacing.x.max(6.0);
         // (Least sizes that aren't finite numbers are none, and a first size that isn't is the
         // least: NaN would make the panes NaN every frame, with nothing to bring them back)
-        let (min_first, min_second) = (finite_or(options.min_first, 0.0), finite_or(options.min_second, 0.0));
+        // (And none less than nothing: 2026-12-03, a negative one let a pane be less than none)
+        let (min_first, min_second) = (finite_or(options.min_first, 0.0).max(0.0), finite_or(options.min_second, 0.0).max(0.0));
         let room = if horizontal { w } else { h } - bar;
         let max = (room - min_second).max(min_first.min(room)).max(0.0);
         let min = min_first.min(max);
@@ -562,5 +563,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Least sizes below nothing are none: Home and End keep both panes at least none
+    /// (2026-12-03: a negative least let a pane be less than none).
+    #[test]
+    fn negative_least_sizes_are_none() {
+        let mut h = Harness::new_state(
+            |ui, size: &mut f32| {
+                let opts = SplitOptions::horizontal("Panes", 200.0).min(-50.0, -70.0).height(300.0);
+                *size = ui.split("main", opts, |ui| ui.label("A"), |ui| ui.label("B")).size;
+            },
+            0.0,
+        );
+        h.press(Key::Tab).press(Key::Home);
+        assert_eq!(*h.state(), 0.0);
+        h.press(Key::End);
+        let bar = h.ctx().theme.item_spacing.x.max(6.0);
+        assert_eq!(*h.state(), 800.0 - bar, "the second pane no less than none");
     }
 }

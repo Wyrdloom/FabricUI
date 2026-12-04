@@ -204,67 +204,82 @@ pub(crate) fn parse(d: &str) -> Result<Vec<Seg>, PathError> {
 }
 
 /// An elliptical arc from `from` to `to` (SVG's endpoint form) as cubic curves, a quarter turn
-/// at most each.
+/// at most each. Worked out in `f64`, as squares of radii far larger or smaller than the ends'
+/// distance leave `f32`'s range (2026-12-03: they made points that weren't numbers); a line
+/// to `to` when it still can't be.
 #[allow(clippy::too_many_arguments)]
 fn arc(out: &mut Vec<Seg>, from: Vec2, rx: f32, ry: f32, rot_deg: f32, large: bool, sweep: bool, to: Vec2) {
-    let (mut rx, mut ry) = (rx.abs(), ry.abs());
     if from == to {
         return;
     }
-    if rx == 0.0 || ry == 0.0 {
+    let (mut rx, mut ry) = ((rx as f64).abs(), (ry as f64).abs());
+    if rx == 0.0 || ry == 0.0 || !(rx.is_finite() && ry.is_finite() && rot_deg.is_finite()) {
         out.push(Seg::Line(to));
         return;
     }
-    let (sin, cos) = rot_deg.to_radians().sin_cos();
+    let (sin, cos) = (rot_deg as f64).to_radians().sin_cos();
+    let (fx, fy, tx, ty) = (from.x as f64, from.y as f64, to.x as f64, to.y as f64);
     // The ends in the ellipse's own axes, from their middle
-    let d = (from - to) * 0.5;
-    let p = vec2(cos * d.x + sin * d.y, -sin * d.x + cos * d.y);
-    // Radii too small to reach are scaled up until they just do
-    let l = (p.x * p.x) / (rx * rx) + (p.y * p.y) / (ry * ry);
+    let (dx, dy) = ((fx - tx) * 0.5, (fy - ty) * 0.5);
+    let (px, py) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+    // Radii too small to reach are scaled up until they just do (as ratios: squares of radii
+    // past `f64`'s range are never made)
+    let l = (px / rx).powi(2) + (py / ry).powi(2);
     if l > 1.0 {
         rx *= l.sqrt();
         ry *= l.sqrt();
     }
-    let num = rx * rx * ry * ry - rx * rx * p.y * p.y - ry * ry * p.x * p.x;
-    let den = rx * rx * p.y * p.y + ry * ry * p.x * p.x;
-    let mut k = (num / den).max(0.0).sqrt();
+    // (The centre's distance from the middle, from 1/l less one: the radii's ratio to what
+    // they'd have to be just to reach)
+    let (qx, qy) = (px / rx, py / ry);
+    let ll = qx * qx + qy * qy;
+    let mut k = if ll > 0.0 { ((1.0 - ll) / ll).max(0.0).sqrt() } else { 0.0 };
     if large == sweep {
         k = -k;
     }
-    let c = vec2(k * rx * p.y / ry, -k * ry * p.x / rx);
-    let mid = (from + to) * 0.5;
-    let center = vec2(cos * c.x - sin * c.y + mid.x, sin * c.x + cos * c.y + mid.y);
-    let angle = |u: Vec2, v: Vec2| {
-        let a = (u.x * v.y - u.y * v.x).atan2(u.x * v.x + u.y * v.y);
+    let (cx, cy) = (k * rx * qy, -k * ry * qx);
+    let (mx, my) = ((fx + tx) * 0.5, (fy + ty) * 0.5);
+    let center = (cos * cx - sin * cy + mx, sin * cx + cos * cy + my);
+    let angle = |ux: f64, uy: f64, vx: f64, vy: f64| {
+        let a = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
         if a.is_finite() { a } else { 0.0 }
     };
-    let u = vec2((p.x - c.x) / rx, (p.y - c.y) / ry);
-    let v = vec2((-p.x - c.x) / rx, (-p.y - c.y) / ry);
-    let theta = angle(vec2(1.0, 0.0), u);
-    let mut delta = angle(u, v);
+    let (ux, uy) = ((px - cx) / rx, (py - cy) / ry);
+    let (vx, vy) = ((-px - cx) / rx, (-py - cy) / ry);
+    let theta = angle(1.0, 0.0, ux, uy);
+    let mut delta = angle(ux, uy, vx, vy);
     if !sweep && delta > 0.0 {
-        delta -= std::f32::consts::TAU;
+        delta -= std::f64::consts::TAU;
     } else if sweep && delta < 0.0 {
-        delta += std::f32::consts::TAU;
+        delta += std::f64::consts::TAU;
     }
-    let n = (delta.abs() / std::f32::consts::FRAC_PI_2).ceil().max(1.0) as usize;
-    let step = delta / n as f32;
+    let n = (delta.abs() / std::f64::consts::FRAC_PI_2).ceil().clamp(1.0, 4.0) as usize;
+    let step = delta / n as f64;
     // A cubic's handles for an arc of `step`, on a unit circle
     let t = 4.0 / 3.0 * (step / 4.0).tan();
-    let on = |a: f32| {
+    let point = |x: f64, y: f64| vec2(x as f32, y as f32);
+    let on = |a: f64| {
         let (s, c) = a.sin_cos();
-        let q = vec2(rx * c, ry * s);
-        vec2(cos * q.x - sin * q.y, sin * q.x + cos * q.y) + center
+        let (qx, qy) = (rx * c, ry * s);
+        (cos * qx - sin * qy + center.0, sin * qx + cos * qy + center.1)
     };
-    let tangent = |a: f32| {
+    let tangent = |a: f64| {
         let (s, c) = a.sin_cos();
-        let q = vec2(-rx * s, ry * c);
-        vec2(cos * q.x - sin * q.y, sin * q.x + cos * q.y)
+        let (qx, qy) = (-rx * s, ry * c);
+        (cos * qx - sin * qy, sin * qx + cos * qy)
     };
+    let mut made = Vec::with_capacity(n);
     for i in 0..n {
-        let (a0, a1) = (theta + step * i as f32, theta + step * (i + 1) as f32);
-        let (p0, p1) = (on(a0), if i + 1 == n { to } else { on(a1) });
-        out.push(Seg::Cubic(p0 + tangent(a0) * t, p1 - tangent(a1) * t, p1));
+        let (a0, a1) = (theta + step * i as f64, theta + step * (i + 1) as f64);
+        let (p0, p1) = (on(a0), if i + 1 == n { (tx, ty) } else { on(a1) });
+        let (t0, t1) = (tangent(a0), tangent(a1));
+        made.push(Seg::Cubic(point(p0.0 + t0.0 * t, p0.1 + t0.1 * t), point(p1.0 - t1.0 * t, p1.1 - t1.1 * t), point(p1.0, p1.1)));
+    }
+    let finite = |v: &Vec2| v.x.is_finite() && v.y.is_finite();
+    if made.iter().all(|s| matches!(s, Seg::Cubic(a, b, c) if finite(a) && finite(b) && finite(c))) {
+        out.extend(made);
+    } else {
+        out.push(Seg::Line(to));
     }
 }
 
@@ -591,5 +606,34 @@ mod tests {
         // Wound either way, it keeps its turning
         let rev: Vec<Vec2> = big.iter().rev().copied().collect();
         assert!(signed_area(&clip_polygon(&rev, b)) * signed_area(&cut) < 0.0);
+    }
+
+    /// Arcs of radii far larger or far smaller than their ends' distance, or not numbers, make
+    /// only points that are numbers, and end where they should (2026-12-03: squares of the
+    /// radii left `f32`'s range, and the points weren't numbers).
+    #[test]
+    fn arcs_of_extreme_radii_make_only_numbers_and_reach_their_end() {
+        for r in ["1e-30", "1e-20", "1e19", "1e30", "3e38"] {
+            for d in [format!("M0 0A{r} {r} 0 0 1 10 0"), format!("M0 0A{r} 1 30 1 0 10 5"), format!("M1e30 0A{r} {r} 0 0 1 -1e30 0")] {
+                let segs = parse(&d).unwrap();
+                for s in &segs {
+                    let pts: Vec<Vec2> = match *s {
+                        Seg::Move(a) | Seg::Line(a) => vec![a],
+                        Seg::Cubic(a, b, c) => vec![a, b, c],
+                        _ => Vec::new(),
+                    };
+                    assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{d}: {segs:?}");
+                }
+                let end = match segs.last().unwrap() {
+                    Seg::Line(e) | Seg::Cubic(_, _, e) => *e,
+                    s => panic!("{d}: ends with {s:?}"),
+                };
+                let want = if d.ends_with("10 0") { vec2(10.0, 0.0) } else if d.ends_with("10 5") { vec2(10.0, 5.0) } else { vec2(-1e30, 0.0) };
+                assert_eq!(end, want, "{d}");
+            }
+        }
+        // A half circle still bulges as its flags say
+        let segs = parse("M0 0A5 5 0 0 1 10 0").unwrap();
+        assert!(segs.iter().any(|s| matches!(s, Seg::Cubic(_, _, p) if p.y.abs() > 4.0)));
     }
 }

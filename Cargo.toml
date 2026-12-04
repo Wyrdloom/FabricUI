@@ -1,6 +1,6 @@
 [package]
 name = "fabric_ui"
-version = "0.1.57"
+version = "0.1.58"
 # Its tests' font, in the package, is under the SIL Open Font License 1.1 (tests/fonts/OFL-1.1.txt)
 license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
@@ -26,16 +26,16 @@ license = "MIT OR Apache-2.0"
 # version below. IncrementVersion.ps1 increments a crate's version and its version here together.
 [workspace.dependencies]
 fabric_bidi = { path = "FabricBidi", version = "0.1.57" }
-fabric_font = { path = "FabricFont", version = "0.1.57" }
+fabric_font = { path = "FabricFont", version = "0.1.58" }
 fabric_geom = { path = "FabricGeom", version = "0.1.56" }
 fabric_gif = { path = "FabricGif", version = "0.1.56" }
 fabric_jpeg = { path = "FabricJpeg", version = "0.1.56" }
 fabric_png = { path = "FabricPng", version = "0.1.57" }
-fabric_shape = { path = "FabricShape", version = "0.1.57" }
-fabric_text = { path = "FabricText", version = "0.1.57" }
-fabric_ui = { path = ".", version = "0.1.57", default-features = false }
+fabric_shape = { path = "FabricShape", version = "0.1.58" }
+fabric_text = { path = "FabricText", version = "0.1.58" }
+fabric_ui = { path = ".", version = "0.1.58", default-features = false }
 fabric_unicode = { path = "FabricUnicode", version = "0.1.57" }
-fabric_webp = { path = "FabricWebp", version = "0.1.56" }
+fabric_webp = { path = "FabricWebp", version = "0.1.57" }
 
 [lib]
 name = "fabric_ui"

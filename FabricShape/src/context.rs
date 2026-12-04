@@ -21,11 +21,13 @@ impl Want<'_> {
 
 /// Whether matching stops at glyph `g` (to match it or fail there), as HarfBuzz's skipping
 /// iterator decides.
+/// A glyph the lookup may not match there (`Lookup::fits`: not its mask, or in another syllable)
+/// stops it unless it may be passed over.
 fn stops_at(g: &crate::Glyph, lookup: &Lookup, gdef: &Gdef, want: Want) -> bool {
     match lookup.skip(gdef, g, want.context) {
         Skip::Yes => false,
         Skip::No => true,
-        Skip::Maybe => want.glyph.is_some_and(|f| f(g.id)),
+        Skip::Maybe => lookup.fits(g, want.context) && want.glyph.is_some_and(|f| f(g.id)),
     }
 }
 
@@ -76,23 +78,63 @@ fn matches(d: &[u8], by: By, base: usize, value: u16, glyph: u16) -> bool {
     }
 }
 
+/// The most glyphs a rule's input (or a ligature's) matches, positions added by its nested
+/// lookups included (HarfBuzz's `HB_MAX_CONTEXT_LENGTH`).
+pub(crate) const MAX_CONTEXT: usize = 64;
+
 /// Matches `count` values (read at `values`, 2 bytes each) going forward (or back) from `i`:
-/// the rule's input, or with `context` what comes before or after it.
-#[allow(clippy::too_many_arguments)]
+/// the rule's input (after its first glyph; no more than `MAX_CONTEXT` in all), or with
+/// `context` what comes before or after it.
+#[allow(clippy::too_many_arguments, reason = "the table, GDEF, run, lookup and work a lookup step needs, as HarfBuzz's apply context carries them")]
 fn sequence<B: Glyphs + ?Sized>(buf: &B, i: usize, d: &[u8], by: By, base: usize, values: usize, count: usize, forward: bool, context: bool, lookup: &Lookup, gdef: &Gdef, work: &Work) -> Option<Vec<usize>> {
+    if !context && count + 1 > MAX_CONTEXT {
+        return None;
+    }
     let mut at = i;
     let mut out = Vec::new();
+    let mut ligbase = None;
     for k in 0..count {
         let value = u16_at(d, values + k * 2)?;
         let wanted = |glyph: u16| matches(d, by, base, value, glyph);
         let want = Want { context, glyph: Some(&wanted) };
         at = if forward { next(buf, at, lookup, gdef, work, want)? } else { prev(buf, at, lookup, gdef, work, want)? };
-        if !matches(d, by, base, value, buf[at].id) {
+        if !matches(d, by, base, value, buf[at].id) || !lookup.fits(&buf[at], context) {
+            return None;
+        }
+        // (The input, as a ligature's, keeps to HarfBuzz's rule for glyphs in ligatures)
+        if !context && !may_ligate(buf, i, at, lookup, gdef, &mut ligbase) {
             return None;
         }
         out.push(at);
     }
     Some(out)
+}
+
+/// Whether glyph `at`, matched after glyph `first` in a ligature's or a rule's input, may go
+/// with it, as HarfBuzz's `match_input` allows: when the first glyph is a mark on a letter of a
+/// ligature, only glyphs on that same letter (unless the lookup passes over that ligature,
+/// HarfBuzz's issue 545); otherwise no glyph on another ligature's letter. `ligbase` keeps
+/// whether the first glyph's ligature may be passed over, once looked for.
+pub(crate) fn may_ligate<B: Glyphs + ?Sized>(buf: &B, first: usize, at: usize, lookup: &Lookup, gdef: &Gdef, ligbase: &mut Option<bool>) -> bool {
+    let (first_id, first_comp) = (buf[first].lig_id(), buf[first].lig_comp());
+    let (id, comp) = (buf[at].lig_id(), buf[at].lig_comp());
+    if first_id == 0 || first_comp == 0 {
+        return id == 0 || comp == 0 || id == first_id;
+    }
+    if first_id == id && first_comp == comp {
+        return true;
+    }
+    *ligbase.get_or_insert_with(|| {
+        // The ligature the first glyph is on: back from it, past glyphs with its id
+        let mut j = first;
+        while j > 0 && buf[j - 1].lig_id() == first_id {
+            j -= 1;
+            if buf[j].lig_comp() == 0 {
+                return lookup.skips(gdef, buf[j].id, buf[j].class);
+            }
+        }
+        false
+    })
 }
 
 /// A matched rule: its input positions, and the (sequence index, lookup) pairs to apply.
@@ -111,7 +153,7 @@ fn records(d: &[u8], at: usize, n: usize, work: &Work) -> Option<Vec<(u16, u16)>
 
 /// Tries a contextual subtable (`chained` for GSUB 6 / GPOS 8) at glyph `i`. Each rule tried and
 /// each glyph matched is a unit of work.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the table, GDEF, run, lookup and work a lookup step needs, as HarfBuzz's apply context carries them")]
 pub(crate) fn apply<B: Glyphs + ?Sized>(buf: &B, i: usize, d: &[u8], s: usize, chained: bool, lookup: &Lookup, gdef: &Gdef, work: &Work) -> Option<Match> {
     let format = u16_at(d, s)?;
     let first = buf[i].id;
@@ -227,7 +269,7 @@ mod tests {
     }
 
     fn lookup(flag: u16) -> Lookup {
-        Lookup { kind: 5, flag, mark_set: None, gpos: false, auto_zwj: true, subtables: Vec::new() }
+        Lookup { kind: 5, flag, mark_set: None, gpos: false, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: Vec::new() }
     }
 
     #[test]

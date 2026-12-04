@@ -300,6 +300,12 @@ impl TerminalGrid {
             if c >= self.cols || (wide && c + 1 >= self.cols) {
                 break;
             }
+            // (Writing over half of a wide character blanks its other half: 2026-12-03, half a
+            // character was left)
+            self.split_wide(c, row);
+            if wide {
+                self.split_wide(c + 1, row);
+            }
             if let Some(cell) = self.cell_mut(c, row) {
                 *cell = Cell { ch, flags: if wide { CellFlags::WIDE } else { CellFlags::NONE }, ..Default::default() };
             }
@@ -312,6 +318,21 @@ impl TerminalGrid {
             }
         }
         c
+    }
+
+    /// Blanks the other half of the wide character cell `col` of `row` is half of, if any.
+    fn split_wide(&mut self, col: usize, row: usize) {
+        let flags = self.cell(col, row).map_or(CellFlags::NONE, |c| c.flags);
+        let other = if flags.contains(CellFlags::WIDE_SPACER) {
+            col.checked_sub(1)
+        } else if flags.contains(CellFlags::WIDE) {
+            Some(col + 1)
+        } else {
+            None
+        };
+        if let Some(cell) = other.and_then(|o| self.cell_mut(o, row)) {
+            *cell = Cell::default();
+        }
     }
 
     /// The text of row `row` from column `from` to `to` (exclusive), wide characters once and
@@ -439,6 +460,20 @@ impl TerminalTheme {
             cursor_text: Color::rgb(0.07, 0.07, 0.085),
             selection: Color::rgba(0.30, 0.52, 0.90, 0.45),
             link: Color::rgb(0.45, 0.68, 1.0),
+        }
+    }
+}
+
+impl TerminalTheme {
+    /// Dark text on a near-white background, to go with light themes.
+    pub fn light() -> TerminalTheme {
+        TerminalTheme {
+            bg: Color::rgb(0.98, 0.98, 0.985),
+            fg: Color::rgb(0.12, 0.12, 0.15),
+            cursor: Color::rgb(0.12, 0.12, 0.15),
+            cursor_text: Color::rgb(0.98, 0.98, 0.985),
+            selection: Color::rgba(0.30, 0.52, 0.90, 0.30),
+            link: Color::rgb(0.10, 0.35, 0.80),
         }
     }
 }
@@ -761,8 +796,10 @@ impl Ui<'_> {
             let mut left = Vec::new();
             for e in events {
                 match e {
-                    InputEvent::Key(Key::C) if modifiers.command && (modifiers.shift || state.selection.is_some()) => {
-                        if let Some(t) = state.selected_text(grid) {
+                    // (A selection of nothing but blanks is none: copying it emptied the clipboard,
+                    // 2026-12-03, and Ctrl+C then goes to the program)
+                    InputEvent::Key(Key::C) if modifiers.command && (modifiers.shift || state.selected_text(grid).is_some_and(|t| !t.is_empty())) => {
+                        if let Some(t) = state.selected_text(grid).filter(|t| !t.is_empty()) {
                             out.copied = Some(t);
                         }
                         if !modifiers.shift {
@@ -1237,6 +1274,20 @@ mod tests {
         assert!(g.cells[4].flags.contains(CellFlags::WIDE));
         assert_eq!(g.cells[6].ch, 'z');
         assert_eq!(g.row_text(0, 0, 8), "a漢e\u{301}🙂z");
+        // Written over half of a wide character, its other half goes blank (2026-12-03: half was
+        // left)
+        let mut g = TerminalGrid::new(8, 1);
+        g.write(0, 0, "漢字");
+        g.write(1, 0, "x");
+        assert_eq!(g.row_text(0, 0, 8), " x字");
+        assert!(!g.cells[0].flags.contains(CellFlags::WIDE));
+        g.write(2, 0, "y");
+        assert!(!g.cells[3].flags.contains(CellFlags::WIDE_SPACER));
+        assert_eq!(g.row_text(0, 0, 8), " xy");
+        g.write(0, 0, "漢字");
+        g.write(1, 0, "文");
+        assert_eq!(g.row_text(0, 0, 8), " 文");
+        assert!(g.cells[3].flags == CellFlags::NONE, "the second's spacer went with it");
         // A wide character that would cross the row's end isn't written
         let mut g = TerminalGrid::new(3, 1);
         g.write(0, 0, "ab漢");
@@ -1271,6 +1322,14 @@ mod tests {
         h.shortcut(Modifiers::COMMAND, Key::C);
         assert_eq!(h.take_copied().as_deref(), Some("ne\n漢字ab\nthr"));
         assert!(h.state().got.is_empty(), "{:?}", h.state().got);
+        h.shortcut(Modifiers::COMMAND, Key::C);
+        assert_eq!(h.take_copied(), None);
+        assert_eq!(h.state().got, vec![TerminalInput::Key(Key::C, Modifiers::COMMAND)]);
+        // A selection of only blanks copies nothing, and Ctrl+C goes to the program (2026-12-03:
+        // it emptied the clipboard)
+        h.state_mut().got.clear();
+        // (Past "one", where the row is blank)
+        h.state_mut().view.selection = Some((GridPoint { col: 4, row: 0 }, GridPoint { col: 5, row: 0 }));
         h.shortcut(Modifiers::COMMAND, Key::C);
         assert_eq!(h.take_copied(), None);
         assert_eq!(h.state().got, vec![TerminalInput::Key(Key::C, Modifiers::COMMAND)]);

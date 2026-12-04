@@ -1686,9 +1686,8 @@ impl Fonts {
         // Shape each run
         let mut shaped: Vec<Shaped> = Vec::new();
         for (r, run) in runs.iter().enumerate() {
-            #[cfg(feature = "bidi")]
-            let run_chars: Vec<char> = chars[run.start..run.end].iter().map(|&c| if run.level % 2 == 1 { fabric_unicode::mirror(c).unwrap_or(c) } else { c }).collect();
-            #[cfg(not(feature = "bidi"))]
+            // (Right-to-left runs' brackets are mirrored by shaping, where the font has the
+            // mirrored glyph, as HarfBuzz mirrors them)
             let run_chars: Vec<char> = chars[run.start..run.end].to_vec();
             let style = res[run.span].style;
             let synth = self.synthetic(run.face, style.weight, style.italic);

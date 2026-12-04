@@ -293,7 +293,8 @@ impl Ui<'_> {
             }
             if let Some(w) = want {
                 open = w;
-                self.ctx.state::<OpenState>(id).open = open;
+                let st = self.ctx.state::<OpenState>(id);
+                (st.known, st.open) = (true, open);
             }
             if let (Some(t), true) = (tree, ar.pressed) {
                 self.ctx.request_focus(t.0);

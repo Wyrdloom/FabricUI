@@ -50,7 +50,7 @@ pub mod widgets;
 pub mod winit_input;
 
 pub use access::{AccessAction, AccessNode, AccessRequest, AccessTree, Role, SortDirection, Toggled};
-pub use context::{Context, CursorIcon, FrameOutput, Id, ImeOutput, TabOut};
+pub use context::{Context, CursorIcon, FrameOutput, Id, ImageData, ImeOutput, LoadedImages, TabOut, LOADED_IMAGE_IDS};
 pub use harness::Harness;
 pub use geom::{Color, Rect, Vec2, hsv_to_rgb, rgb_to_hsv, vec2};
 pub use input::{AltTap, ButtonState, Ime, ImeChange, ImeFocus, ImeGuard, InputEvent, InputQueue, Key, MAX_ACCESS_REQUESTS, MAX_HELD_FRAMES, MAX_HELD_KEYS, Modifiers, PasteId, UiInput, is_paste_shortcut};
@@ -62,4 +62,4 @@ pub use text::{Atlas, AtlasHeld, AtlasUpdate, DEFAULT_FONT, Decoration, Decorati
 pub use look::{HeadingStyle, Mark, SegmentLook, Texture};
 pub use theme::{Accessibility, ButtonStyle, Look, Palette, Theme, Variant, WidgetVisuals, contrast, hex, luminance, readable};
 pub use ui::{Direction, Response, Sense, Ui};
-pub use widgets::{RichResponse, RichSpan, RichText};
+pub use widgets::{IconColors, IconFlip, IconShape, IconSpec, IconStyle, RichResponse, RichSpan, RichText, Shade, ShadeMix};

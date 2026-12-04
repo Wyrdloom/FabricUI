@@ -78,6 +78,10 @@ pub struct Theme {
     /// Buttons that are switched on (selected tabs, toggles, segments).
     pub button_on: ButtonStyle,
     pub danger: ButtonStyle,
+    /// Tabs not shown, and the one shown (Web UI's tabs: the tabs' colour, the shown one in the
+    /// active colour).
+    pub tab: ButtonStyle,
+    pub tab_on: ButtonStyle,
 
     pub text_size: f32,
     pub small_text_size: f32,
@@ -139,6 +143,9 @@ pub struct Theme {
     pub badge: WidgetVisuals,
     /// Drawn over the window behind a modal dialog.
     pub modal_backdrop: Color,
+    /// The palette it was made from (`from_palette`), for drawing in its colours by name
+    /// (`named_color`).
+    pub palette: Option<Palette>,
 }
 
 /// The colours a theme is made from: Task Proxy's seven (and Web UI's).
@@ -253,6 +260,17 @@ fn text_on(bg: Color) -> Color {
 
 /// A button style from `base` with readable text on every state: the base moved away from the
 /// text colour until its idle, hovered and pressed looks all read at 4.5:1.
+/// A button on `bg` in `text` (moved until it reads), with a `border`: lighter when hovered,
+/// darker when pressed, as `ButtonStyle::from_color`.
+fn raised_button(bg: Color, text: Color, border: Color) -> ButtonStyle {
+    let mut style = ButtonStyle::from_color(bg, text);
+    for v in [&mut style.idle, &mut style.hovered, &mut style.active] {
+        v.text = readable(text, &[v.bg], 4.5);
+        v.border = border;
+    }
+    style
+}
+
 fn readable_button(base: Color) -> ButtonStyle {
     let text = text_on(base);
     let away = if text == Color::WHITE { Color::BLACK } else { Color::WHITE };
@@ -323,6 +341,8 @@ impl Theme {
             button: ButtonStyle::from_color(Color::rgb(0.21, 0.21, 0.25), text),
             button_on: ButtonStyle::from_color(Color::rgb(0.22, 0.36, 0.62), Color::WHITE),
             danger: ButtonStyle::from_color(Color::rgb(0.55, 0.16, 0.16), Color::WHITE),
+            tab: ButtonStyle::from_color(Color::rgb(0.18, 0.18, 0.215), text),
+            tab_on: ButtonStyle::from_color(Color::rgb(0.22, 0.36, 0.62), Color::WHITE),
             text_size: 14.0,
             small_text_size: 12.0,
             heading_size: 17.0,
@@ -356,6 +376,7 @@ impl Theme {
             error: WidgetVisuals { bg: Color::rgb(0.29, 0.09, 0.09), text: Color::rgb(1.0, 0.86, 0.86), border: Color::rgb(0.92, 0.36, 0.36) },
             badge: WidgetVisuals { bg: Color::rgb(0.75, 0.16, 0.16), text: Color::WHITE, border: Color::rgb(0.105, 0.105, 0.125) },
             modal_backdrop: Color::rgba(0.0, 0.0, 0.0, 0.5),
+            palette: None,
         }
     }
 
@@ -396,6 +417,26 @@ impl Theme {
             heading_colors[1] = highlight_mark(heading_colors[1], strong_text, &panels);
         }
         let dark = Theme::dark();
+        // Code, terminals and messages light on light themes, dark on dark ones, their text kept
+        // readable on them (2026-12-03: every theme's were the dark theme's)
+        let (mut code, mut terminal) = if p.dark { (crate::widgets::CodeTheme::dark(), crate::widgets::TerminalTheme::dark()) } else { (crate::widgets::CodeTheme::light(), crate::widgets::TerminalTheme::light()) };
+        code.text = readable(code.text, &[code.bg], 4.5);
+        code.palette = code.palette.iter().map(|&c| readable(c, &[code.bg], 4.5)).collect();
+        code.line_number = readable(code.line_number, &[code.gutter_bg], 4.5);
+        code.line_number_active = readable(code.line_number_active, &[code.gutter_bg], 4.5);
+        terminal.fg = readable(terminal.fg, &[terminal.bg], 4.5);
+        terminal.link = readable(terminal.link, &[terminal.bg], 4.5);
+        let message = |bg: Color, text: Color, border: Color| WidgetVisuals { bg, text: readable(text, &[bg], 4.5), border: readable(border, &[bg], 3.0) };
+        let (info, success, warning, error) = if p.dark {
+            (dark.info, dark.success, dark.warning, dark.error)
+        } else {
+            (
+                message(Color::rgb(0.91, 0.94, 1.0), Color::rgb(0.05, 0.20, 0.45), Color::rgb(0.15, 0.40, 0.85)),
+                message(Color::rgb(0.90, 0.97, 0.92), Color::rgb(0.05, 0.30, 0.12), Color::rgb(0.15, 0.55, 0.28)),
+                message(Color::rgb(1.0, 0.96, 0.85), Color::rgb(0.40, 0.25, 0.0), Color::rgb(0.72, 0.48, 0.0)),
+                message(Color::rgb(1.0, 0.92, 0.92), Color::rgb(0.50, 0.08, 0.08), Color::rgb(0.80, 0.20, 0.20)),
+            )
+        };
         Theme {
             panel_bg: bg,
             group_bg,
@@ -416,9 +457,14 @@ impl Theme {
             scrollbar_hovered: ink.alpha(0.32),
             tooltip_bg,
             popup_bg,
-            button: readable_button(p.button),
+            // A plain button as Web UI draws one with no colour of its own: the surface it's on,
+            // raised (2026-12-04: they were drawn in the palette's button colour, which Web UI
+            // keeps for buttons that ask for it, `Theme::named_color("button")`)
+            button: raised_button(over(bg, ink, 0.13), text, over(bg, ink, 0.28)),
             button_on: readable_button(p.primary),
             danger: readable_button(hex(0xb42828)),
+            tab: readable_button(p.title),
+            tab_on: readable_button(p.active),
             focus_ring: readable(a, &panels, 3.0),
             heading_family: look.heading_family,
             heading_font: None,
@@ -430,6 +476,17 @@ impl Theme {
             texture: look.texture,
             texture_color: ink.alpha(if p.dark { 0.045 } else { 0.06 }),
             segment: look.segment,
+            terminal,
+            code,
+            info,
+            success,
+            warning,
+            error,
+            // (Its ring the panel it's on)
+            badge: WidgetVisuals { border: bg, ..dark.badge },
+            // (Dimming less over light panels, which a dark veil darkens more)
+            modal_backdrop: if p.dark { dark.modal_backdrop } else { Color::rgba(0.0, 0.0, 0.0, 0.35) },
+            palette: Some(*p),
             ..dark
         }
     }
@@ -481,6 +538,28 @@ impl Theme {
 }
 
 impl Theme {
+    /// A colour by the name Web UI gives it (`--color-{name}`, as an icon's `theme:info` names
+    /// one): the palette's (`background`, `title`, `primary`, `secondary`, `tertiary`,
+    /// `active`, `button`), or a message's (`info`, `success`, `warning`, `danger` or `error`).
+    /// Without a palette, its parts come from the theme's own colours. None for another name.
+    pub fn named_color(&self, name: &str) -> Option<Color> {
+        let p = self.palette;
+        Some(match name {
+            "background" => p.map_or(self.panel_bg, |p| p.background),
+            "title" => p.map_or(self.header_bg, |p| p.title),
+            "primary" => p.map_or(self.accent, |p| p.primary),
+            "secondary" => p.map_or(self.accent, |p| p.secondary),
+            "tertiary" => p.map_or(self.accent, |p| p.tertiary),
+            "active" => p.map_or(self.button_on.idle.bg, |p| p.active),
+            "button" => p.map_or(self.button.idle.bg, |p| p.button),
+            "info" => self.info.border,
+            "success" => self.success.border,
+            "warning" => self.warning.border,
+            "danger" | "error" => self.error.border,
+            _ => return None,
+        })
+    }
+
     /// The colours of messages of `variant`.
     pub fn variant(&self, variant: Variant) -> WidgetVisuals {
         match variant {
@@ -523,11 +602,24 @@ impl Default for Theme {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn colours_are_named_as_web_ui_names_them() {
+        let p = Palette::from_hex(true, [0x101010, 0x202020, 0x303030, 0x404040, 0x505050, 0x606060, 0x707070]);
+        let t = Theme::from_palette(&p, &Look::default());
+        assert_eq!(t.named_color("primary"), Some(p.primary));
+        assert_eq!(t.named_color("button"), Some(p.button));
+        assert_eq!(t.named_color("danger"), Some(t.error.border));
+        assert_eq!(t.named_color("nothing"), None);
+        // (Without a palette, from the theme's own)
+        assert_eq!(Theme::dark().named_color("primary"), Some(Theme::dark().accent));
+    }
+
     /// Everything wrong with how readable a theme's colours are: text and weak text on every
     /// background, button text on each state, links (the accent) and headings on the panels,
     /// and the focus ring at 3:1 there.
     pub(crate) fn unreadable(t: &Theme) -> Vec<String> {
         let mut bad = Vec::new();
+        let mut wrong: Vec<String> = Vec::new();
         let mut check = |what: &str, fg: Color, bg: Color, ratio: f32| {
             let c = contrast(fg, bg);
             if c < ratio {
@@ -544,7 +636,30 @@ pub(crate) mod tests {
         for bg in [t.panel_bg, t.group_bg, t.header_bg, t.field_bg, t.popup_bg, t.tooltip_bg, t.code_bg] {
             check("link", t.link, bg, 4.5);
         }
-        for style in [t.button, t.button_on, t.danger] {
+        // Code, terminals and messages: as light or dark as the theme, their text readable
+        // (2026-12-03: light themes had the dark theme's)
+        let dark = t.is_dark();
+        if (luminance(t.code.bg) < 0.18) != dark || (luminance(t.terminal.bg) < 0.18) != dark {
+            wrong.push("code or terminal not as light as the theme".to_string());
+        }
+        check("code text", t.code.text, t.code.bg, 4.5);
+        for (k, &c) in t.code.palette.iter().enumerate() {
+            check(&format!("code class {k}"), c, t.code.bg, 4.5);
+        }
+        check("line numbers", t.code.line_number, t.code.gutter_bg, 4.5);
+        check("terminal text", t.terminal.fg, t.terminal.bg, 4.5);
+        for (v, name) in [(t.info, "info"), (t.success, "success"), (t.warning, "warning"), (t.error, "error")] {
+            check(name, v.text, v.bg, 4.5);
+            check(&format!("{name} stripe"), v.border, v.bg, 3.0);
+            if (luminance(v.bg) < 0.18) != dark {
+                wrong.push(format!("{name} not as light as the theme"));
+            }
+        }
+        check("badge", t.badge.text, t.badge.bg, 4.5);
+        if t.badge.border != t.panel_bg {
+            wrong.push("badge ring not the panel".to_string());
+        }
+        for style in [t.button, t.button_on, t.danger, t.tab, t.tab_on] {
             for v in [style.idle, style.hovered, style.active] {
                 check("button", v.text, v.bg, 4.5);
             }
@@ -565,6 +680,7 @@ pub(crate) mod tests {
                 check("highlighted heading", t.strong_text, over(bg, t.heading_colors[1], HIGHLIGHT_ALPHA), 4.5);
             }
         }
+        bad.extend(wrong);
         bad
     }
 

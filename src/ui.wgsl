@@ -43,6 +43,13 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: QuadIn) -> VOut {
     );
     let c = corners[vi];
     var p = mix(q.rect.xy, q.rect.zw, c);
+    if (q.kind == 1u || q.kind == 8u) && q.radius_border.x != 0.0 {
+        // A glyph of turned text: turned by `radius` (radians, clockwise) round its centre
+        let mid = (q.rect.xy + q.rect.zw) * 0.5;
+        let a = q.radius_border.x;
+        let d = p - mid;
+        p = mid + vec2<f32>(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
+    }
     if q.kind == 7u {
         // Four corners round in order: the first two in rect, the last two in uv
         p = mix(mix(q.rect.xy, q.rect.zw, c.x), mix(q.uv.zw, q.uv.xy, c.x), c.y);

@@ -17,6 +17,12 @@
 //!   `fina`, and Syriac Alaph's `fin2`, `fin3` and `med2`), with the features applied in
 //!   HarfBuzz's stages for the script; Syriac, Mongolian, N'Ko, Sogdian and the other joining
 //!   scripts too.
+//! - **Indic, Khmer, Myanmar and the Universal Shaping Engine** (`indic`, `khmer`, `universal`),
+//!   ported from HarfBuzz 15.0.0's: syllables found by each shaper's grammar, dotted circles for broken
+//!   ones, letters and matras put in visual order, reph, half, below-base, post-base and
+//!   pre-base forms, and the features applied in HarfBuzz's stages with its reordering between
+//!   them, for Devanagari, Bengali, Tamil and the other Indic scripts, Khmer, Myanmar, and
+//!   Tibetan, Javanese, Balinese, Sinhala and the rest.
 //! - **The shaper HarfBuzz would pick:** Syriac, and the scripts HarfBuzz gives its Indic,
 //!   Myanmar and Universal shapers, are shaped as its default shaper shapes Latin when the
 //!   font's GSUB has only DFLT or latn for them (Syriac only DFLT): their letters don't join,
@@ -30,8 +36,14 @@
 //! offset it can't read is never taken for a null one.
 //!
 //! Glyphs come back in logical order with their advances; ordering right-to-left runs for
-//! display is the caller's (the bidi algorithm's). Scripts that reorder letters, such as
-//! Devanagari, are shaped without reordering.
+//! display is the caller's (the bidi algorithm's). Right to left, characters with a mirrored
+//! character the font has (brackets) are drawn as it, and the rest take `rtlm`; every run takes
+//! `ltra` and `ltrm`, or `rtla`, as HarfBuzz applies them.
+//!
+//! Parts are ported from HarfBuzz (the shapers' logic and, through its own generators, their
+//! character tables), under HarfBuzz's licence (`tools/harfbuzz/COPYING`, MIT-Modern-Variant);
+//! the tables also hold Unicode's character data (Unicode-3.0) and Microsoft's additions to it
+//! for the Universal Shaping Engine (`tools/harfbuzz/ms-use/COPYING`, MIT).
 
 #[cfg(feature = "arabic")]
 mod arabic;
@@ -39,8 +51,13 @@ mod buffer;
 mod context;
 mod gpos;
 mod gsub;
+mod indic;
+mod khmer;
 mod layout;
 mod normalize;
+mod syllabic;
+mod syllabic_tables;
+mod universal;
 
 use buffer::Run;
 use fabric_font::{Font, Tag};
@@ -61,6 +78,8 @@ pub(crate) struct Work {
     left: std::cell::Cell<usize>,
     units: usize,
     ran_out: std::cell::Cell<bool>,
+    /// HarfBuzz's buffer serial, which ligature ids come from.
+    serial: std::cell::Cell<u8>,
 }
 
 /// The work a run may do for each of its characters (and for 16 more, so a short run has room
@@ -70,7 +89,19 @@ const WORK_PER_CHAR: usize = 8192;
 
 impl Work {
     pub fn new(units: usize) -> Work {
-        Work { left: std::cell::Cell::new(units), units, ran_out: std::cell::Cell::new(false) }
+        Work { left: std::cell::Cell::new(units), units, ran_out: std::cell::Cell::new(false), serial: std::cell::Cell::new(0) }
+    }
+    /// A new ligature id, 1 to 7 (as HarfBuzz's `_hb_allocate_lig_id` takes the run's next
+    /// serial number, skipping 0).
+    pub fn lig_id(&self) -> u8 {
+        loop {
+            let next = self.serial.get().wrapping_add(1);
+            let next = if next == 0 { 1 } else { next };
+            self.serial.set(next);
+            if next & 0x07 != 0 {
+                return next & 0x07;
+            }
+        }
     }
     /// Takes `n` units; false once there are none left.
     pub fn spend(&self, n: usize) -> bool {
@@ -95,7 +126,11 @@ pub(crate) const GLOBAL: u32 = 1;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Glyph {
     pub id: u16,
-    /// The index (in the characters shaped) of the first character it draws.
+    /// The index (in the characters shaped) of the first character it draws. Clusters merge as
+    /// HarfBuzz's monotone-characters level (`HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS`)
+    /// merges them: where characters compose or decompose, marks are put in order, or glyphs
+    /// ligate, they take the smallest, so clusters never go backwards; a mark otherwise keeps
+    /// its own (checked against HarfBuzz 2026-12-03).
     pub cluster: usize,
     /// How far the pen moves after it.
     pub advance: f32,
@@ -104,7 +139,8 @@ pub struct Glyph {
     pub y_offset: f32,
     /// A mark placed on another glyph: that glyph's index here, and where the mark goes from
     /// that glyph's origin, adjustments made to the mark after it was placed included (its own
-    /// offsets are then 0).
+    /// offsets are then 0). While GPOS runs, the vertical part is the mark's height from the
+    /// baseline instead (see `gpos::height`).
     pub attach: Option<(usize, f32, f32)>,
     /// Not drawn and takes no room: a joiner or other format character the font has no use for.
     pub hidden: bool,
@@ -113,29 +149,69 @@ pub struct Glyph {
     pub(crate) ignorable: u8,
     pub(crate) mask: u32,
     pub(crate) class: u8,
-    pub(crate) components: u8,
-    /// A mark a ligature formed around: which of the ligature's letters it belongs to.
-    pub(crate) component: Option<u8>,
-    /// Cursive attachment: the glyph this one's joined to, and how far above that glyph it sits.
+    /// Which ligature it's in and where, as HarfBuzz keeps it (`lig_props`): a ligature id in
+    /// the top 3 bits; for a ligature, `IS_LIG_BASE` and how many letters it's of in the low 4;
+    /// for a mark a ligature formed around, which of its letters (from 1) the mark is on, and
+    /// for one of a multiple substitution's glyphs, which (from 0), in the low 4. See the
+    /// `lig_*` methods.
+    pub(crate) lig_props: u8,
+    /// Cursive attachment: the glyph this one's joined to, and how far above that glyph joining
+    /// put it (its y offset holds its own moves since). Never set with `attach`.
     pub(crate) cursive: Option<(usize, f32)>,
-    /// What a substitution made it, as far as placing marks needs to know.
-    pub(crate) formed: Formed,
     /// A space the font hasn't got, drawn with U+0020's glyph: how wide.
     pub(crate) space: Option<normalize::Space>,
+    /// The syllable it's in, as the Indic, Khmer, Myanmar and Universal shapers find them
+    /// (`syllabic`): a number from 1 to 15 in the high 4 bits, its kind in the low (0: none).
+    pub(crate) syllable: u8,
+    /// Its character's category and position to those shapers (`syllabic_tables`).
+    pub(crate) category: u8,
+    pub(crate) position: u8,
+    /// What substitutions made of it, as HarfBuzz keeps it: `SUBSTITUTED`, `LIGATED`,
+    /// `MULTIPLIED`.
+    pub(crate) props: u8,
+    /// A word starts after its character (a control, number, punctuation, symbol or space), as
+    /// the Indic shaper asks before a left matra.
+    pub(crate) word_ends: bool,
+    /// Its character is a mark (Unicode's general category M*), as the Universal shaper asks
+    /// after a ZWNJ.
+    pub(crate) unicode_mark: bool,
 }
 
-/// What a substitution made a glyph: what HarfBuzz keeps as a glyph's ligature id and whether
-/// it's one of a multiple substitution's glyphs, which a mark looking for its base needs.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum Formed {
-    #[default]
-    Other,
-    /// A ligature of letters (HarfBuzz gives it a ligature id), or a glyph a multiple
-    /// substitution made of one.
-    Ligature,
-    /// One of the glyphs a multiple substitution put in place of one, and which (counted in 4
-    /// bits, as HarfBuzz counts it).
-    Part(u8),
+/// A substitution replaced the glyph (cleared by the Universal shaper between its stages).
+pub(crate) const SUBSTITUTED: u8 = 1;
+/// A ligature substitution made it.
+pub(crate) const LIGATED: u8 = 2;
+/// A multiple substitution made it (one of several glyphs in place of one).
+pub(crate) const MULTIPLIED: u8 = 4;
+
+/// A ligature's own `lig_props` bit.
+pub(crate) const IS_LIG_BASE: u8 = 0x10;
+
+impl Glyph {
+    /// Its ligature id: the ligature it is, or that it's a mark formed around (0: none).
+    pub(crate) fn lig_id(&self) -> u8 {
+        self.lig_props >> 5
+    }
+    /// Which letter of its ligature it's on (from 1), or which of a multiple substitution's
+    /// glyphs it is (from 0); 0 for a ligature itself.
+    pub(crate) fn lig_comp(&self) -> u8 {
+        if self.lig_props & IS_LIG_BASE != 0 { 0 } else { self.lig_props & 0x0f }
+    }
+    /// How many letters it's of: a ligature's count (in 4 bits), 1 for any other glyph.
+    pub(crate) fn lig_num_comps(&self) -> u8 {
+        if self.class == layout::LIGATURE && self.lig_props & IS_LIG_BASE != 0 { self.lig_props & 0x0f } else { 1 }
+    }
+    /// How many letters it adds to a ligature it becomes part of: none for a multiple
+    /// substitution's glyph after its first (HarfBuzz's issue 4969).
+    pub(crate) fn lig_num_comps_in_ligation(&self) -> u8 {
+        if self.props & MULTIPLIED != 0 && self.lig_comp() != 0 { 0 } else { self.lig_num_comps() }
+    }
+    pub(crate) fn set_lig_for_ligature(&mut self, id: u8, comps: usize) {
+        self.lig_props = id << 5 | IS_LIG_BASE | (comps & 0x0f) as u8;
+    }
+    pub(crate) fn set_lig_for_mark(&mut self, id: u8, comp: usize) {
+        self.lig_props = id << 5 | (comp & 0x0f) as u8;
+    }
 }
 
 /// The OpenType script tag for an ISO 15924 script code ("Latn" is `latn`, Hiragana and
@@ -162,7 +238,9 @@ pub fn script_tag(iso: &str) -> Tag {
 /// Format characters that take no room: joiners, bidi marks, the byte order mark and soft
 /// hyphen. (Variation selectors are dropped before shaping.)
 fn is_ignorable(c: char) -> bool {
-    matches!(c as u32, 0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF0..=0xFFF8 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+    // (Not U+180F, Mongolian's fourth variation selector, which HarfBuzz draws: 2026-12-03, it
+    // was hidden)
+    matches!(c as u32, 0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF0..=0xFFF8 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
 }
 
 /// The characters HarfBuzz takes for default-ignorable when lookups match: Unicode's
@@ -197,19 +275,21 @@ fn joining(script: Tag) -> bool {
 /// Whether the run's letters take their joined forms (with the `arabic` feature): a joining
 /// script, unless HarfBuzz shapes it with its default shaper (see [`normalize::shaper`]), which
 /// doesn't join letters. Arabic and Syriac are shaped as HarfBuzz's Arabic shaper shapes them,
-/// the rest (Mongolian, N'Ko and the others) as its Universal Shaping Engine does.
+/// the rest (Mongolian, N'Ko and the others) as its Universal Shaping Engine does
+/// (`universal`).
+#[cfg(feature = "arabic")]
 fn joins(script: Tag, shaper: Shaper) -> bool {
     shaper != Shaper::Default && joining(script)
 }
 
-/// The GSUB features shaping `script` applies, in HarfBuzz's stages, and the steps finding out
-/// whether the font has `rclt` took. Most scripts' are one stage. HarfBuzz's Arabic shaper
-/// applies `ccmp` and `locl`, then each joined form in turn, then `rlig` (alone, for Arabic),
-/// then `calt` (with `rclt`, `liga` and the rest when the font has `rclt`), then the rest; all
-/// but `rclt` "manual ZWJ", so their input doesn't pass over ZWJ. Its Universal Shaping Engine
-/// applies `ccmp` and `locl`, then the joined forms, then the rest.
-fn gsub_features(script: Tag, shaper: Shaper, gsub: &Table, gpos: Option<&Table>) -> (Vec<Feature>, usize) {
-    let f = |tag: &[u8; 4], mask: u32, stage: u8, auto_zwj: bool| Feature { tag: *tag, mask, stage, auto_zwj };
+/// The GSUB features shaping `script` applies (with a shaper that doesn't find syllables), in
+/// HarfBuzz's stages, and the steps finding out whether the font has `rclt` took. Most scripts'
+/// are one stage. HarfBuzz's Arabic shaper applies `ccmp` and `locl`, then each joined form in
+/// turn, then `rlig` (alone, for Arabic), then `calt` (with `rclt`, `liga` and the rest when the
+/// font has `rclt`), then the rest; all but `rclt` "manual ZWJ", so their input doesn't pass
+/// over ZWJ.
+fn gsub_features(script: Tag, shaper: Shaper, gsub: &Table, gpos: Option<&Table>, rtl: bool) -> (Vec<Feature>, usize) {
+    let f = |tag: &[u8; 4], mask: u32, stage: u8, auto_zwj: bool| Feature { tag: *tag, mask, stage, auto_zwj, auto_zwnj: true, per_syllable: false };
     #[cfg(feature = "arabic")]
     let forms = [(b"isol", arabic::ISOL), (b"fina", arabic::FINA), (b"fin2", arabic::FIN2), (b"fin3", arabic::FIN3), (b"medi", arabic::MEDI), (b"med2", arabic::MED2), (b"init", arabic::INIT)];
     #[cfg(not(feature = "arabic"))]
@@ -235,24 +315,52 @@ fn gsub_features(script: Tag, shaper: Shaper, gsub: &Table, gpos: Option<&Table>
             stage += 1;
         }
         v.extend([f(b"liga", GLOBAL, stage, false), f(b"clig", GLOBAL, stage, false), f(b"mset", GLOBAL, stage, false), f(b"rclt", GLOBAL, stage, true)]);
+        // (After the direction's features, in a stage of their own: HarfBuzz's Arabic shaper
+        // pauses after them)
+        for x in &mut v {
+            x.stage += 1;
+        }
+        v.extend(direction_features(rtl));
         return (v, steps);
     }
     let rest = [b"rlig", b"rclt", b"calt", b"liga", b"clig"];
-    if joins(script, shaper) {
-        let mut v = vec![f(b"ccmp", GLOBAL, 0, true), f(b"locl", GLOBAL, 0, true)];
-        v.extend(forms.iter().filter(|(tag, _)| matches!(*tag, b"isol" | b"init" | b"medi" | b"fina")).map(|&(tag, mask)| f(tag, mask, 1, true)));
-        v.extend(rest.iter().map(|tag| f(tag, GLOBAL, 2, true)));
-        return (v, 0);
-    }
     let mut v = vec![f(b"ccmp", GLOBAL, 0, true), f(b"locl", GLOBAL, 0, true)];
     v.extend(rest.iter().map(|tag| f(tag, GLOBAL, 0, true)));
+    v.extend(direction_features(rtl));
     (v, 0)
+}
+
+/// Mirrored forms' features, which HarfBuzz applies to every script before the shaper's own:
+/// `ltra` and `ltrm` left to right, `rtla` right to left, and `rtlm` to the glyphs whose
+/// characters weren't mirrored (`RTLM`, see `normalize::mirror`), all in the first stage (2026-12-03: none
+/// were applied, so a Phags-pa font's mirrored forms weren't drawn).
+fn direction_features(rtl: bool) -> Vec<Feature> {
+    if rtl {
+        vec![Feature::global(*b"rtla"), Feature { mask: RTLM, ..Feature::global(*b"rtlm") }]
+    } else {
+        vec![Feature::global(*b"ltra"), Feature::global(*b"ltrm")]
+    }
+}
+
+/// The mask of glyphs `rtlm` applies to.
+pub(crate) const RTLM: u32 = 1 << 16;
+
+/// The features HarfBuzz adds for every script after the shaper's own (`common_features` and
+/// `horizontal_features`), those GSUB has: applied to every glyph, together, in the plan's last
+/// stage, but for those the shaper added before (`ccmp` and `locl`), which keep their stage.
+/// `liga` too, unless the shaper turns it off (Indic, Khmer).
+pub(crate) fn syllabic_common_features(p: &mut syllabic::Plan, liga: bool) {
+    for tag in [b"ccmp", b"locl", b"rlig", b"calt", b"clig", b"liga", b"rclt"] {
+        if liga || tag != b"liga" {
+            p.add(tag, syllabic::GLOBAL_F, 0);
+        }
+    }
 }
 
 /// Whether HarfBuzz's `shaper` kerns from a `kern` table (when GPOS doesn't kern the script):
 /// its Thai, Indic, Khmer, Myanmar and Universal shapers don't.
 fn kerns_by_table(shaper: Shaper) -> bool {
-    !matches!(shaper, Shaper::Thai | Shaper::Syllabic)
+    shaper != Shaper::Thai && !shaper.syllabic()
 }
 
 /// Kerns pairs from the font's `kern` table, as HarfBuzz does when GPOS has no `kern` feature for
@@ -312,6 +420,13 @@ fn is_variation_selector(c: char) -> bool {
 /// Shapes `chars` (one run: one font, one script, one direction) with `font`. `script` is its
 /// OpenType tag (see [`script_tag`]); `rtl` says the run is right to left, which cursive joins
 /// (Arabic, Nastaliq) depend on.
+///
+/// Its time is in step with the run's length, whatever the font: each character (and 16 more)
+/// gives the run a fixed amount of work for the font's lookups, and lookups past what the run
+/// was given are left out (its glyphs placed as they are). There's no ceiling for the whole run
+/// beyond that, as a long run of a font with many lookups (Nastaliq) needs all of it: a caller
+/// shaping text of any length (a file, a paste) bounds the runs it shapes or how often, as
+/// Fabric UI's editor lays out only the part of a line in view.
 pub fn shape(font: &Font, chars: &[char], script: Tag, rtl: bool) -> Vec<Glyph> {
     shape_counted(font, chars, script, rtl).0
 }
@@ -319,7 +434,7 @@ pub fn shape(font: &Font, chars: &[char], script: Tag, rtl: bool) -> Vec<Glyph> 
 /// What shaping a run took: units of work, whether they ran out (lookups were cut off), and
 /// glyphs moved in the buffer.
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code, reason = "read by the tests that check shaping does only the work it's charged"))]
 pub(crate) struct Counts {
     pub work: usize,
     pub ran_out: bool,
@@ -352,28 +467,62 @@ pub(crate) fn shape_counted(font: &Font, chars: &[char], script: Tag, rtl: bool)
             work.spend(steps);
             has
         });
-    let (shaper, zero, steps) = normalize::shaper(script, gsub.as_ref());
+    let (shaper, zero, chosen, steps) = normalize::shaper(script, gsub.as_ref());
     work.spend(steps);
-    let text = normalize::normalize(font, chars, shaper, has_gpos_mark, &work);
+    let mut text = normalize::chars(chars);
+    // (Vowels that look like another get a dotted circle between them, before normalising)
+    if matches!(shaper, Shaper::Indic | Shaper::Universal) {
+        text = syllabic::vowel_constraints(text, script);
+    }
+    if rtl {
+        normalize::mirror(font, &mut text);
+    }
+    let text = normalize::normalize(font, text, shaper, has_gpos_mark, &work);
     let mut buf: Vec<Glyph> = Vec::with_capacity(text.len());
     // Each glyph's character, after normalising
     let mut glyph_chars: Vec<char> = Vec::with_capacity(text.len());
-    for &normalize::Char { c, cluster, space, passable, .. } in &text {
+    for &normalize::Char { c, cluster, space, passable, source, props, rtlm, .. } in &text {
         if is_variation_selector(c) {
             continue;
         }
         let id = font.glyph_index(c);
         // GDEF's class (0 for a glyph it leaves out), or for a font without GDEF classes one
-        // guessed from the character as HarfBuzz guesses it: a mark only for a nonspacing mark
-        // that isn't default-ignorable
+        // guessed from the character's properties as HarfBuzz guesses it: a mark only for a
+        // nonspacing mark that isn't default-ignorable
         let class = if gdef.has_classes() {
             gdef.class(id)
-        } else if fabric_unicode::is_nonspacing_mark(c) && !is_default_ignorable(c) {
+        } else if fabric_unicode::is_nonspacing_mark(props) && !is_default_ignorable(props) {
             MARK
         } else {
             BASE
         };
-        buf.push(Glyph { id, cluster, advance: 0.0, x_offset: 0.0, y_offset: 0.0, attach: None, hidden: is_ignorable(c), ignorable: ignorable_flags(c, passable), mask: GLOBAL, class, components: 1, component: None, cursive: None, formed: Formed::Other, space });
+        // Its category and position to the syllabic shapers
+        let (category, position) = match shaper {
+            Shaper::Indic | Shaper::Khmer | Shaper::Myanmar => syllabic::lookup(syllabic_tables::INDIC, source, (indic::cat::X, indic::pos::END)),
+            Shaper::Universal => (syllabic::lookup(syllabic_tables::USE, source, universal::cat::O), 0),
+            _ => (0, 0),
+        };
+        buf.push(Glyph {
+            id,
+            cluster,
+            advance: 0.0,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            attach: None,
+            hidden: is_ignorable(c),
+            ignorable: ignorable_flags(c, passable),
+            mask: if rtlm { GLOBAL | RTLM } else { GLOBAL },
+            class,
+            lig_props: 0,
+            cursive: None,
+            space,
+            syllable: 0,
+            category,
+            position,
+            props: 0,
+            word_ends: syllabic::word_ends(props),
+            unicode_mark: fabric_unicode::is_mark(props),
+        });
         glyph_chars.push(c);
     }
 
@@ -384,25 +533,98 @@ pub(crate) fn shape_counted(font: &Font, chars: &[char], script: Tag, rtl: bool)
     #[cfg(not(feature = "arabic"))]
     let _ = &glyph_chars;
 
-    let mut run = Run::new(buf, &work);
-    if let Some(gsub) = gsub {
-        let (features, steps) = gsub_features(script, shaper, &gsub, gpos.as_ref());
-        work.spend(steps);
-        let (lookups, steps) = gsub.lookups_counted(script, None, &features);
-        work.spend(steps);
-        for l in lookups {
-            gsub::apply_lookup(&gsub, &gdef, &mut run, l.index, l.mask, l.auto_zwj, &work);
+    // GSUB, stage by stage, with the shaper's work between stages
+    let has = |tag: &[u8; 4]| {
+        [gsub.as_ref(), gpos.as_ref()].into_iter().flatten().any(|t| {
+            let (has, steps) = t.has_feature(script, None, *tag);
+            work.spend(steps);
+            has
+        })
+    };
+    let plan = match shaper {
+        Shaper::Indic => Some(indic::plan()),
+        Shaper::Khmer => Some(khmer::khmer_plan()),
+        Shaper::Myanmar => Some(khmer::myanmar_plan()),
+        Shaper::Universal => Some(universal::plan()),
+        _ => None,
+    };
+    let (features, pauses) = match (&plan, &gsub) {
+        (Some(plan), _) => (plan.features.iter().copied().chain(direction_features(rtl)).collect(), plan.pauses.clone()),
+        (None, Some(gsub)) => {
+            let (features, steps) = gsub_features(script, shaper, gsub, gpos.as_ref(), rtl);
+            work.spend(steps);
+            (features, Vec::new())
+        }
+        (None, None) => (Vec::new(), Vec::new()),
+    };
+    let lookups = match &gsub {
+        Some(gsub) => {
+            let (lookups, steps) = gsub.lookups_counted(script, None, &features);
+            work.spend(steps);
+            lookups
+        }
+        None => Vec::new(),
+    };
+    // What the pauses need to know of the font
+    let indic = plan.as_ref().filter(|_| shaper == Shaper::Indic).map(|p| indic::Indic::new(script, chosen, p, has, font));
+    let khmer = (shaper == Shaper::Khmer).then(|| khmer::Khmer { masks: [(b"pref", khmer::PREF), (b"blwf", khmer::BLWF), (b"abvf", khmer::ABVF), (b"pstf", khmer::PSTF), (b"cfar", khmer::CFAR)].map(|(t, m)| if has(t) { m } else { 0 }) });
+    let use_rphf = shaper == Shaper::Universal && has(b"rphf");
+    let use_topographical = shaper == Shaper::Universal && !joining(script);
+    let last = lookups.iter().map(|l| l.stage).chain(pauses.iter().map(|p| p.0)).max().unwrap_or(0);
+    let mut moves = 0;
+    let mut glyphs = buf;
+    for stage in 0..=last {
+        if let Some(gsub) = &gsub
+            && lookups.iter().any(|l| l.stage == stage)
+        {
+            let mut run = Run::new(glyphs, &work);
+            for l in lookups.iter().filter(|l| l.stage == stage) {
+                gsub::apply_lookup(gsub, &gdef, &mut run, l, &work);
+            }
+            moves += run.moves;
+            glyphs = run.into_vec();
+        }
+        let ctx = syllabic::Ctx { font, gsub: gsub.as_ref(), lookups: &lookups, script, work: &work };
+        for &(_, pause) in pauses.iter().filter(|p| p.0 == stage) {
+            use syllabic::Pause;
+            match pause {
+                Pause::Syllables => match shaper {
+                    Shaper::Indic => indic::setup_syllables(&mut glyphs, &work),
+                    Shaper::Khmer => khmer::khmer_syllables(&mut glyphs, &work),
+                    Shaper::Myanmar => khmer::myanmar_syllables(&mut glyphs, &work),
+                    _ => universal::setup_syllables(&mut glyphs, use_rphf, use_topographical, &work),
+                },
+                Pause::IndicInitial => {
+                    if let Some(ind) = &indic {
+                        indic::initial_reordering(ind, &ctx, &mut glyphs);
+                    }
+                }
+                Pause::IndicFinal => {
+                    if let Some(ind) = &indic {
+                        indic::final_reordering(ind, &ctx, &mut glyphs);
+                    }
+                }
+                Pause::Khmer => {
+                    if let Some(k) = &khmer {
+                        khmer::khmer_reorder(k, &ctx, &mut glyphs);
+                    }
+                }
+                Pause::Myanmar => khmer::myanmar_reorder(&ctx, &mut glyphs),
+                Pause::UseRphf => universal::record_rphf(&mut glyphs, use_rphf),
+                Pause::UsePref => universal::record_pref(&mut glyphs),
+                Pause::UseReorder => universal::reorder(&ctx, &mut glyphs),
+                Pause::ClearSubstituted => universal::clear_substituted(&mut glyphs),
+            }
         }
     }
-    let moves = run.moves;
-    let mut buf = run.into_vec();
+    let mut buf = glyphs;
 
     for g in buf.iter_mut() {
         g.advance = if g.hidden { 0.0 } else { font.advance(g.id) };
         // A space drawn with U+0020's glyph takes its own width, unless it became part of a
         // ligature
         if let Some(space) = g.space
-            && g.components <= 1
+            && g.props & LIGATED == 0
         {
             g.advance = space.advance(font, g.advance);
         }
@@ -418,7 +640,7 @@ pub(crate) fn shape_counted(font: &Font, chars: &[char], script: Tag, rtl: bool)
     // positions; `mark` and `mkmk` are "manual ZWJ"
     let mut gpos_kerns = false;
     if let Some(gpos) = gpos {
-        let features: Vec<Feature> = [*b"kern", *b"mark", *b"mkmk", *b"curs", *b"dist", *b"abvm", *b"blwm"].into_iter().map(|tag| Feature { tag, mask: GLOBAL, stage: 0, auto_zwj: !matches!(&tag, b"mark" | b"mkmk") }).collect();
+        let features: Vec<Feature> = [*b"kern", *b"mark", *b"mkmk", *b"curs", *b"dist", *b"abvm", *b"blwm"].into_iter().map(|tag| Feature { auto_zwj: !matches!(&tag, b"mark" | b"mkmk"), auto_zwnj: !matches!(&tag, b"mark" | b"mkmk"), ..Feature::global(tag) }).collect();
         let (has, steps) = gpos.has_feature(script, None, *b"kern");
         work.spend(steps);
         gpos_kerns = has;
@@ -427,7 +649,7 @@ pub(crate) fn shape_counted(font: &Font, chars: &[char], script: Tag, rtl: bool)
         for l in lookups {
             gpos::apply_lookup(&gpos, &gdef, &mut buf, l.index, l.mask, l.auto_zwj, &work, rtl);
         }
-        let steps = gpos::resolve_cursive(&mut buf);
+        let steps = gpos::resolve_attachments(&mut buf, rtl);
         layout::done(steps);
         work.spend(steps);
     }
@@ -438,12 +660,22 @@ pub(crate) fn shape_counted(font: &Font, chars: &[char], script: Tag, rtl: bool)
         zero_mark_advances(&mut buf, hang);
     }
     // Adjustments made to a glyph placed on another after it was placed move it from where it
-    // was placed (as HarfBuzz adds them up)
-    for g in buf.iter_mut() {
-        if let Some((base, dx, dy)) = g.attach {
-            g.attach = Some((base, dx + g.x_offset, dy + g.y_offset));
+    // was placed (as HarfBuzz adds them up). Across the line, a mark keeps the height it was
+    // given (its glyph's height then, and its own moves since), whatever moves its glyph up or
+    // down afterwards, as HarfBuzz places marks since its issue 5514; along it, it moves with
+    // its glyph.
+    let mut heights = vec![0f32; buf.len()];
+    for i in 0..buf.len() {
+        let g = &mut buf[i];
+        if let Some((base, dx, height)) = g.attach {
+            let height = height + g.y_offset;
+            heights[i] = height;
+            let from = heights.get(base).copied().filter(|_| base < i).unwrap_or(0.0);
+            g.attach = Some((base, dx + g.x_offset, height - from));
             g.x_offset = 0.0;
             g.y_offset = 0.0;
+        } else {
+            heights[i] = g.y_offset;
         }
         if g.hidden {
             g.advance = 0.0;
@@ -457,8 +689,46 @@ pub(crate) fn shape_counted(font: &Font, chars: &[char], script: Tag, rtl: bool)
 pub(crate) mod testing {
     use super::*;
 
+    /// The glyphs drawn and their clusters of `text` shaped as `script`, in a font of 40 glyphs mapping
+    /// characters by `map`, whose GSUB's one script is `in_font`, with `features` applying
+    /// `lookups`.
+    pub fn shaped(in_font: &[u8; 4], script: &[u8; 4], map: &[(u16, u16)], text: &str, features: &[(&[u8; 4], &[u16])], lookups: &[(u16, u16, Vec<Vec<u8>>)]) -> Vec<(u16, usize)> {
+        shaped_classed(in_font, script, map, &[], text, features, lookups)
+    }
+
+    /// A GSUB ligature subtable (format 1) of one ligature: `first` then `rest` become `out`.
+    pub fn one_ligature(first: u16, rest: &[u16], out: u16) -> Vec<u8> {
+        let mut v = vec![1, 8, 1, 14, 1, 1, first as i32, 1, 4, out as i32, rest.len() as i32 + 1];
+        v.extend(rest.iter().map(|&g| g as i32));
+        words(&v)
+    }
+
+    /// A GSUB single substitution subtable (format 1): `from` becomes `to`.
+    pub fn one_for_one(from: u16, to: u16) -> Vec<u8> {
+        words(&[1, 6, to as i32 - from as i32, 1, 1, from as i32])
+    }
+
+    /// `shaped`, with a GDEF giving each glyph in `classes` its class.
+    pub fn shaped_classed(in_font: &[u8; 4], script: &[u8; 4], map: &[(u16, u16)], classes: &[(u16, u16)], text: &str, features: &[(&[u8; 4], &[u16])], lookups: &[(u16, u16, Vec<Vec<u8>>)]) -> Vec<(u16, usize)> {
+        let gsub = layout_in(in_font, features, lookup_list(lookups));
+        let mut tables = vec![(*b"cmap", cmap(map)), (*b"GSUB", gsub)];
+        if !classes.is_empty() {
+            // GDEF 1.0: a class definition of format 2, a range per glyph
+            let mut gdef = vec![1, 0, 12, 0, 0, 0, 2, classes.len() as i32];
+            let mut sorted = classes.to_vec();
+            sorted.sort();
+            for (g, c) in sorted {
+                gdef.extend([g as i32, g as i32, c as i32]);
+            }
+            tables.push((*b"GDEF", words(&gdef)));
+        }
+        let f = font(40, tables);
+        let text: Vec<char> = text.chars().collect();
+        shape(&f, &text, *script, false).iter().filter(|g| !g.hidden).map(|g| (g.id, g.cluster)).collect()
+    }
+
     pub fn glyph(id: u16, class: u8) -> Glyph {
-        Glyph { id, cluster: 0, advance: 0.0, x_offset: 0.0, y_offset: 0.0, attach: None, hidden: false, ignorable: 0, mask: GLOBAL, class, components: 1, component: None, cursive: None, formed: Formed::Other, space: None }
+        Glyph { id, cluster: 0, advance: 0.0, x_offset: 0.0, y_offset: 0.0, attach: None, hidden: false, ignorable: 0, mask: GLOBAL, class, lig_props: 0, cursive: None, space: None, syllable: 0, category: 0, position: 0, props: 0, word_ends: false, unicode_mark: false }
     }
 
     pub fn words(w: &[i32]) -> Vec<u8> {
@@ -508,8 +778,12 @@ pub(crate) mod testing {
         Font::from_bytes(&out, 0).unwrap()
     }
 
-    /// A cmap table (format 4) mapping each character to its glyph, one segment each.
+    /// A cmap table (format 4) mapping each character to its glyph, one segment each, in the
+    /// order of their characters (which a format 4 table's segments must be in, so a map given
+    /// out of order still maps every character).
     pub fn cmap(map: &[(u16, u16)]) -> Vec<u8> {
+        let mut map = map.to_vec();
+        map.sort_by_key(|m| m.0);
         let n = map.len() + 1;
         let mut s = Vec::new();
         for v in [4u16, 0, 0, (n * 2) as u16, 0, 0, 0] {
@@ -864,27 +1138,36 @@ mod tests {
     /// Lookup 1, a context of `input` glyph 0s, applies lookup 0 at its first glyph and its
     /// `far`th in turn, 65,535 times: lookup 0 (`nested`, of `kind`) edits there, moving the
     /// run's gap from one to the other each time (third review).
-    fn edits_far_apart(input: usize, far: usize, nested: Vec<u8>, kind: u16) -> Font {
+    /// A rule matching two a's (glyph 1) whose 65,535 records apply `nested` (a lookup of
+    /// `kind`) at the first, then the second, over and over: in [`far_apart`] text, edits
+    /// `far` glyphs apart. (2026-12-04: the rule matched `far` glyphs itself, which since
+    /// HarfBuzz's limit of 64 a rule is never applied, so the tests checked nothing.)
+    fn edits_far_apart(nested: Vec<u8>, kind: u16) -> Font {
         let records = 65_535usize;
-        let mut context = words(&[1, 8, 1, 14, 1, 1, 0, 1, 4]);
-        be16(&mut context, input as u16);
+        let mut context = words(&[1, 8, 1, 14, 1, 1, 1, 1, 4, 2]);
         be16(&mut context, records as u16);
-        context.extend(vec![0; 2 * (input - 1)]);
+        be16(&mut context, 1);
         for k in 0..records {
-            be16(&mut context, if k % 2 == 0 { 0 } else { far as u16 });
+            be16(&mut context, (k % 2) as u16);
             be16(&mut context, 0);
         }
-        font(10, vec![(*b"GSUB", layout(b"ccmp", 1, &[1], lookup_list(&[(kind, 0, vec![nested]), (5, 0, vec![context])])))])
+        let cmap = testing::cmap(&[(0x61, 1)]);
+        font(10, vec![(*b"cmap", cmap), (*b"GSUB", layout(b"ccmp", 1, &[1], lookup_list(&[(kind, 0, vec![nested]), (5, 0, vec![context])])))])
     }
 
-    /// Glyph 0 becomes glyph 0 again, by multiple substitution.
+    /// `n` characters: a, then ZWSP (which matching passes over) to an a at `far`, then ZWSP.
+    fn far_apart(n: usize, far: usize) -> Vec<char> {
+        (0..n).map(|k| if k == 0 || k == far { 'a' } else { '\u{200B}' }).collect()
+    }
+
+    /// Glyph 1 becomes glyph 1 again, by multiple substitution.
     fn one_for_one() -> Vec<u8> {
-        words(&[1, 8, 1, 14, 1, 1, 0, 1, 0])
+        words(&[1, 8, 1, 14, 1, 1, 1, 1, 1])
     }
 
-    /// Two glyph 0s become one.
+    /// Two glyph 1s become one.
     fn two_into_one() -> Vec<u8> {
-        words(&[1, 8, 1, 14, 1, 1, 0, 1, 4, 0, 2, 0])
+        words(&[1, 8, 1, 14, 1, 1, 1, 1, 4, 1, 2, 1])
     }
 
     /// Every glyph 0 joined to the next by cursive anchors, with the RightToLeft flag: the
@@ -922,7 +1205,7 @@ mod tests {
     fn edits_a_rule_makes_far_apart_are_charged_for_the_glyphs_they_move() {
         // Each edit moved 2,000 glyphs, 130 million in all, charged 6 units each
         let n = 2000;
-        let (_, counts) = shape_counted(&edits_far_apart(n, n - 1, one_for_one(), 2), &vec!['a'; n], *b"latn", false);
+        let (_, counts) = shape_counted(&edits_far_apart(one_for_one(), 2), &far_apart(n, n - 1), *b"latn", false);
         assert!(counts.ran_out && counts.moves <= budget(n) + 2 * n, "{counts:?}");
     }
 
@@ -946,8 +1229,8 @@ mod tests {
             ("rules", many_rules(), vec!['a'; 100]),
             ("nested subtables", nested_subtables(), vec!['a'; 1]),
             ("features", features_listed_over_and_over(), vec!['a'; 1]),
-            ("edits far apart", edits_far_apart(2000, 1999, one_for_one(), 2), vec!['a'; 2000]),
-            ("ligatures far apart", edits_far_apart(2000, 1000, two_into_one(), 4), vec!['a'; 2000]),
+            ("edits far apart", edits_far_apart(one_for_one(), 2), far_apart(2000, 1999)),
+            ("ligatures far apart", edits_far_apart(two_into_one(), 4), far_apart(2000, 1000)),
             ("cursive chain", one_cursive_chain(), vec!['a'; 20_000]),
             ("marks", f.clone(), marks.clone()),
             ("kern table past marks", kerned_by_table(None), marks),
@@ -1368,6 +1651,28 @@ mod tests {
         assert_eq!(placed(false), (Some((0, 200.0, 500.0)), 0.0, 0.0));
     }
 
+    #[test]
+    fn a_mark_keeps_its_height_when_its_glyph_moves_up_or_down_after_it_was_placed() {
+        // Mark 9 on x (1) as above; a single adjustment moves x right 30 and down 320, after
+        // placing the mark or before
+        let cmap = testing::cmap(&[(0x78, 1), (0x301, 9)]);
+        let (_, _, mark) = mark_on_x();
+        let moved = words(&[1, 10, 3, 30, -320, 1, 1, 1]);
+        let placed = |mark_first: bool| {
+            let lookups = if mark_first { [(4, 0, mark.clone()), (1, 0, vec![moved.clone()])] } else { [(1, 0, vec![moved.clone()]), (4, 0, mark.clone())] };
+            let (first, second) = if mark_first { (b"mark", b"kern") } else { (b"kern", b"mark") };
+            let gpos = testing::layout_of(&[(first, &[0]), (second, &[1])], lookup_list(&lookups));
+            let f = font(10, vec![(*b"cmap", cmap.clone()), (*b"GPOS", gpos)]);
+            let g = shape(&f, &chars("x\u{301}"), *b"latn", false);
+            ((g[0].x_offset, g[0].y_offset), g[1].attach)
+        };
+        // Placed first, it moves along with x but stays 500 up, as HarfBuzz places marks since
+        // its issue 5514 (2026-12-03: it went down with x)
+        assert_eq!(placed(true), ((30.0, -320.0), Some((0, 200.0, 820.0))));
+        // Placed after, it goes 500 above where x is then
+        assert_eq!(placed(false), ((30.0, -320.0), Some((0, 200.0, 500.0))));
+    }
+
     /// Mark 9 (U+0301) on x (1): base anchor (250, 500), mark anchor (50, 0).
     fn mark_on_x() -> (u16, u16, Vec<Vec<u8>>) {
         (4, 0, vec![words(&[1, 12, 18, 1, 24, 36, 1, 1, 9, 1, 1, 1, 1, 0, 6, 1, 50, 0, 1, 4, 1, 250, 500])])
@@ -1505,9 +1810,49 @@ mod tests {
     }
 
     #[test]
+    fn every_shaper_applies_the_directions_features_and_rtlm_to_characters_not_mirrored() {
+        // `feature` makes a (1) and ( (4) one glyph more, in a font whose one script is `in_font`
+        // and which has ) (6) when `close`
+        let shaped = |feature: &[u8; 4], text: &str, script: &[u8; 4], in_font: &[u8; 4], rtl: bool, close: bool| {
+            let cmap = testing::cmap(if close { &[(0x28, 4), (0x29, 6), (0x61, 1)][..] } else { &[(0x28, 4), (0x61, 1)][..] });
+            let more = (1, 0, vec![words(&[1, 6, 1, 1, 2, 1, 4])]);
+            let gsub = testing::layout_in(in_font, &[(feature, &[0])], lookup_list(&[more]));
+            shape(&font(10, vec![(*b"cmap", cmap), (*b"GSUB", gsub)]), &chars(text), *script, rtl).iter().map(|g| g.id).collect::<Vec<_>>()
+        };
+        let ids = |feature: &[u8; 4], text: &str, script: &[u8; 4], in_font: &[u8; 4], rtl: bool| shaped(feature, text, script, in_font, rtl, false);
+        // (2026-12-03: none were applied.) The default, Indic, Khmer, Myanmar and Universal
+        // shapers' (Tibetan's)
+        for (script, in_font) in [(b"latn", b"latn"), (b"deva", b"dev2"), (b"khmr", b"khmr"), (b"mymr", b"mym2"), (b"tibt", b"tibt")] {
+            let name = std::str::from_utf8(script).unwrap();
+            assert_eq!(ids(b"ltra", "a(", script, in_font, false), vec![2, 5], "{name}");
+            assert_eq!(ids(b"ltrm", "a(", script, in_font, false), vec![2, 5], "{name}");
+            assert_eq!(ids(b"rtla", "a(", script, in_font, false), vec![1, 4], "{name}");
+            assert_eq!(ids(b"rtlm", "a(", script, in_font, false), vec![1, 4], "{name}");
+        }
+        // Right to left (Hebrew's shaper)
+        assert_eq!(ids(b"rtla", "a", b"hebr", b"hebr", true), vec![2]);
+        assert_eq!(ids(b"rtla", "(", b"hebr", b"hebr", true), vec![5]);
+        assert_eq!(ids(b"rtlm", "a", b"hebr", b"hebr", true), vec![2]);
+        assert_eq!(ids(b"ltra", "a", b"hebr", b"hebr", true), vec![1]);
+        // ( becomes ) where the font has it, which `rtlm` then leaves alone; where it hasn't, (
+        // stays and `rtlm` gives its mirrored form (2026-12-03: the text was mirrored before
+        // shaping, so it was drawn as a ) the font hasn't got)
+        assert_eq!(shaped(b"rtlm", "(", b"hebr", b"hebr", true, true), vec![6]);
+        assert_eq!(shaped(b"rtlm", "(", b"hebr", b"hebr", true, false), vec![5]);
+        assert_eq!(shaped(b"rtla", "(", b"hebr", b"hebr", false, true), vec![4]);
+        #[cfg(feature = "arabic")]
+        {
+            assert_eq!(ids(b"rtla", "a", b"arab", b"arab", true), vec![2]);
+            assert_eq!(shaped(b"rtlm", "(", b"arab", b"arab", true, true), vec![6]);
+            assert_eq!(ids(b"rtlm", "a", b"arab", b"arab", true), vec![2]);
+        }
+    }
+
+    #[test]
     fn indic_and_myanmar_runs_take_the_features_of_their_newer_script_tags() {
-        // A font whose one script is `in_font`, where liga makes a and b glyph 3
-        let ids = |script: &[u8; 4], in_font: &[u8; 4]| shape(&letters_in(in_font, &[(b"liga", &[0])], &[a_b_ligature()], vec![]), &chars("ab"), *script, false).iter().map(|g| g.id).collect::<Vec<_>>();
+        // A font whose one script is `in_font`, where calt makes a and b glyph 3 (not liga,
+        // which HarfBuzz's Indic shaper turns off)
+        let ids = |script: &[u8; 4], in_font: &[u8; 4]| shape(&letters_in(in_font, &[(b"calt", &[0])], &[a_b_ligature()], vec![]), &chars("ab"), *script, false).iter().map(|g| g.id).collect::<Vec<_>>();
         assert_eq!(ids(b"deva", b"dev2"), vec![3]);
         assert_eq!(ids(b"deva", b"dev3"), vec![3]);
         assert_eq!(ids(b"mymr", b"mym2"), vec![3]);
@@ -1517,18 +1862,22 @@ mod tests {
 
     #[test]
     fn text_is_normalised_as_the_shaper_harfbuzz_picks_normalises_it() {
-        // e and a combining acute become é where the font has it, as HarfBuzz's default shaper
-        // normalises; its Indic and Universal shapers leave the characters as they are
-        let ids = |script: &[u8; 4], in_gsub: &[u8; 4]| {
+        let ids = |text: &str, script: &[u8; 4], in_gsub: &[u8; 4]| {
             let gsub = testing::layout_in(in_gsub, &[(b"liga", &[])], lookup_list(&[]));
-            let f = font(10, vec![(*b"cmap", testing::cmap(&[(0x65, 1), (0xE9, 3), (0x301, 2)])), (*b"GSUB", gsub)]);
-            shape(&f, &chars("e\u{301}"), *script, false).iter().map(|g| g.id).collect::<Vec<_>>()
+            let map = [(0x65, 1), (0xE9, 3), (0x301, 2), (0xD9A, 4), (0xDCF, 6), (0xDD9, 5), (0xDDC, 7)];
+            let f = font(10, vec![(*b"cmap", testing::cmap(&map)), (*b"GSUB", gsub)]);
+            shape(&f, &chars(text), *script, false).iter().map(|g| g.id).collect::<Vec<_>>()
         };
-        assert_eq!(ids(b"deva", b"DFLT"), vec![3]);
-        assert_eq!(ids(b"tibt", b"latn"), vec![3]);
-        assert_eq!(ids(b"deva", b"dev2"), vec![1, 2]);
-        assert_eq!(ids(b"tibt", b"tibt"), vec![1, 2]);
-        assert_eq!(ids(b"khmr", b"DFLT"), vec![1, 2]);
+        // e and a combining acute become é where the font has it, whichever shaper HarfBuzz
+        // picks (checked against HarfBuzz 15)
+        for (script, in_gsub) in [(b"deva", b"DFLT"), (b"tibt", b"latn"), (b"deva", b"dev2"), (b"tibt", b"tibt"), (b"khmr", b"khmr"), (b"deva", b"dev3"), (b"mymr", b"mym2")] {
+            assert_eq!(ids("e\u{301}", script, in_gsub), vec![3], "{:?}", std::str::from_utf8(script));
+        }
+        // A Sinhala vowel written in two parts becomes one with the default shaper, which the
+        // Universal shaper (HarfBuzz's for Sinhala) leaves in its parts, as its Indic shaper
+        // does, and puts the first before the consonant
+        assert_eq!(ids("\u{D9A}\u{DD9}\u{DCF}", b"sinh", b"DFLT"), vec![4, 7]);
+        assert_eq!(ids("\u{D9A}\u{DD9}\u{DCF}", b"sinh", b"sinh"), vec![5, 4, 6]);
     }
 
     #[test]

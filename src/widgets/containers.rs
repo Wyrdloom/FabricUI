@@ -264,9 +264,12 @@ impl Ui<'_> {
             _ if header.clicked => Some(!open),
             _ => None,
         };
+        // (Known as the user's choice at once, not when next drawn: 2026-12-03, `open_sections`
+        // left it out until then)
         if let Some(w) = want {
             open = w;
-            self.ctx.state::<OpenState>(id).open = open;
+            let st = self.ctx.state::<OpenState>(id);
+            (st.known, st.open) = (true, open);
         }
         if header.hovered {
             self.paint_rect(row, theme.header_bg, theme.radius);
@@ -423,6 +426,33 @@ mod tests {
         next.restore_open_sections(&[(id, true)]);
         assert!(open(&mut next), "opened as kept");
         assert_eq!(next.open_sections(), vec![(id, true)]);
+    }
+
+    /// A section opened with a click, and a tree row with its arrow, is the user's choice at
+    /// once: `open_sections` has it after the frame of the click (2026-12-03: only once drawn
+    /// again).
+    #[test]
+    fn a_section_or_tree_row_opened_is_in_open_sections_at_once() {
+        use crate::harness::Harness;
+        let mut h = Harness::new(|ui| {
+            ui.collapsing("Filters", false, |ui| ui.label("Inside"));
+            ui.tree_node("src", "src", false, true, false, |ui| {
+                ui.label("main.rs");
+            });
+        });
+        let click = |h: &mut Harness<'_, ()>, p: Vec2| {
+            h.hover_at(p);
+            h.run(UiInput { pointer: Some(p), primary: ButtonState { down: true, pressed: true, released: false }, ..Default::default() });
+            h.run(UiInput { pointer: Some(p), primary: ButtonState { down: false, pressed: false, released: true }, ..Default::default() });
+        };
+        let p = h.get(crate::Role::Button, "Filters").rect.center();
+        click(&mut h, p);
+        assert_eq!(h.ctx().open_sections().len(), 1, "the section, after the frame of the click");
+        let row = h.get(crate::Role::TreeItem, "src").rect;
+        // (Its arrow, before the row's label)
+        let arrow_w = (h.ctx().theme.row_height - 2.0) * 0.8;
+        click(&mut h, vec2(row.min.x - arrow_w * 0.5, row.center().y));
+        assert_eq!(h.ctx().open_sections().len(), 2, "the tree row too");
     }
 
     /// Panels in a flow go into as many columns as fit, in order (down, then across), the

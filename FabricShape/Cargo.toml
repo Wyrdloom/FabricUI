@@ -1,11 +1,14 @@
 [package]
 name = "fabric_shape"
-version = "0.1.57"
-# MIT or Apache 2.0 for the code; the fonts its tests read (tests/fonts) are Noto subsets under the
-# SIL Open Font License.
-license = "(MIT OR Apache-2.0) AND OFL-1.1"
+version = "0.1.58"
+# MIT or Apache 2.0 for the code; the syllabic shapers are ported from HarfBuzz (its "Old MIT",
+# tools/harfbuzz/COPYING), and their tables made with HarfBuzz's generators from the Unicode
+# Character Database (LICENSE-UNICODE) and Microsoft's Universal Shaping Engine data
+# (tools/harfbuzz/ms-use/COPYING, MIT); the fonts its tests read (tests/fonts) are Noto subsets
+# under the SIL Open Font License.
+license = "(MIT OR Apache-2.0) AND MIT-Modern-Variant AND MIT AND Unicode-3.0 AND OFL-1.1"
 edition = "2024"
-description = "Fabric UI's text shaper: OpenType GSUB and GPOS (ligatures, kerning, marks, emoji sequences), and (with `arabic`) Arabic letter forms."
+description = "Fabric UI's text shaper: OpenType GSUB and GPOS (ligatures, kerning, marks, emoji sequences), HarfBuzz's Indic, Khmer, Myanmar and Universal shapers, and (with `arabic`) Arabic letter forms."
 repository = "https://github.com/Wyrdloom/FabricUI"
 keywords = ["shaping", "opentype", "gsub", "gpos", "text"]
 categories = ["text-processing", "internationalization"]
@@ -20,7 +23,7 @@ arabic = ["fabric_unicode/scripts"]
 
 [dependencies]
 fabric_font.workspace = true
-fabric_unicode = { workspace = true, features = ["normalization"] }
+fabric_unicode = { workspace = true, features = ["normalization", "bidi"] }
 
 [dev-dependencies]
 fabric_font = { workspace = true, features = ["color"] }

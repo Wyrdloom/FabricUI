@@ -186,6 +186,9 @@ pub struct Folds {
     /// The lines hidden by the blocks before each, then by all of them.
     hidden: Vec<usize>,
     line_count: usize,
+    /// Moves on each time the rows are counted again, so what's kept from them (word wrap's
+    /// rows) can tell they changed.
+    generation: u64,
 }
 
 impl Folds {
@@ -322,6 +325,7 @@ impl Folds {
     /// there are folds, not lines.
     pub fn map_rows(&mut self, line_count: usize) {
         self.line_count = line_count;
+        self.generation = self.generation.wrapping_add(1);
         self.hidden.clear();
         if self.folds.is_empty() {
             return;
@@ -333,6 +337,11 @@ impl Folds {
             n += f.end - f.start;
             self.hidden.push(n);
         }
+    }
+
+    /// Moves on each time the rows are counted again (the folds or the lines changed).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// How many rows the text's `line_count` lines take on screen.

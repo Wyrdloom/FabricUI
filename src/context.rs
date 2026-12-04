@@ -8,7 +8,8 @@ use crate::text::Fonts;
 use crate::theme::Theme;
 use crate::ui::Ui;
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::hash::{Hash, Hasher};
 
 /// Identifies a widget across frames. Built from the parent's id and a source (a label, an
@@ -46,6 +47,22 @@ pub enum CursorIcon {
     Grabbing,
 }
 
+/// Pixels an app gave the context to draw (`Context::load_image`): RGBA, 8 bits a channel, not
+/// premultiplied, rows top to bottom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// The images an app loaded and hasn't freed, by their textures' ids (`FrameOutput::images`).
+pub type LoadedImages = Arc<BTreeMap<u32, Arc<ImageData>>>;
+
+/// The first id of an image the context loads: ids below it are a renderer's own
+/// (`UiRenderer::register_texture`), so the two never meet.
+pub const LOADED_IMAGE_IDS: u32 = 0x8000_0000;
+
 /// A finished frame: what to draw, and what the app should know.
 #[derive(Clone, Debug, Default)]
 pub struct FrameOutput {
@@ -54,7 +71,8 @@ pub struct FrameOutput {
     /// Text the user copied or cut this frame, for the app to put on the clipboard.
     pub copied_text: Option<String>,
     /// A link the user opened this frame (clicked, or Enter on it), for the app to open (in the
-    /// browser, say). Each rich label also says so in its `RichResponse`.
+    /// browser, say). Each rich label also says so in its `RichResponse`. Markdown's links are
+    /// checked before they're links (`MarkdownLinks`); links the app makes itself aren't.
     pub open_url: Option<String>,
     /// A widget is over the pointer or being dragged: the app shouldn't use the mouse itself.
     pub wants_pointer: bool,
@@ -85,6 +103,9 @@ pub struct FrameOutput {
     /// With `Context::tab_wraps` off, Tab went past the last widget (or Shift+Tab past the
     /// first) this frame: focus is dropped, for the host to move it on to what's beside the UI.
     pub tab_out: Option<TabOut>,
+    /// Every image loaded with `Context::load_image` and not freed: a renderer uploads those it
+    /// hasn't yet as it prepares the frame, and drops those gone.
+    pub images: LoadedImages,
 }
 
 impl FrameOutput {
@@ -355,6 +376,9 @@ pub struct Context {
     separate_popups: bool,
     /// Input events given for a frame that wait for the frames after it (see `begin_frame`).
     pub(crate) held_input: crate::input::InputQueue,
+    /// Images loaded by the app (`load_image`), and the id the next one gets.
+    images: LoadedImages,
+    next_image: u32,
     /// Each frame takes all the events it's given (for tests of a widget's own handling of
     /// several keys in one frame).
     #[cfg(test)]
@@ -385,8 +409,42 @@ impl Context {
             heading_family_found: None,
             separate_popups: false,
             held_input: crate::input::InputQueue::new(),
+            images: LoadedImages::default(),
+            next_image: LOADED_IMAGE_IDS,
             #[cfg(test)]
             whole_input: false,
+        }
+    }
+
+    /// Gives the renderers `width` × `height` pixels to draw with `ui.image` and
+    /// `ui.paint_image` (an image file decoded with `images::decode`, say), RGBA, 8 bits a
+    /// channel, not premultiplied, rows top to bottom, in sRGB as image files and decoders give
+    /// them (drawn as they are, as every colour the UI draws is). A renderer uploads it as it prepares the
+    /// next frame, and keeps it until `free_image`. None when `rgba` doesn't hold exactly that
+    /// many pixels (fewer or more), or either side is 0. A renderer leaves out an image larger than its device's
+    /// largest texture: scale one down before giving it.
+    pub fn load_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> Option<crate::paint::TextureId> {
+        // (Too many pixels to count in bytes is never the buffer given)
+        let bytes = (width as u64).checked_mul(height as u64).and_then(|n| n.checked_mul(4));
+        if width == 0 || height == 0 || bytes != Some(rgba.len() as u64) {
+            return None;
+        }
+        // (The next id no image holds: counted round past the last, one still loaded is passed
+        // over, 2026-12-03: it was replaced)
+        let after = |id: u32| id.checked_add(1).unwrap_or(LOADED_IMAGE_IDS);
+        let mut id = self.next_image;
+        while self.images.contains_key(&id) {
+            id = after(id);
+        }
+        self.next_image = after(id);
+        Arc::make_mut(&mut self.images).insert(id, Arc::new(ImageData { width, height, rgba }));
+        Some(crate::paint::TextureId(id))
+    }
+
+    /// Drops an image `load_image` gave: renderers drop its texture with the next frame.
+    pub fn free_image(&mut self, id: crate::paint::TextureId) {
+        if self.images.contains_key(&id.0) {
+            Arc::make_mut(&mut self.images).remove(&id.0);
         }
     }
 
@@ -631,6 +689,7 @@ impl Context {
     /// Ends the frame: what to draw and what the app should know.
     pub fn end_frame(&mut self) -> FrameOutput {
         crate::widgets::dnd::end_frame(self);
+        self.output.images = self.images.clone();
         let input = self.input.clone_state();
         // A click that no widget took clears focus and closes popups
         if input.primary.pressed && !self.memory.focus_claimed {
@@ -717,6 +776,10 @@ impl Context {
         out.quads = quads;
         out.cmds = cmds;
         out.popups = popups;
+        // (Each with the images it may draw, for a renderer of its own, 2026-12-03)
+        for p in &mut out.popups {
+            p.images = out.images.clone();
+        }
         out.access = std::mem::replace(&mut self.access, AccessTree::new());
         self.memory.in_frame = false;
         out
@@ -2143,6 +2206,26 @@ mod tests {
         assert_eq!(turned, vec![&(vec2(0.0, 30.0), Some(b))], "{wheels:?}");
     }
 
+    #[test]
+    fn images_loaded_go_out_with_every_frame_until_freed() {
+        let mut ctx = Context::new();
+        assert_eq!(ctx.load_image(2, 2, vec![0; 15]), None, "too few bytes");
+        assert_eq!(ctx.load_image(0, 2, Vec::new()), None, "no pixels");
+        // (2026-12-03: the byte count overflowed, and wrapped round to fit an empty buffer)
+        assert_eq!(ctx.load_image(1 << 31, 1 << 31, Vec::new()), None);
+        assert_eq!(ctx.load_image(u32::MAX, u32::MAX, Vec::new()), None);
+        let a = ctx.load_image(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let b = ctx.load_image(1, 1, vec![5, 6, 7, 8]).unwrap();
+        assert!(a != b && a.0 >= LOADED_IMAGE_IDS && b.0 >= LOADED_IMAGE_IDS);
+        let screen = Rect::from_min_size(Vec2::ZERO, crate::geom::vec2(10.0, 10.0));
+        let out = ctx.run(UiInput::default(), screen, |_| {});
+        assert_eq!(out.images.keys().copied().collect::<Vec<_>>(), vec![a.0, b.0]);
+        assert_eq!(out.images[&b.0].rgba, vec![5, 6, 7, 8]);
+        ctx.free_image(a);
+        let out = ctx.run(UiInput::default(), screen, |_| {});
+        assert_eq!(out.images.keys().copied().collect::<Vec<_>>(), vec![b.0]);
+    }
+
     /// A drag source A and a drop target below it, logging what's dropped.
     #[derive(Default)]
     struct Drops {
@@ -2379,5 +2462,32 @@ mod tests {
         let (behind, last) = run(true);
         assert_eq!(behind, alone);
         assert!(last > 2.0, "they waited");
+    }
+
+    /// Ids counted round past the last pass over images still loaded (2026-12-03: the first
+    /// id given again replaced the image that had it). And a popup drawn on its own carries the
+    /// images, for the renderer drawing it (2026-12-03: it had none to draw).
+    #[test]
+    fn image_ids_counted_round_never_replace_a_loaded_image_and_popups_carry_them() {
+        let mut ctx = Context::new();
+        let first = ctx.load_image(1, 1, vec![1, 2, 3, 4]).unwrap();
+        assert_eq!(first.0, LOADED_IMAGE_IDS);
+        ctx.next_image = u32::MAX;
+        let last = ctx.load_image(1, 1, vec![5, 6, 7, 8]).unwrap();
+        let next = ctx.load_image(1, 1, vec![9, 9, 9, 9]).unwrap();
+        assert_eq!(last.0, u32::MAX);
+        assert_eq!(next.0, LOADED_IMAGE_IDS + 1, "past the one still loaded");
+        assert_eq!(ctx.images[&first.0].rgba, vec![1, 2, 3, 4]);
+        ctx.set_separate_popups(true);
+        let screen = Rect::from_min_size(Vec2::ZERO, crate::geom::vec2(300.0, 300.0));
+        let out = ctx.run(UiInput::default(), screen, |ui| {
+            let id = ui.make_id("popup");
+            ui.popup_area(id, Rect::from_min_size(crate::geom::vec2(10.0, 10.0), crate::geom::vec2(50.0, 50.0)), true, |ui| {
+                ui.label("Text");
+                ((), Rect::from_min_size(crate::geom::vec2(10.0, 10.0), crate::geom::vec2(50.0, 50.0)))
+            });
+        });
+        assert_eq!(out.popups.len(), 1);
+        assert_eq!(out.popups[0].images.keys().copied().collect::<Vec<_>>(), vec![first.0, next.0, last.0]);
     }
 }

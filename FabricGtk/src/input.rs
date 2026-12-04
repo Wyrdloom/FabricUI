@@ -347,6 +347,7 @@ impl GtkInput {
     /// What a key press event is (`HeldEvents::key` says it as `kind`) when it's the key the
     /// input method owes (`ime_owes`), at hardware keycode `keycode`: that key put back,
     /// handed on at once (`Held::PutBack`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn put_back(&self, keycode: u16, kind: Held) -> Held {
         if kind.is_key_press() && self.owed == Some(keycode) { Held::PutBack } else { kind }
     }
@@ -474,6 +475,8 @@ impl GtkInput {
 
 /// Keyboard focus came into the widget by Tab (`backward` for Shift+Tab): the UI focuses its
 /// first widget (or last) next frame, whichever had focus before.
+// (Used by the window, which is Linux only: elsewhere these are unused, 2026-12-03)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn focus_entered(ctx: &mut Context, input: &mut GtkInput, backward: bool) {
     if let Some(f) = ctx.focused() {
         ctx.surrender_focus(f);
@@ -483,6 +486,7 @@ pub(crate) fn focus_entered(ctx: &mut Context, input: &mut GtkInput, backward: b
 
 /// What an event held is, for when it may go on (see `HeldEvents`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum Held {
     /// A key pressed that puts its `Key` in the queue (see `HeldEvents::key`).
     KeyPress,
@@ -530,6 +534,7 @@ pub(crate) enum Held {
 /// given whole. (A button's release whose press was dropped changes nothing.) A screen reader's
 /// request is held as one frame too, and the oldest held goes while `MAX_ACCESS_REQUESTS` are
 /// (the queue bounds those with its own as they go on).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct HeldEvents<T> {
     held: VecDeque<(T, Held)>,
     /// The keys down (hardware keycodes), as their events came: a press of one is a repeat.
@@ -556,6 +561,7 @@ impl<T> Default for HeldEvents<T> {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Held {
     fn is_key_press(self) -> bool {
         matches!(self, Held::KeyPress | Held::OtherKey | Held::Alt | Held::KeyRepeat(..) | Held::PutBack)
@@ -583,6 +589,7 @@ impl Held {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl<T> HeldEvents<T> {
     /// What a key event is, as it comes: `keyval` at hardware keycode `keycode` went down
     /// (`down`) or up, with GDK's `state` from before it. GDK says nothing of repeats: a press of

@@ -208,7 +208,9 @@ impl OffscreenRenderer {
             let mapped = mapped.clone();
             move |result| mapped.store(result.is_ok(), Ordering::Release)
         });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| OffscreenError::Poll(e.to_string()))?;
+        let waited = self.device.poll(wgpu::PollType::wait_indefinitely());
+        forget_on_failed_wait(&mut self.target, waited)?;
+        let Some(target) = &self.target else { return Err(OffscreenError::Readback) };
         if !mapped.load(Ordering::Acquire) {
             // A failed map still leaves the buffer to unmap before it's used again
             target.buffer.unmap();
@@ -224,6 +226,17 @@ impl OffscreenRenderer {
         }
         Ok(&self.pixels)
     }
+}
+
+/// After waiting for the GPU: on a failed wait the target, its buffer's map still pending, is
+/// dropped, so the next render makes a new one rather than mapping it again (which panics,
+/// 2026-12-03).
+fn forget_on_failed_wait<T, R, E: std::fmt::Display>(target: &mut Option<T>, waited: Result<R, E>) -> Result<(), OffscreenError> {
+    if let Err(e) = waited {
+        *target = None;
+        return Err(OffscreenError::Poll(e.to_string()));
+    }
+    Ok(())
 }
 
 /// A device and queue on the default adapter, made without a window or an async runtime.
@@ -414,6 +427,42 @@ mod tests {
         assert_eq!(image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).map(|p| p.len()), Ok(40 * 40 * 4));
     }
 
+    /// The bounds of the pixels drawn (not the black cleared to) in an Rgba8 image `w` wide.
+    fn drawn_bounds(pixels: &[u8], w: usize) -> (usize, usize, usize, usize) {
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, p) in pixels.chunks(4).enumerate() {
+            if p[0] > 60 {
+                let (x, y) = (i % w, i / w);
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        (x0, y0, x1, y1)
+    }
+
+    /// Text turned a quarter turn is drawn down the image, where level text runs across it
+    /// (the shader turns each glyph as the painter placed it).
+    #[test]
+    fn turned_text_is_drawn_turned() {
+        let Some(mut image) = renderer([120, 120], ImageFormat::Rgba8) else { return };
+        let mut ctx = Context::new();
+        let mut draw = |angle: f32| {
+            let out = ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(120.0, 120.0)), |ui| {
+                let g = ui.layout_text("MMMMMM", 16.0, None);
+                ui.paint_galley_turned(vec2(60.0, 10.0), &g, Color::WHITE, angle);
+            });
+            let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).expect("drawn").to_vec();
+            drawn_bounds(&pixels, 120)
+        };
+        // (Drawn twice each, so glyphs the atlas took in on the first frame are there)
+        draw(0.0);
+        let (x0, y0, x1, y1) = draw(0.0);
+        assert!(x1 - x0 > 2 * (y1 - y0), "level: wider than tall ({x0},{y0})-({x1},{y1})");
+        draw(std::f32::consts::FRAC_PI_2);
+        let (x0, y0, x1, y1) = draw(std::f32::consts::FRAC_PI_2);
+        assert!(y1 - y0 > 2 * (x1 - x0), "turned: taller than wide ({x0},{y0})-({x1},{y1})");
+        assert!(x1 <= 61 && y0 >= 9, "turned down and to the left of where it starts ({x0},{y0})-({x1},{y1})");
+    }
+
     #[test]
     fn sizes_are_at_least_a_pixel() {
         assert_eq!(clamp_size([0, 30]), [1, 30]);
@@ -584,6 +633,131 @@ mod tests {
     }
 
     #[test]
+    fn an_image_the_context_loaded_is_drawn_until_it_is_freed() {
+        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let mut ctx = Context::new();
+        let id = ctx.load_image(1, 1, vec![0, 0, 255, 255]).unwrap();
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
+        let frame = |ctx: &mut Context| ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
+        let blue_at = |image: &mut OffscreenRenderer, ctx: &mut Context| {
+            let out = frame(ctx);
+            let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+            let at = &pixels[(20 * 80 + 70) * 4..(20 * 80 + 70) * 4 + 4];
+            at[2] > 200 && at[0] < 50
+        };
+        assert!(blue_at(&mut image, &mut ctx), "uploaded with the frame and drawn");
+        assert!(blue_at(&mut image, &mut ctx), "and again, uploaded once");
+        ctx.free_image(id);
+        assert!(!blue_at(&mut image, &mut ctx), "dropped once freed");
+    }
+
+    /// Two contexts drawn by one renderer give their first images the same id (2026-12-03): the
+    /// second's, too large to upload, left the first's drawn in its place.
+    #[test]
+    fn an_image_too_large_to_upload_draws_nothing_not_the_one_before_it() {
+        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let too_wide = image.device.limits().max_texture_dimension_2d + 1;
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
+        let blue_at = |image: &mut OffscreenRenderer, ctx: &mut Context, id: crate::paint::TextureId| {
+            let out = ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
+            let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+            pixels[(20 * 80 + 70) * 4 + 2] > 200
+        };
+        let mut first = Context::new();
+        let a = first.load_image(1, 1, vec![0, 0, 255, 255]).unwrap();
+        assert!(blue_at(&mut image, &mut first, a));
+        let mut second = Context::new();
+        let b = second.load_image(too_wide, 1, vec![255; too_wide as usize * 4]).unwrap();
+        assert_eq!(a, b, "the same id");
+        assert!(!blue_at(&mut image, &mut second, b));
+    }
+
+    /// A decoded image's pixels are sRGB values, drawn as they are: a midtone grey (and each
+    /// channel) comes out the same on an sRGB target, neither brighter (taken for linear and
+    /// encoded again) nor darker (decoded twice). (2026-12-03: a pure blue test couldn't tell.)
+    #[test]
+    fn an_images_midtones_are_drawn_as_they_are() {
+        for format in [ImageFormat::Rgba8, ImageFormat::Bgra8] {
+            let Some(mut image) = renderer([40, 40], format) else { return };
+            let mut ctx = Context::new();
+            let id = ctx.load_image(1, 1, vec![128, 64, 192, 255]).unwrap();
+            let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(40.0, 40.0));
+            let out = ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, screen, Color::WHITE));
+            let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+            let at = &pixels[(20 * 40 + 20) * 4..(20 * 40 + 20) * 4 + 3];
+            let rgb = if format == ImageFormat::Bgra8 { [at[2], at[1], at[0]] } else { [at[0], at[1], at[2]] };
+            for (got, want) in rgb.into_iter().zip([128u8, 64, 192]) {
+                assert!(got.abs_diff(want) <= 2, "{format:?}: {rgb:?} for [128, 64, 192]");
+            }
+        }
+    }
+
+    /// Image data an app made by hand that can't be what it says (no width or height, or
+    /// fewer bytes than its size needs) is never uploaded: nothing is drawn for it, not what
+    /// was there before, and nothing panics (2026-12-03: it went to wgpu as it was).
+    #[test]
+    fn image_data_that_cant_be_its_size_draws_nothing() {
+        use crate::context::ImageData;
+        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let mut ctx = Context::new();
+        let id = ctx.load_image(1, 1, vec![0, 0, 255, 255]).unwrap();
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
+        let frame = |image: &mut OffscreenRenderer, ctx: &mut Context, data: Option<ImageData>| {
+            let mut out = ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
+            if let Some(d) = data {
+                let mut images = (*out.images).clone();
+                images.insert(id.0, std::sync::Arc::new(d));
+                out.images = std::sync::Arc::new(images);
+            }
+            let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+            pixels[(20 * 80 + 70) * 4 + 2] > 200
+        };
+        assert!(frame(&mut image, &mut ctx, None), "drawn");
+        // (And sizes whose byte count overflows: checked before it's counted, 2026-12-03)
+        for bad in [ImageData { width: 0, height: 1, rgba: vec![] }, ImageData { width: 2, height: 2, rgba: vec![0, 0, 255, 255] }, ImageData { width: u32::MAX, height: u32::MAX, rgba: vec![0; 4] }] {
+            assert!(!frame(&mut image, &mut ctx, Some(bad)), "nothing drawn, not the image before");
+        }
+    }
+
+    /// A frame's images under ids the renderer keeps for textures of the app's own
+    /// (`register_texture`) are passed over: they never replace one, nor take it away once
+    /// they're gone (2026-12-03: one made by hand under such an id did both).
+    #[test]
+    fn frame_images_never_replace_or_drop_the_apps_own_textures() {
+        use crate::context::ImageData;
+        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let (device, queue) = (image.device.clone(), image.queue.clone());
+        let blue = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(blue.as_image_copy(), &[0, 0, 255, 255], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
+        let id = image.renderer(0).register_texture(&device, &blue.create_view(&Default::default()));
+        assert!(id.0 < crate::context::LOADED_IMAGE_IDS);
+        let mut ctx = Context::new();
+        let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
+        let mut frame = |image: &mut OffscreenRenderer, red_over_it: bool| {
+            let mut out = ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
+            if red_over_it {
+                let mut images = (*out.images).clone();
+                images.insert(id.0, std::sync::Arc::new(ImageData { width: 1, height: 1, rgba: vec![255, 0, 0, 255] }));
+                out.images = std::sync::Arc::new(images);
+            }
+            let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+            let at = &pixels[(20 * 80 + 70) * 4..(20 * 80 + 70) * 4 + 3];
+            at[2] > 200 && at[0] < 50
+        };
+        assert!(frame(&mut image, true), "still the app's own blue, not the frame's red");
+        assert!(frame(&mut image, false), "and still there once the frame's is gone");
+    }
+
+    #[test]
     fn a_renderer_with_no_atlas_yet_still_draws_shapes_and_images() {
         let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
         let (device, queue) = (image.device.clone(), image.queue.clone());
@@ -612,5 +786,17 @@ mod tests {
         let at = |x: usize| &pixels[(20 * 80 + x) * 4..(20 * 80 + x) * 4 + 4];
         assert!(at(10)[0] > 200 && at(10)[2] < 50, "the rectangle was drawn");
         assert!(at(70)[2] > 200 && at(70)[0] < 50, "the image was drawn");
+    }
+
+    /// A failed wait for the GPU drops the target, whose buffer's map is still pending, so the
+    /// next render makes a new one (2026-12-03: it mapped the pending one again and panicked).
+    #[test]
+    fn a_failed_wait_drops_the_target_and_a_good_one_keeps_it() {
+        let mut target = Some(1);
+        assert!(forget_on_failed_wait(&mut target, Ok::<(), String>(())).is_ok());
+        assert_eq!(target, Some(1));
+        let failed = forget_on_failed_wait(&mut target, Err::<(), String>("lost".into()));
+        assert!(matches!(failed, Err(OffscreenError::Poll(ref e)) if e == "lost"));
+        assert_eq!(target, None);
     }
 }

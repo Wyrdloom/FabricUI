@@ -350,7 +350,7 @@ impl<'a> Table<'a> {
     /// in lookup order.
     #[cfg(test)]
     pub fn lookups_for(&self, script: Tag, language: Option<Tag>, tags: &[(Tag, u32)]) -> Vec<(u16, u32)> {
-        let features: Vec<Feature> = tags.iter().map(|&(tag, mask)| Feature { tag, mask, stage: 0, auto_zwj: true }).collect();
+        let features: Vec<Feature> = tags.iter().map(|&(tag, mask)| Feature { tag, mask, stage: 0, auto_zwj: true, auto_zwnj: true, per_syllable: false }).collect();
         self.lookups_counted(script, language, &features).0.into_iter().map(|l| (l.index, l.mask)).collect()
     }
 
@@ -395,7 +395,7 @@ impl<'a> Table<'a> {
             && let Some((tag, _)) = self.feature(fi)
         {
             let stage = features.iter().filter(|f| &f.tag[..] == tag).map(|f| f.stage).min().unwrap_or(0);
-            chosen.push((fi, Feature { tag: [tag[0], tag[1], tag[2], tag[3]], mask: crate::GLOBAL, stage, auto_zwj: true }));
+            chosen.push((fi, Feature { stage, ..Feature::global([tag[0], tag[1], tag[2], tag[3]]) }));
         }
         let mut refs = 0;
         let mut found: Vec<LookupRef> = Vec::new();
@@ -410,7 +410,7 @@ impl<'a> Table<'a> {
                 refs += 1;
                 steps += 1;
                 if let Some(index) = u16_at(d, feature + 4 + k * 2).filter(|&i| i < lookup_count) {
-                    found.push(LookupRef { index, mask: f.mask, stage: f.stage, auto_zwj: f.auto_zwj });
+                    found.push(LookupRef { index, mask: f.mask, stage: f.stage, auto_zwj: f.auto_zwj, auto_zwnj: f.auto_zwnj, per_syllable: f.per_syllable });
                 }
             }
         }
@@ -422,6 +422,7 @@ impl<'a> Table<'a> {
                 Some(e) if (e.stage, e.index) == (l.stage, l.index) => {
                     e.mask |= l.mask;
                     e.auto_zwj &= l.auto_zwj;
+                    e.auto_zwnj &= l.auto_zwnj;
                 }
                 _ => out.push(l),
             }
@@ -515,29 +516,50 @@ impl<'a> Table<'a> {
             }
         }
         let mark_set = if flag & 0x10 != 0 { u16_at(d, at + 6 + n * 2) } else { None };
-        Some(Lookup { kind, flag, mark_set, gpos: extension_type == 9, auto_zwj: true, subtables })
+        Some(Lookup { kind, flag, mark_set, gpos: extension_type == 9, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables })
     }
 }
 
 /// A feature a run turns on: its tag, the mask of the glyphs it applies to, the stage it's
 /// applied in (a stage's lookups are applied together in lookup order, and the stages one after
-/// another, as HarfBuzz applies them), and whether its lookups pass over ZWJ when matching
-/// (HarfBuzz's "manual ZWJ" features don't).
+/// another, as HarfBuzz applies them), whether its lookups pass over ZWJ when matching
+/// (HarfBuzz's "manual ZWJ" features don't) and over ZWNJ in context ("manual ZWNJ" features
+/// don't), and whether what they match stays in one syllable (HarfBuzz's "per syllable").
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Feature {
     pub tag: Tag,
     pub mask: u32,
     pub stage: u8,
     pub auto_zwj: bool,
+    pub auto_zwnj: bool,
+    pub per_syllable: bool,
 }
 
-/// A lookup a run applies: its index, mask, stage, and whether it passes over ZWJ.
+impl Feature {
+    /// Applied to every glyph, in stage 0, passing over joiners, across syllables.
+    pub const fn global(tag: Tag) -> Feature {
+        Feature { tag, mask: crate::GLOBAL, stage: 0, auto_zwj: true, auto_zwnj: true, per_syllable: false }
+    }
+}
+
+/// A lookup a run applies: its index, mask, stage, and how it matches (as its features'
+/// `Feature`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LookupRef {
     pub index: u16,
     pub mask: u32,
     pub stage: u8,
     pub auto_zwj: bool,
+    pub auto_zwnj: bool,
+    pub per_syllable: bool,
+}
+
+impl LookupRef {
+    /// Lookup `index` for every glyph, in stage 0, passing over joiners, across syllables.
+    #[cfg(test)]
+    pub const fn plain(index: u16) -> LookupRef {
+        LookupRef { index, mask: crate::GLOBAL, stage: 0, auto_zwj: true, auto_zwnj: true, per_syllable: false }
+    }
 }
 
 pub(crate) struct Lookup {
@@ -549,6 +571,14 @@ pub(crate) struct Lookup {
     /// Whether it passes over ZWJ matching its input (a nested lookup takes the one it's
     /// applied from's).
     pub auto_zwj: bool,
+    /// Whether it passes over ZWNJ matching what comes before or after its input.
+    pub auto_zwnj: bool,
+    /// Whether what it matches stays in the syllable it starts in (`syllable`, set as it's
+    /// applied at each glyph; 0 is none).
+    pub per_syllable: bool,
+    pub syllable: u8,
+    /// The mask its input's glyphs must meet (what comes before or after it needn't).
+    pub mask: u32,
     pub subtables: Vec<usize>,
 }
 
@@ -595,6 +625,13 @@ impl Lookup {
         }
     }
 
+    /// Whether `g` may be matched (its input with its mask, either in its syllable), as
+    /// HarfBuzz's matcher allows: one that may not is passed over if it may be, otherwise it
+    /// stops matching.
+    pub fn fits(&self, g: &crate::Glyph, context: bool) -> bool {
+        (context || g.mask & self.mask != 0) && (!self.per_syllable || self.syllable == 0 || g.syllable == self.syllable)
+    }
+
     /// How matching passes over `g` (looking for a lookup's input, or with `context` for what
     /// comes before or after it), as HarfBuzz's skipping iterator does: glyphs the lookup's flag
     /// skips, then default-ignorable characters, except ZWNJ in GSUB's input, ZWJ in a manual-ZWJ
@@ -605,7 +642,7 @@ impl Lookup {
         }
         let ig = g.ignorable;
         if ig & IGNORABLE != 0
-            && (self.gpos || context || ig & ZWNJ == 0)
+            && (self.gpos || (context && self.auto_zwnj) || ig & ZWNJ == 0)
             && (context || self.auto_zwj || ig & ZWJ == 0)
             && (self.gpos || ig & GSUB_KEEPS == 0)
         {
@@ -621,7 +658,7 @@ mod tests {
     use super::*;
     use crate::testing::words;
 
-    const LIGA: Feature = Feature { tag: *b"liga", mask: 1, stage: 0, auto_zwj: true };
+    const LIGA: Feature = Feature { tag: *b"liga", mask: 1, stage: 0, auto_zwj: true, auto_zwnj: true, per_syllable: false };
 
     #[test]
     fn coverage_by_list_and_by_ranges() {
@@ -701,7 +738,7 @@ mod tests {
         gdef.extend(words(&[1, 4, 1, 2]));
         let gdef = Gdef::parse(&gdef);
         assert_eq!((gdef.class(1), gdef.class(2), gdef.class(3)), (BASE, LIGATURE, MARK));
-        let lookup = |flag: u16| Lookup { kind: 1, flag, mark_set: None, gpos: false, auto_zwj: true, subtables: Vec::new() };
+        let lookup = |flag: u16| Lookup { kind: 1, flag, mark_set: None, gpos: false, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: Vec::new() };
         assert!(lookup(0x08).skips(&gdef, 3, MARK) && !lookup(0x08).skips(&gdef, 1, BASE));
         assert!(lookup(0x04).skips(&gdef, 2, LIGATURE));
         // Only marks of attachment class 2: glyph 4 stays, glyph 3 is skipped
@@ -712,7 +749,7 @@ mod tests {
     fn default_ignorable_characters_are_passed_over_as_harfbuzz_passes_them() {
         let gdef = Gdef::default();
         let with = |ignorable: u8| crate::Glyph { ignorable, ..crate::testing::glyph(1, BASE) };
-        let lookup = |gpos: bool, auto_zwj: bool| Lookup { kind: 1, flag: 0, mark_set: None, gpos, auto_zwj, subtables: Vec::new() };
+        let lookup = |gpos: bool, auto_zwj: bool| Lookup { kind: 1, flag: 0, mark_set: None, gpos, auto_zwj, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: Vec::new() };
         // (GPOS, passes over ZWJ, context): what's passed over
         for (gpos, auto_zwj, context) in [(false, true, false), (false, false, false), (false, false, true), (true, true, false), (true, false, false)] {
             let l = lookup(gpos, auto_zwj);
@@ -729,7 +766,7 @@ mod tests {
             assert_eq!(skip(IGNORABLE | GSUB_KEEPS), maybe(gpos), "{case:?}");
         }
         // A glyph the lookup's flag skips is passed over whatever it is
-        let marks = Lookup { kind: 1, flag: 0x08, mark_set: None, gpos: false, auto_zwj: true, subtables: Vec::new() };
+        let marks = Lookup { kind: 1, flag: 0x08, mark_set: None, gpos: false, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: Vec::new() };
         assert_eq!(marks.skip(&gdef, &crate::Glyph { ignorable: IGNORABLE | ZWNJ, ..crate::testing::glyph(1, MARK) }, false), Skip::Yes);
     }
 
@@ -738,8 +775,8 @@ mod tests {
         // liga turns on lookups 0 and 2, calt 1 and 2
         let d = crate::testing::layout_of(&[(b"liga", &[0, 2]), (b"calt", &[1, 2])], words(&[3]));
         let t = Table::parse(&d).unwrap();
-        let feature = |tag: &[u8; 4], mask: u32, stage: u8, auto_zwj: bool| Feature { tag: *tag, mask, stage, auto_zwj };
-        let at = |index: u16, mask: u32, stage: u8, auto_zwj: bool| LookupRef { index, mask, stage, auto_zwj };
+        let feature = |tag: &[u8; 4], mask: u32, stage: u8, auto_zwj: bool| Feature { tag: *tag, mask, stage, auto_zwj, auto_zwnj: true, per_syllable: false };
+        let at = |index: u16, mask: u32, stage: u8, auto_zwj: bool| LookupRef { index, mask, stage, auto_zwj, auto_zwnj: true, per_syllable: false };
         // One stage: each lookup once, in order, lookup 2 with both masks and passing over ZWJ
         // only if both features do
         let (one, _) = t.lookups_counted(*b"latn", None, &[feature(b"liga", 1, 0, true), feature(b"calt", 2, 0, false)]);
@@ -940,8 +977,8 @@ mod tests {
     fn the_required_feature_is_applied_whatever_its_tag_to_every_glyph_in_its_features_stage() {
         use crate::testing::layout_lang_sys;
         let features: &[(&[u8; 4], &[u16])] = &[(b"zzzz", &[0]), (b"ccmp", &[1]), (b"calt", &[2])];
-        let asked = [Feature { tag: *b"ccmp", mask: 2, stage: 0, auto_zwj: true }, Feature { tag: *b"calt", mask: 4, stage: 1, auto_zwj: false }];
-        let at = |index: u16, mask: u32, stage: u8, auto_zwj: bool| LookupRef { index, mask, stage, auto_zwj };
+        let asked = [Feature { tag: *b"ccmp", mask: 2, stage: 0, auto_zwj: true, auto_zwnj: true, per_syllable: false }, Feature { tag: *b"calt", mask: 4, stage: 1, auto_zwj: false, auto_zwnj: true, per_syllable: false }];
+        let at = |index: u16, mask: u32, stage: u8, auto_zwj: bool| LookupRef { index, mask, stage, auto_zwj, auto_zwnj: true, per_syllable: false };
         let found = |required: u16, listed: &[u16]| Table::parse(&layout_lang_sys(b"DFLT", required, listed, features, empty_lookups(3))).unwrap().lookups_counted(*b"latn", None, &asked).0;
         // zzzz isn't asked for: its lookups apply all the same, to every glyph (mask 1), in the
         // first stage
@@ -1109,7 +1146,7 @@ mod tests {
         gdef.extend(words(&[1, 3, 2, 3, 3]));
         gdef.extend(words(&[1, 3, 2, 1, 2]));
         gdef.extend(words(&[1, 1, 0, 8, 1, 1, 9]));
-        let lookup = |flag: u16, set: u16| Lookup { kind: 4, flag, mark_set: Some(set), gpos: false, auto_zwj: true, subtables: Vec::new() };
+        let lookup = |flag: u16, set: u16| Lookup { kind: 4, flag, mark_set: Some(set), gpos: false, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: Vec::new() };
         let skipped = |gdef: &[u8], flag: u16, set: u16| [3, 4].map(|g| lookup(flag, set).skips(&Gdef::parse(gdef), g, MARK));
         // Set 0 is the font's: it passes over the marks it doesn't cover
         assert_eq!(skipped(&gdef, 0x10, 0), [true, true]);
@@ -1136,7 +1173,7 @@ mod tests {
         gdef.extend(words(&[1, 3, 2, 3, 3]));
         gdef.extend(words(&[1, 3, 2, 1, 2]));
         let skipped = |gdef: &[u8], flag: u16| {
-            let lookup = Lookup { kind: 4, flag, mark_set: Some(0), gpos: false, auto_zwj: true, subtables: Vec::new() };
+            let lookup = Lookup { kind: 4, flag, mark_set: Some(0), gpos: false, auto_zwj: true, auto_zwnj: true, per_syllable: false, syllable: 0, mask: u32::MAX, subtables: Vec::new() };
             [3, 4].map(|g| lookup.skips(&Gdef::parse(gdef), g, MARK))
         };
         assert_eq!(skipped(&gdef, 0x0110), [true, true]);

@@ -855,11 +855,17 @@ impl InputQueue {
     /// Takes back the key event at `at` (from `key`): the input method took the key.
     pub fn take_back(&mut self, at: (usize, usize)) {
         self.key_open = false;
+        // (What the key told of its frame goes with it: a paste it was, a repeat it was, and an
+        // end it made. 2026-12-03: the paste kept its frame, and the repeat dropped the next)
         if let Some(b) = self.batches.get_mut(at.0)
             && at.1 < b.events.len()
-            && b.events.remove(at.1) == InputEvent::Key(Key::Tab)
+            && let InputEvent::Key(k) = b.events.remove(at.1)
         {
-            b.ends = false;
+            b.paste = false;
+            b.repeat = false;
+            if k == Key::Tab {
+                b.ends = false;
+            }
         }
         // (The last frame, left with nothing or only what the input method sent while it had the
         // key: gone, those events going where they'd have gone with no key, with what came
@@ -2481,4 +2487,18 @@ mod tests {
         assert!(!held.primary.down && !held.secondary.down, "both releases waited");
     }
 
+
+    /// A key taken back by the input method takes what it told of its frame with it: the paste
+    /// shortcut leaves no frame of its own, and a repeat taken back doesn't drop the next
+    /// (2026-12-03: both stayed set).
+    #[test]
+    fn a_key_taken_back_takes_its_paste_and_repeat_with_it() {
+        let mut q = InputQueue::new();
+        let at = q.key(Key::V, Modifiers::COMMAND);
+        q.take_back(at);
+        assert_eq!(q.frames_waiting(), 0, "no frame left for the paste");
+        let at = q.key_repeat(Key::A, Modifiers::NONE).expect("a repeat");
+        q.take_back(at);
+        assert!(q.key_repeat(Key::A, Modifiers::NONE).is_some(), "the next repeat isn't dropped");
+    }
 }

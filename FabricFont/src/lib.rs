@@ -28,7 +28,7 @@ pub use cmap::Cmap;
 #[cfg(feature = "color")]
 pub use color::ColorImage;
 pub use outline::{Outline, Segment};
-pub use raster::{Mask, rasterize};
+pub use raster::{FillRule, Mask, rasterize, rasterize_filled};
 pub use sfnt::{FaceInfo, MacStyle, Tag, face_info, font_count, mac_style};
 
 use reader::{i16_at, u16_at, u32_at};

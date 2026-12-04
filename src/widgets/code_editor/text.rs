@@ -26,21 +26,34 @@ impl Pos {
 /// A selection: from `anchor` (where it started) to `head` (where the caret is). A caret is a
 /// selection whose anchor and head are the same. `goal` is the column moving up and down keeps
 /// to, past shorter lines.
+///
+/// Make one with `caret` or `range` (and `upstream`), or end a struct literal with
+/// `..Default::default()`: a literal naming every field stops building when one is added
+/// (`up`, 2026-12-03, needs `up: false`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Selection {
     pub anchor: Pos,
     pub head: Pos,
     pub goal: Option<usize>,
+    /// With its head where a wrapped row starts: it's at the end of the row before (where a
+    /// click or a drag past that row's end, or moving up or down to a column past it, puts
+    /// it), not the start of its own. A place is otherwise on the row it starts (2026-12-03:
+    /// past a row's end was before its last character, so a drag past it left that unselected).
+    pub up: bool,
 }
 
 impl Selection {
     /// A caret at `at`.
     pub fn caret(at: Pos) -> Selection {
-        Selection { anchor: at, head: at, goal: None }
+        Selection { anchor: at, head: at, goal: None, up: false }
     }
     /// A range from `anchor` to `head`.
     pub fn range(anchor: Pos, head: Pos) -> Selection {
-        Selection { anchor, head, goal: None }
+        Selection { anchor, head, goal: None, up: false }
+    }
+    /// It with its head at the end of the row before when `up` (see `up`).
+    pub fn upstream(self, up: bool) -> Selection {
+        Selection { up, ..self }
     }
     /// Where it starts, in the text's order.
     pub fn from(&self) -> Pos {
@@ -260,7 +273,10 @@ pub fn merge_selections(list: &[Selection], primary: usize) -> (Vec<Selection>, 
         {
             let (start, end) = (last.from().min(s.from()), last.to().max(s.to()));
             let forward = last.anchor <= last.head;
-            *last = if forward { Selection::range(start, end) } else { Selection::range(end, start) };
+            let head = if forward { end } else { start };
+            // (Its head's side of a row's start kept from the one it came from)
+            let up = (last.head == head && last.up) || (s.head == head && s.up);
+            *last = if forward { Selection::range(start, end) } else { Selection::range(end, start) }.upstream(up);
             *p |= is_primary;
             continue;
         }
@@ -663,7 +679,7 @@ fn column_after(col: usize, c: char, tab: usize) -> usize {
 
 /// Columns a tab takes, as the editor counts them: from one to `MOST_TAB_WIDTH` whatever is
 /// given.
-fn tab_columns(tab: usize) -> usize {
+pub(crate) fn tab_columns(tab: usize) -> usize {
     tab.clamp(1, MOST_TAB_WIDTH)
 }
 

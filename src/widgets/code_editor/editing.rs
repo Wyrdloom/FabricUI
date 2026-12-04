@@ -62,14 +62,18 @@ impl CodeEditor {
             let p = self.clip(p);
             Pos::new(p.line, text::cluster_start(&self.lines[p.line], p.ch))
         };
-        let clipped: Vec<Selection> = list.iter().map(|s| Selection { anchor: snap(s.anchor), head: snap(s.head), goal: s.goal }).collect();
+        let clipped: Vec<Selection> = list.iter().map(|s| Selection { anchor: snap(s.anchor), head: snap(s.head), goal: s.goal, up: s.up }).collect();
         let p = primary.unwrap_or(clipped.len() - 1).min(clipped.len() - 1);
         let (merged, p) = text::merge_selections(&clipped, p);
         let heads: Vec<usize> = merged.iter().map(|s| s.head.line).collect();
         if self.folds.unfold_lines(&heads, false, self.lines.len()) {
             self.events.push(EditorEvent::Folds);
+            self.count_wrapped();
         }
         self.put_selections(merged, p);
+        // (Checked against the carets as they're set, never the ones an edit left before its
+        // own are set: Backspace in the word closed what it still matched, 2026-12-03)
+        self.assist_selection_moved();
         self.view.reveal |= reveal;
     }
 
@@ -134,6 +138,8 @@ impl CodeEditor {
         // The lines each change replaces, and how far the lines after it move
         let edits: Vec<(usize, usize, isize)> = changes.iter().map(|c| (c.from.line, c.to.line, c.text.matches('\n').count() as isize - (c.to.line - c.from.line) as isize)).collect();
         let in_place = lines_changed_in_place(changes, &finals);
+        // (Each line changed in place's length before, for breaking it again from its edit on)
+        let old_lens: Vec<usize> = if self.wrapping.is_some() { in_place.iter().map(|&(old, ..)| self.lines[old].len()).collect() } else { Vec::new() };
         self.count_widths(changes, false);
         let (first, last_old, last_new) = text::apply_changes(&mut self.lines, changes);
         self.shift_columns(first, last_old, last_new, &in_place);
@@ -147,10 +153,38 @@ impl CodeEditor {
             span = span.max(d.to.line - d.from.line);
         }
         self.diagnostic_span = span;
-        if self.folds.shift_all(&edits, self.lines.len()) && !self.events.contains(&EditorEvent::Folds) {
+        let generation = self.folds.generation();
+        let opened = self.folds.shift_all(&edits, self.lines.len());
+        if opened && !self.events.contains(&EditorEvent::Folds) {
             self.events.push(EditorEvent::Folds);
+            self.count_wrapped();
         }
         self.shift_server_folds(&edits);
+        self.assist_edited(changes, &finals);
+        if self.wrapping.is_some() {
+            // The lines left changed: those changed in place from their first change on (the
+            // bytes before it unchanged), the others whole
+            let mut touched: Vec<(usize, Option<super::wrap::InPlace>)> = in_place
+                .iter()
+                .zip(&old_lens)
+                .map(|(&(_, now, from, end), &was)| {
+                    let delta = self.lines[now].len() as isize - was as isize;
+                    (now, Some(super::wrap::InPlace { from, old_end: end.saturating_add_signed(-delta), delta }))
+                })
+                .collect();
+            for (c, f) in changes.iter().zip(&finals) {
+                if !in_place.iter().any(|&(old, ..)| old == c.from.line) {
+                    touched.extend((f.0.line..=f.1.line).map(|l| (l, None)));
+                }
+            }
+            // (In order, a line once: whole wins over in place)
+            touched.sort_by_key(|&(l, at)| (l, at.is_some()));
+            touched.dedup_by_key(|t| t.0);
+            if let Some(w) = &mut self.wrapping {
+                w.edited(&self.lines, &edits, &touched, &self.folds, generation, opened);
+            }
+        }
+        self.count_wrapped();
         self.forget_fold_ends(first);
         (inverse, first, last_old, last_new)
     }
@@ -202,7 +236,7 @@ impl CodeEditor {
     /// After lines `first..=last_old` became `first..=last_new`: highlighting from `first` on is
     /// dropped (a line's colours can depend on those before it), and the app is told.
     fn after_edit(&mut self, first: usize, last_old: usize, last_new: usize) {
-        let clipped = self.sels.iter().map(|s| Selection { anchor: self.clip(s.anchor), head: self.clip(s.head), goal: s.goal }).collect();
+        let clipped = self.sels.iter().map(|s| Selection { anchor: self.clip(s.anchor), head: self.clip(s.head), goal: s.goal, up: s.up }).collect();
         self.put_selections(clipped, self.primary);
         self.tokens.split_off(&first);
         self.asked.split_off(&first);
@@ -265,13 +299,13 @@ impl CodeEditor {
         let (after, after_primary) = if after.is_empty() {
             let finals = text::final_ranges(&changes);
             let moved = |p: Pos| text::map_through(&changes, &finals, p);
-            (self.sels.iter().map(|s| Selection { anchor: moved(s.anchor), head: moved(s.head), goal: None }).collect(), self.primary)
+            (self.sels.iter().map(|s| Selection { anchor: moved(s.anchor), head: moved(s.head), goal: None, up: false }).collect(), self.primary)
         } else {
             (after, after_primary)
         };
         // Carets the text after an edit put inside a cluster go to its end
         let settled = |e: &Self, list: &[Selection]| -> Vec<Selection> {
-            list.iter().map(|s| Selection { anchor: e.settle(s.anchor), head: e.settle(s.head), goal: s.goal }).collect()
+            list.iter().map(|s| Selection { anchor: e.settle(s.anchor), head: e.settle(s.head), goal: s.goal, up: s.up }).collect()
         };
         if changes.is_empty() {
             let after = settled(self, &after);
@@ -596,21 +630,39 @@ impl CodeEditor {
     /// The place `rows` rows up (negative) or down from `s`'s head, keeping its column (its
     /// goal), past folded blocks; and that column. Past the first row is the text's start, past
     /// the last the end of the last line shown (never into a block folded at the end).
-    pub(crate) fn moved_vertically(&mut self, s: &Selection, rows: isize) -> (Pos, usize) {
+    /// Wrapped, the column is counted from the start of the row the place is on, and a column
+    /// past a row's end is its end (`Selection::up` then true).
+    pub(crate) fn moved_vertically(&mut self, s: &Selection, rows: isize) -> (Pos, usize, bool) {
         let goal = match s.goal {
             Some(g) => g,
-            None => self.column_at(s.head),
+            None => self.column_at(s.head) - self.row_start_column(s.head.line, self.head_segment(s)),
         };
         // (An app's count may be any: past the first or last row is there)
-        let from = self.folds.row_of_line(s.head.line);
+        let from = self.head_row(s);
         let row = if rows < 0 { from.checked_sub(rows.unsigned_abs()) } else { Some(from.saturating_add(rows as usize)) };
-        let Some(row) = row else { return (Pos::new(0, 0), goal) };
+        let Some(row) = row else { return (Pos::new(0, 0), goal, false) };
         if row >= self.row_count() {
-            let last = self.folds.line_of_row(self.row_count() - 1);
-            return (Pos::new(last, self.lines[last].len()), goal);
+            let last = self.row_line(self.row_count() - 1).0;
+            return (Pos::new(last, self.lines[last].len()), goal, false);
         }
-        let line = self.folds.line_of_row(row);
-        (Pos::new(line, self.ch_at_column(line, goal)), goal)
+        let (line, seg) = self.row_line(row);
+        let (start, end, last) = self.segment(line, seg);
+        let col = self.row_start_column(line, seg) + goal;
+        let ch = self.ch_at_column(line, col).max(start);
+        // (Past the row's end: at its end, on it)
+        if !last && ch >= end {
+            return (Pos::new(line, end), goal, true);
+        }
+        (Pos::new(line, ch), goal, false)
+    }
+
+    /// The column the `seg`th row of `line` starts at.
+    fn row_start_column(&mut self, line: usize, seg: usize) -> usize {
+        if seg == 0 {
+            return 0;
+        }
+        let start = self.segment(line, seg).0;
+        self.column_at(Pos::new(line, start))
     }
 
     /// Moves each caret by `unit`, back or on, extending its selection with `extend`.
@@ -623,7 +675,7 @@ impl CodeEditor {
                     return Selection::caret(if forward { s.to() } else { s.from() });
                 }
                 let at = text::moved(&self.lines, s.head, forward, unit);
-                Selection { anchor: if extend { s.anchor } else { at }, head: at, goal: None }
+                Selection { anchor: if extend { s.anchor } else { at }, head: at, goal: None, up: false }
             })
             .collect();
         self.set_selections(next, Some(self.primary), true);
@@ -636,8 +688,8 @@ impl CodeEditor {
             .clone()
             .iter()
             .map(|s| {
-                let (at, goal) = self.moved_vertically(s, rows);
-                Selection { anchor: if extend { s.anchor } else { at }, head: at, goal: Some(goal) }
+                let (at, goal, up) = self.moved_vertically(s, rows);
+                Selection { anchor: if extend { s.anchor } else { at }, head: at, goal: Some(goal), up }
             })
             .collect();
         self.set_selections(next, Some(self.primary), true);
@@ -715,12 +767,12 @@ impl CodeEditor {
             .iter()
             .map(|s| {
                 // A caret on the first or last row has nowhere to go: the new one merges with it
-                let row = self.folds.row_of_line(s.head.line) as isize + if up { -1 } else { 1 };
+                let row = self.head_row(s) as isize + if up { -1 } else { 1 };
                 if row < 0 || row as usize >= self.row_count() {
-                    return Selection::caret(s.head);
+                    return Selection::caret(s.head).upstream(s.up);
                 }
-                let (at, goal) = self.moved_vertically(&Selection { anchor: s.head, head: s.head, goal: s.goal }, if up { -1 } else { 1 });
-                Selection { anchor: at, head: at, goal: Some(goal) }
+                let (at, goal, after) = self.moved_vertically(&Selection { anchor: s.head, ..*s }, if up { -1 } else { 1 });
+                Selection { anchor: at, head: at, goal: Some(goal), up: after }
             })
             .collect();
         let edge = if up { 0 } else { added.len() - 1 };
@@ -733,8 +785,40 @@ impl CodeEditor {
     /// A column selection from `anchor` to `head`: a range on each line between them shown, at
     /// the same columns.
     pub fn select_columns(&mut self, anchor: Pos, head: Pos) {
+        self.select_columns_sided((anchor, false), (head, false));
+    }
+
+    /// `select_columns`, either end at the end of the row before when it's where a wrapped row
+    /// starts with its flag (as `Selection::up`): a drag past a row's end is on that row
+    /// (2026-12-03: it read as the next row's start, so the rows and columns were wrong).
+    pub(crate) fn select_columns_sided(&mut self, (anchor, anchor_up): (Pos, bool), (head, head_up): (Pos, bool)) {
         // (Either may be from before an edit, past the text's end)
         let (anchor, head) = (self.clip(anchor), self.clip(head));
+        // Wrapped: a range on each row between, at the same columns from each row's start, kept
+        // on its row (2026-12-03: lines were taken, so two rows of one line were one range)
+        if self.wrapping.is_some() {
+            let row_col = |e: &mut Self, s: &Selection| {
+                let start = e.segment(s.head.line, e.head_segment(s)).0;
+                e.column_at(s.head) - e.column_at(Pos::new(s.head.line, start))
+            };
+            let (sa, sh) = (Selection::caret(anchor).upstream(anchor_up), Selection::caret(head).upstream(head_up));
+            let (c0, c1) = (row_col(self, &sa), row_col(self, &sh));
+            let (r0, r1) = (self.head_row(&sa), self.head_row(&sh));
+            let rows: Vec<usize> = if r1 >= r0 { (r0..=r1).collect() } else { (r1..=r0).rev().collect() };
+            let mut list = Vec::with_capacity(rows.len());
+            for r in rows {
+                let (line, seg) = self.row_line(r);
+                let (from, to, last) = self.segment(line, seg);
+                let base = self.column_at(Pos::new(line, from));
+                // (Kept on the row: no further than where it ends, the next row's start, its
+                // head then at the row's end)
+                let place = |e: &mut Self, c: usize| Pos::new(line, e.ch_at_column(line, base + c).clamp(from, to));
+                let (a, b) = (place(self, c0), place(self, c1));
+                list.push(Selection::range(a, b).upstream(!last && b.ch == to && to > from));
+            }
+            self.set_selections(list, None, true);
+            return;
+        }
         let (c0, c1) = (self.column_at(anchor), self.column_at(head));
         let lines: Vec<usize> = if head.line >= anchor.line { (anchor.line..=head.line).collect() } else { (head.line..=anchor.line).rev().collect() };
         let mut list = Vec::with_capacity(lines.len());
@@ -764,6 +848,7 @@ impl CodeEditor {
         let done = self.folds.unfold(line, self.lines.len());
         if done {
             self.events.push(EditorEvent::Folds);
+            self.count_wrapped();
         }
         done
     }
@@ -860,7 +945,9 @@ impl CodeEditor {
             .collect();
         let (merged, p) = text::merge_selections(&sels, self.primary);
         self.put_selections(merged, p);
+        self.assist_selection_moved();
         self.events.push(EditorEvent::Folds);
+        self.count_wrapped();
     }
 
     /// Opens the blocks holding each caret.
@@ -868,6 +955,7 @@ impl CodeEditor {
         let heads: Vec<usize> = self.sels.iter().map(|s| s.head.line).collect();
         if self.folds.unfold_lines(&heads, true, self.lines.len()) {
             self.events.push(EditorEvent::Folds);
+            self.count_wrapped();
         }
     }
 
@@ -913,6 +1001,7 @@ impl CodeEditor {
     pub fn unfold_all(&mut self) {
         self.folds.set(Vec::new(), self.lines.len());
         self.events.push(EditorEvent::Folds);
+        self.count_wrapped();
     }
 }
 
@@ -1410,6 +1499,26 @@ mod tests {
         assert!(e.fold(1), "a block left still folds");
         e.set_fold_ranges(Some(vec![FoldRange { start: 5, end: 7 }]));
         assert_eq!(e.fold_end(5), Some(7));
+    }
+
+    /// Wrapped, a column selection takes the same columns on each row between its ends, each
+    /// counted from its row's start and kept on its row (2026-12-03: across two rows of one
+    /// line it was one range from end to end).
+    #[test]
+    fn a_column_selection_while_wrapped_takes_the_same_columns_on_each_row() {
+        let mut e = ed("aaaa bbbb cccc dddd\nshort\nxxxx yyyy");
+        e.set_wrap_columns(Some(10));
+        let starts = e.wrapping.as_ref().unwrap().starts(0).to_vec();
+        assert!(!starts.is_empty(), "line 0 wraps");
+        let r1 = starts[0];
+        e.select_columns(Pos::new(0, 1), Pos::new(0, r1 + 3));
+        let got: Vec<(Pos, Pos)> = e.selections().iter().map(|s| (s.from(), s.to())).collect();
+        assert_eq!(got, [(Pos::new(0, 1), Pos::new(0, 3)), (Pos::new(0, r1 + 1), Pos::new(0, r1 + 3))]);
+        // Down to the next line's row, past the end of a short one: clipped to it
+        e.select_columns(Pos::new(0, 2), Pos::new(2, 4));
+        let rows = e.selections().len();
+        assert_eq!(rows, starts.len() + 1 + 1 + 1, "a range on each row between");
+        assert!(e.selections().iter().any(|s| s.from() == Pos::new(1, 2) && s.to() == Pos::new(1, 4)));
     }
 
     #[test]
@@ -1974,7 +2083,7 @@ mod tests {
         take_count(Count::Scanned);
         e.move_rows(-1, false);
         e.move_rows(1, true);
-        assert_eq!(e.primary_selection(), Selection { anchor: Pos::new(0, len), head: Pos::new(1, len), goal: Some(len) });
+        assert_eq!(e.primary_selection(), Selection { anchor: Pos::new(0, len), head: Pos::new(1, len), goal: Some(len), up: false });
         e.select_columns(Pos::new(0, len - 6), Pos::new(1, len - 3));
         let got: Vec<String> = e.selections().iter().map(|s| e.text_between(s.from(), s.to())).collect();
         assert_eq!(got, vec!["ab ", "ab "]);

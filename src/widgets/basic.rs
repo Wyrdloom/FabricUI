@@ -342,13 +342,19 @@ impl Ui<'_> {
         r
     }
 
-    /// A registered texture (see `UiRenderer::register_texture`) at `size` points.
+    /// A registered texture (see `UiRenderer::register_texture` and `Context::load_image`) at
+    /// `size` points.
     pub fn image(&mut self, texture: TextureId, size: Vec2) -> Response {
+        self.image_labeled(texture, size, "")
+    }
+
+    /// `image`, named `label` for screen readers (what it shows: a file's name, say).
+    pub fn image_labeled(&mut self, texture: TextureId, size: Vec2, label: &str) -> Response {
         let rect = self.allocate(size);
         self.ctx.painter.image(self.layer, self.clip, texture, rect, Rect::from_min_max(vec2(0.0, 0.0), vec2(1.0, 1.0)), Color::WHITE);
         let id = self.next_id();
         let r = self.interact(rect, id, Sense::HOVER);
-        self.access(&r, Role::Image, "");
+        self.access(&r, Role::Image, label);
         r
     }
 
@@ -367,6 +373,17 @@ impl Ui<'_> {
 mod tests {
     use crate::geom::vec2;
     use crate::testing::Driver;
+
+    #[test]
+    fn an_image_is_named_for_screen_readers_with_what_it_shows() {
+        let mut h = crate::Harness::new(|ui| {
+            ui.image_labeled(crate::paint::TextureId(7), vec2(40.0, 20.0), "logo.png");
+            ui.image(crate::paint::TextureId(8), vec2(10.0, 10.0));
+        });
+        h.step();
+        assert!(h.query(crate::access::Role::Image, "logo.png").is_some());
+        assert!(h.query(crate::access::Role::Image, "").is_some());
+    }
 
     #[test]
     fn a_button_says_it_was_clicked_once_released() {

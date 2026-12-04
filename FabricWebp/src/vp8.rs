@@ -111,26 +111,7 @@ pub fn decode(data: &[u8], max_pixels: u64) -> Result<Yuv, WebpError> {
     hd.literal(2);
 
     // Segments: up to four sets of quantizer and filter strength, chosen per macroblock
-    let segmented = hd.flag();
-    let (mut update_map, mut absolute) = (false, false);
-    let (mut seg_quant, mut seg_filter, mut seg_probs) = ([0i32; 4], [0i32; 4], [255u8; 3]);
-    if segmented {
-        update_map = hd.flag();
-        if hd.flag() {
-            absolute = hd.flag();
-            for q in &mut seg_quant {
-                *q = hd.optional_signed(7);
-            }
-            for f in &mut seg_filter {
-                *f = hd.optional_signed(6);
-            }
-        }
-        if update_map {
-            for p in &mut seg_probs {
-                *p = if hd.flag() { hd.literal(8) as u8 } else { 255 };
-            }
-        }
-    }
+    let Segments { segmented, update_map, absolute, quant: seg_quant, filter: seg_filter, probs: seg_probs } = segments(&mut hd);
 
     // The loop filter
     let simple = hd.flag();
@@ -830,9 +811,65 @@ fn filter_macroblock(fr: &mut Yuv, mbx: usize, mby: usize, f: Filter, simple: bo
     }
 }
 
+/// A frame's segment header: whether macroblocks choose among four segments, whether the map
+/// of which is updated, and each segment's quantizer and filter strength, as the whole value
+/// (`absolute`) or added to the frame's.
+#[derive(Debug, PartialEq)]
+struct Segments {
+    segmented: bool,
+    update_map: bool,
+    absolute: bool,
+    quant: [i32; 4],
+    filter: [i32; 4],
+    probs: [u8; 3],
+}
+
+/// Reads the segment header. With no segment values given, they're 0 and whole values, as
+/// libwebp keeps them (its `absolute_delta` starts at 1: 2026-12-03, they were added to the
+/// frame's, so a segmented frame with none decoded at the frame's quantizer, not libwebp's).
+fn segments(hd: &mut BoolDecoder) -> Segments {
+    let mut s = Segments { segmented: hd.flag(), update_map: false, absolute: true, quant: [0; 4], filter: [0; 4], probs: [255; 3] };
+    if s.segmented {
+        s.update_map = hd.flag();
+        if hd.flag() {
+            s.absolute = hd.flag();
+            for q in &mut s.quant {
+                *q = hd.optional_signed(7);
+            }
+            for f in &mut s.filter {
+                *f = hd.optional_signed(6);
+            }
+        }
+        if s.update_map {
+            for p in &mut s.probs {
+                *p = if hd.flag() { hd.literal(8) as u8 } else { 255 };
+            }
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A segmented frame that gives no segment values has them 0 and whole, as libwebp does
+    /// (2026-12-03: they were added to the frame's); one that gives them says which.
+    #[test]
+    fn segment_values_not_given_are_whole_zeros_as_libwebp_has_them() {
+        let read = |flags: &[bool]| {
+            let data = crate::bool_decoder::tests::encode(&flags.iter().map(|&f| (f, 128)).collect::<Vec<_>>());
+            segments(&mut BoolDecoder::new(&data))
+        };
+        // Segmented, the map not updated, no values
+        let s = read(&[true, false, false]);
+        assert!(s.segmented && s.absolute && s.quant == [0; 4] && s.filter == [0; 4], "{s:?}");
+        // Values given as deltas: each segment's flag unset (0), then filters likewise
+        let mut flags = vec![true, false, true, false];
+        flags.extend([false; 8]);
+        let s = read(&flags);
+        assert!(!s.absolute, "{s:?}");
+    }
 
     #[test]
     fn a_lone_dc_coefficient_spreads_evenly() {

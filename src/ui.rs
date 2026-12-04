@@ -1055,6 +1055,10 @@ impl<'a> Ui<'a> {
     pub fn paint_galley(&mut self, pos: Vec2, galley: &Galley, color: Color) {
         self.ctx.painter.text(self.layer, self.clip, pos, galley, color);
     }
+    /// Text turned `radians` clockwise round `pos`, its top left (see `Painter::text_turned`).
+    pub fn paint_galley_turned(&mut self, pos: Vec2, galley: &Galley, color: Color, radians: f32) {
+        self.ctx.painter.text_turned(self.layer, self.clip, pos, galley, color, radians);
+    }
     /// Rich text (`Fonts::layout_spans`) at `pos`, each span in its colours (see
     /// `Painter::rich_text`).
     pub fn paint_rich_galley(&mut self, pos: Vec2, galley: &Galley, colors: &[crate::paint::SpanColors]) {

@@ -23,22 +23,34 @@
 //!   it; Ctrl+S asks the app to save; Escape leaves one caret. Tab indents and Shift+Tab outdents,
 //!   so Tab doesn't move focus out of the editor: **Ctrl+M** switches Tab to moving focus (and
 //!   back), as in VS Code, and a read-only editor always lets Tab move focus.
+//! - **Word wrap** (`CodeEditor::wrap`): lines wider than the view break into rows after the
+//!   spaces before a word ([`wrap_breaks`]), and the text never scrolls across. Up and Down move
+//!   by rows, keeping the column in the row; only the lines that wrap are kept with their breaks,
+//!   so a million short lines cost nothing more, and a resize breaks again only the wide ones.
+//! - **The app's help** ([`assist`](self::Completion)): completions (asked for with Ctrl+Space,
+//!   filtered as the word is typed, put in with Enter or Tab), hover (asked for when the pointer
+//!   rests on the text) and signature help, each shown in a popup by the caret when the app
+//!   gives it (`show_completions`, `show_hover`, `show_signature`).
 //! - **The mouse**: a click places the caret, Ctrl+click or Alt+click adds one, Shift+click
 //!   extends, a drag selects, Alt+Shift+drag selects a column, a double click a word, a triple
 //!   click a line; a click in the gutter folds or opens the block there, and one after a folded
 //!   line's end opens it.
 
+mod assist;
 mod editing;
 mod fold;
 mod history;
 /// Positions, selections and edits over lines, as pure functions.
 pub mod text;
 mod view;
+mod wrap;
 
+pub use assist::{Completion, CompletionRequest, MOST_COMPLETIONS, Signature};
 pub use fold::FoldRange;
 pub use editing::MOST_INSERTED;
 pub use history::GROUP_SECONDS;
 pub use text::{Change, Pos, Selection, Unit};
+pub use wrap::wrap_breaks;
 
 use crate::geom::{Color, Vec2};
 use crate::text::FontId;
@@ -95,6 +107,14 @@ pub(crate) enum Count {
     FieldHighlighted,
     /// Changes looked at to count the bytes an undo step holds.
     HistoryChanges,
+    /// Wrapped lines gone through keeping the wrap map and its row counts.
+    WrapLines,
+    /// Steps keeping the wrapped lines' chunks: entries counted again in one, and chunks moved.
+    WrapSteps,
+    /// Bytes of lines gone through to measure and break them for wrapping.
+    WrapBytes,
+    /// Diagnostics' squiggles drawn, a row's part each.
+    Squiggles,
 }
 
 #[cfg(test)]
@@ -125,6 +145,10 @@ fn count_name(which: Count) -> &'static str {
         Count::FieldGlyphs => "field glyphs",
         Count::FieldHighlighted => "field highlighted",
         Count::HistoryChanges => "history changes",
+        Count::WrapLines => "wrap lines",
+        Count::WrapSteps => "wrap steps",
+        Count::WrapBytes => "wrap bytes",
+        Count::Squiggles => "squiggles",
     }
 }
 
@@ -215,6 +239,12 @@ pub enum EditorEvent {
     Save,
     /// A block was folded or opened.
     Folds,
+    /// Ctrl+Space: completions are wanted at the caret `at`, answered with
+    /// `CodeEditor::show_completions(id, ...)`.
+    CompletionAsked { id: u64, at: Pos },
+    /// The pointer rests on the place `at` in the text: what's there may be described
+    /// (`CodeEditor::show_hover(id, ...)`). Asked once while it rests there.
+    HoverAsked { id: u64, at: Pos },
 }
 
 /// A code editor's colours: its text and background, the gutter, the caret line, the selection,
@@ -275,6 +305,42 @@ impl CodeTheme {
                 Color::rgb(0.62, 0.82, 0.98), // attr
                 Color::rgb(0.75, 0.75, 0.78), // punct
                 Color::rgb(0.47, 0.62, 0.95), // heading
+            ],
+        }
+    }
+
+    /// Dark text on a near-white background, to go with light themes.
+    pub fn light() -> CodeTheme {
+        let text = Color::rgb(0.12, 0.12, 0.15);
+        CodeTheme {
+            bg: Color::rgb(0.985, 0.985, 0.99),
+            text,
+            gutter_bg: Color::rgb(0.95, 0.95, 0.965),
+            line_number: Color::rgb(0.40, 0.40, 0.46),
+            line_number_active: text,
+            current_line: Color::rgba(0.0, 0.0, 0.0, 0.04),
+            selection: Color::rgba(0.30, 0.52, 0.90, 0.30),
+            caret: Color::rgb(0.10, 0.10, 0.12),
+            fold_marker: Color::rgb(0.42, 0.42, 0.48),
+            error: Color::rgb(0.78, 0.12, 0.12),
+            warning: Color::rgb(0.62, 0.42, 0.0),
+            info: Color::rgb(0.10, 0.40, 0.85),
+            hint: Color::rgb(0.42, 0.42, 0.48),
+            palette: vec![
+                text,
+                Color::rgb(0.30, 0.46, 0.30), // comment
+                Color::rgb(0.64, 0.25, 0.10), // string
+                Color::rgb(0.10, 0.30, 0.75), // keyword
+                Color::rgb(0.10, 0.42, 0.22), // number
+                Color::rgb(0.45, 0.33, 0.0),  // function
+                Color::rgb(0.0, 0.42, 0.46),  // type
+                Color::rgb(0.15, 0.33, 0.68), // constant
+                Color::rgb(0.10, 0.30, 0.55), // variable
+                Color::rgb(0.25, 0.25, 0.30), // operator
+                Color::rgb(0.10, 0.30, 0.75), // tag
+                Color::rgb(0.40, 0.20, 0.60), // attr
+                Color::rgb(0.30, 0.30, 0.35), // punct
+                Color::rgb(0.10, 0.30, 0.75), // heading
             ],
         }
     }
@@ -393,6 +459,13 @@ pub struct CodeEditor {
     pub font_size: Option<f32>,
     /// Tab moves focus on rather than indenting (Ctrl+M switches it).
     pub tab_moves_focus: bool,
+    /// Lines wider than the view are broken into rows (`wrap_breaks`), and the text never
+    /// scrolls across.
+    pub wrap: bool,
+    /// The rows the lines take wrapped, as last drawn (None: not wrapped).
+    wrapping: Option<wrap::Wrap>,
+    /// Completions, hover and signature help the app gave.
+    assist: assist::Assist,
 }
 
 impl Default for CodeEditor {
@@ -431,6 +504,9 @@ impl CodeEditor {
             font: FontId::DEFAULT,
             font_size: None,
             tab_moves_focus: false,
+            wrap: false,
+            wrapping: None,
+            assist: assist::Assist::default(),
         };
         e.set_text(text);
         e
@@ -449,6 +525,11 @@ impl CodeEditor {
         self.folds = Folds::default();
         self.fold_ends.clear();
         self.server_folds = None;
+        // (Wrapped again when next drawn)
+        self.wrapping = None;
+        // (Request ids go on counting, so an answer for the text before never fits a request
+        // for this one)
+        self.assist = assist::Assist { next_request: self.assist.next_request, ..assist::Assist::default() };
         self.tokens.clear();
         self.runs.clear();
         self.columns.clear();
@@ -731,12 +812,19 @@ impl CodeEditor {
             self.fold_ends.clear();
             self.fold_tab = self.tab();
         }
-        let missing: Vec<usize> = lines.iter().copied().filter(|l| *l < total && !self.fold_ends.contains_key(l)).collect();
+        // (Each line once, in order: a wrapped line is asked for once for each of its rows, and
+        // the scanner stuck on the second, whose nothing replaced what was found, 2026-12-03)
+        let mut missing: Vec<usize> = lines.iter().copied().filter(|l| *l < total && !self.fold_ends.contains_key(l)).collect();
+        missing.sort_unstable();
+        missing.dedup();
         if !missing.is_empty() {
             let found = fold::find_fold_ends(&self.lines, &missing, self.tab());
-            // Kept for the lines drawn lately, not every line ever drawn
+            // Kept for the lines drawn lately, not every line ever drawn: those asked for now
+            // stay (2026-12-03: all were dropped, and those found before read as none)
             if self.fold_ends.len() + missing.len() > FOLD_CACHE {
-                self.fold_ends.clear();
+                let mut asked = lines.to_vec();
+                asked.sort_unstable();
+                self.fold_ends.retain(|l, _| asked.binary_search(l).is_ok());
             }
             self.fold_ends.extend(missing.into_iter().zip(found));
         }
@@ -756,6 +844,16 @@ impl CodeEditor {
         self.tab_width.clamp(1, MOST_TAB_WIDTH)
     }
 
+    /// The tab width a tab is drawn with: while wrapping, no wider than a row, so a tab never
+    /// takes more room than the row has, and the caret after one is in view (with wrapping
+    /// nothing scrolls across: 2026-12-03, a tab 64 wide at a row's start put it past the
+    /// edge). Wrapping, drawing, carets, clicks and columns on screen all count with it;
+    /// folding by indentation and outdenting keep `tab`.
+    pub(crate) fn shown_tab(&self) -> usize {
+        let tab = self.tab();
+        self.wrapping.as_ref().map_or(tab, |w| tab.min(w.cols.max(1)))
+    }
+
     /// The folded blocks.
     pub fn folds(&self) -> &[FoldRange] {
         self.folds.list()
@@ -766,9 +864,13 @@ impl CodeEditor {
         self.folds.is_hidden(line)
     }
 
-    /// The lines in view between rows: how many rows the text takes (folded lines take none).
+    /// How many rows the text takes on screen: folded lines take none, and a wrapped line one
+    /// for each of its rows (as last drawn).
     pub fn row_count(&self) -> usize {
-        self.folds.row_count(self.lines.len())
+        match &self.wrapping {
+            Some(w) => w.row_count(&self.folds, self.lines.len()),
+            None => self.folds.row_count(self.lines.len()),
+        }
     }
 
     /// Lines the app's highlighter should work on: the first run of lines in view (with a
@@ -777,11 +879,17 @@ impl CodeEditor {
     /// Marks the run's lines asked.
     pub(crate) fn want_tokens(&mut self, rows: Range<usize>) -> (Option<Range<usize>>, bool) {
         let mut run: Option<Range<usize>> = None;
+        let mut last = None;
         for row in rows {
-            let line = self.folds.line_of_row(row);
+            let line = self.row_line(row).0;
             if line >= self.lines.len() {
                 break;
             }
+            // (A wrapped line's rows after its first)
+            if last == Some(line) {
+                continue;
+            }
+            last = Some(line);
             let wanted = !self.tokens.contains_key(&line) && !self.asked.contains(&line);
             if wanted {
                 match &mut run {
@@ -994,6 +1102,23 @@ mod tests {
         assert_eq!(e.fold_end(3), Some(8));
     }
 
+    /// Lines asked for more than once (a wrapped line, once for each of its rows) are found
+    /// once, and each gets its own block's end, as do the lines after them (2026-12-03: the
+    /// scanner stuck on the second, whose nothing replaced what was found, and the lines after
+    /// lost theirs too).
+    #[test]
+    fn fold_ends_asked_for_a_line_more_than_once_are_each_its_own() {
+        let text = format!("fn a() {{ // {}\n    x;\n}}\nfn b() {{\n    y;\n}}", "long ".repeat(40));
+        let mut e = CodeEditor::new(&text);
+        let asked = [0, 0, 0, 1, 2, 3, 3, 4, 5];
+        let ends = e.fold_ends_of(&asked);
+        let want: Vec<Option<usize>> = asked.iter().map(|&l| super::fold::find_fold_end(e.lines(), l, e.tab())).collect();
+        assert_eq!(ends, want);
+        assert!(ends[0].is_some() && ends[5].is_some(), "both blocks fold");
+        // And from what was kept, asked again
+        assert_eq!(e.fold_ends_of(&asked), want);
+    }
+
     #[test]
     fn fold_ranges_crossing_one_before_them_are_dropped() {
         let fr = |start, end| FoldRange { start, end };
@@ -1006,5 +1131,20 @@ mod tests {
         assert_eq!(e.folds(), &[fr(3, 7)], "(4, 6) folded with it");
         assert!(!e.fold(5));
         assert!(e.is_hidden(7) && !e.is_hidden(8));
+    }
+
+    /// Lines asked for when the cache of where blocks end is full keep what was found for them
+    /// (2026-12-03: the cache was emptied first, and they read as ending nowhere, their fold
+    /// marks gone for a frame).
+    #[test]
+    fn blocks_asked_for_as_the_fold_cache_fills_keep_their_ends() {
+        let mut e = CodeEditor::new(&"fn a() {\n    x\n}\n".repeat(4_500));
+        let first: Vec<usize> = (0..4_000).map(|i| i * 3).collect();
+        assert_eq!(e.fold_ends_of(&first)[0], Some(1));
+        let mut next = vec![0];
+        next.extend((4_000..4_200).map(|i| i * 3));
+        let ends = e.fold_ends_of(&next);
+        assert_eq!(ends[0], Some(1), "line 0 asked again");
+        assert_eq!(ends[1], Some(12_001));
     }
 }

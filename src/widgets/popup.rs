@@ -6,6 +6,7 @@ use crate::input::{InputEvent, Key};
 use crate::geom::{Rect, vec2};
 use crate::paint::LayerId;
 use crate::ui::{Direction, Response, Sense, Ui};
+use std::hash::Hash;
 
 /// The space between a popup's frame and what's in it.
 pub(crate) const POPUP_PAD: f32 = 4.0;
@@ -13,6 +14,29 @@ pub(crate) const POPUP_PAD: f32 = 4.0;
 /// What an open dropdown or colour picker drew last frame: the field it opened from
 /// (`owner`) and the widgets in it Tab reaches (`items`), where focus may be (for Escape, and
 /// for a dialog opening). Kept at the popup's id `.with("focus")`.
+/// What `Ui::choice_popup` did this frame: a choice picked, or the list closed without one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChoicePopup {
+    pub picked: Option<usize>,
+    pub closed: bool,
+}
+
+/// An open choice list's state: the choice the keys are on, the filter typed, its Tab stops,
+/// and whether it's yet to be drawn (so it starts scrolled to the top).
+struct ChoiceState {
+    opened: bool,
+    fresh: bool,
+    active: Option<usize>,
+    filter: String,
+    items: Vec<Id>,
+}
+
+impl Default for ChoiceState {
+    fn default() -> ChoiceState {
+        ChoiceState { opened: false, fresh: true, active: None, filter: String::new(), items: Vec::new() }
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct PopupFocus {
     owner: Option<Id>,
@@ -249,6 +273,116 @@ impl Ui<'_> {
         r
     }
 
+    /// A list of `choices` drawn above everything under `anchor` (the widget it's for) for as
+    /// long as the app keeps calling this: the choices of a value loaded after a click on it, or
+    /// suggestions that follow what's typed in a field. `current` is marked chosen. A click on a
+    /// choice, or Up or Down then Enter or Tab, picks it (`picked`); Escape, or a press outside
+    /// it and `anchor`, closes it (`closed`): the app stops calling it either way.
+    ///
+    /// With `keys`, Up, Down, Enter, Tab and Escape are the list's though focus is elsewhere
+    /// (the field typed in, which keeps its caret), and the first choice starts active. More
+    /// than eight choices get a box above them that filters them by the words typed in it.
+    pub fn choice_popup(&mut self, id_source: impl Hash, anchor: Rect, choices: &[&str], current: Option<usize>, keys: bool) -> ChoicePopup {
+        let theme = self.theme().clone();
+        let id = self.make_id(("choice_popup", id_source));
+        let mut out = ChoicePopup::default();
+        let filtering = choices.len() > 8;
+        let mut state = std::mem::take(self.ctx.state::<ChoiceState>(id));
+        if !state.opened {
+            state.opened = true;
+            state.active = if keys { Some(0) } else { current };
+        }
+        let words: Vec<String> = state.filter.to_lowercase().split_whitespace().map(String::from).collect();
+        let shown: Vec<usize> = (0..choices.len()).filter(|i| words.iter().all(|w| choices[*i].to_lowercase().contains(w.as_str()))).collect();
+        if state.active.is_some_and(|a| !shown.contains(&a)) {
+            state.active = shown.first().copied().filter(|_| keys);
+        }
+        // From the keyboard: in the order pressed
+        let m = self.modifiers();
+        let plain = !(m.command || m.ctrl || m.alt);
+        let in_list = self.ctx.memory.focus.is_some_and(|f| state.items.contains(&f));
+        if keys || in_list || self.ctx.memory.focus.is_none() {
+            while let Some(InputEvent::Key(k)) = self.take_event(|e| plain && matches!(e, InputEvent::Key(Key::Down | Key::Up | Key::Escape)) || plain && keys && matches!(e, InputEvent::Key(Key::Enter | Key::Tab))) {
+                let at = state.active.and_then(|a| shown.iter().position(|s| *s == a));
+                match k {
+                    Key::Down if !shown.is_empty() => state.active = Some(shown[at.map_or(0, |p| (p + 1) % shown.len())]),
+                    Key::Up if !shown.is_empty() => state.active = Some(shown[at.map_or(shown.len() - 1, |p| (p + shown.len() - 1) % shown.len())]),
+                    Key::Escape => out.closed = true,
+                    Key::Enter | Key::Tab => out.picked = state.active,
+                    _ => {}
+                }
+            }
+        }
+        if out.closed || out.picked.is_some() {
+            *self.ctx.state::<ChoiceState>(id) = ChoiceState::default();
+            return out;
+        }
+        let (pad, margin) = (POPUP_PAD, 4.0);
+        let n = shown.len().max(1) as f32 + if filtering { 1.0 } else { 0.0 };
+        let content = n * theme.row_height + (n - 1.0).max(0.0) * theme.item_spacing.y;
+        let window = self.ctx.window_rect().unwrap_or(Rect::EVERYTHING);
+        let (from_below, from_above) = popup_anchors(anchor, window);
+        let below = window.max.y - margin - from_below - pad * 2.0;
+        let above = from_above - margin - window.min.y - pad * 2.0;
+        let down = content <= below || below >= above;
+        let height = content.min(if down { below } else { above }).max(theme.row_height);
+        let top = if down { from_below } else { from_above - height - pad * 2.0 };
+        let width = anchor.width().max(160.0);
+        let left = anchor.min.x.min(window.max.x - width - margin).max(window.min.x + margin);
+        let rect = Rect::from_min_size(vec2(left, top), vec2(width, 0.0));
+        let list = id.with("list");
+        self.access_node(list, rect, Role::ListBox, "Choices");
+        let stops = self.ctx.memory.focus_order.len();
+        let fresh = state.fresh;
+        state.fresh = false;
+        let mut picked = None;
+        let mut ids = Vec::new();
+        let mut filter = std::mem::take(&mut state.filter);
+        let active = state.active;
+        let rows = |ui: &mut Ui| {
+            if filtering {
+                ui.text_edit(&mut filter, "Filter");
+            }
+            if shown.is_empty() {
+                ui.label("Nothing matches");
+            }
+            for (pos, &i) in shown.iter().enumerate() {
+                let on = Some(i) == current || Some(i) == active;
+                let style = if on { ui.theme().button_on } else { ui.theme().button };
+                let b = ui.button_with(choices[i], &style, Some(f32::INFINITY));
+                let node = ui.access(&b, Role::ListBoxOption, choices[i]);
+                node.selected = Some(Some(i) == current);
+                node.position = Some((pos as u32 + 1, shown.len() as u32));
+                if b.clicked {
+                    picked = Some(i);
+                }
+                if Some(i) == active {
+                    ui.scroll_to_rect(b.rect);
+                }
+                ids.push(b.id);
+            }
+        };
+        let scrolls = content > height;
+        let (_, frame) = self.with_access_parent(list, |ui| ui.popup_ui(list, rect, |ui| super::dialog::scroll_capped(ui, list.with("scroll"), height, scrolls, fresh, rows)));
+        self.set_access_rect(list, frame);
+        state.filter = filter;
+        state.items = self.ctx.memory.focus_order.get(stops..).unwrap_or_default().iter().map(|(id, _)| *id).collect();
+        if let Some(i) = picked {
+            out.picked = Some(i);
+        } else if self.ctx.input.primary.pressed {
+            let p = self.ctx.input.pointer.unwrap_or_default();
+            out.closed = !frame.contains(p) && !anchor.contains(p);
+        }
+        if out.closed || out.picked.is_some() {
+            if self.ctx.memory.focus.is_some_and(|f| ids.contains(&f)) {
+                self.ctx.give_focus_back(None);
+            }
+            state = ChoiceState::default();
+        }
+        *self.ctx.state::<ChoiceState>(id) = state;
+        out
+    }
+
     /// `popup_escape`, when Escape comes before Enter or Space this frame: called before field
     /// `id` takes its keys, so Enter opens the popup again as it would a frame later.
     pub(crate) fn popup_escape_first(&mut self, id: Id, popup_id: Id, inside: bool) {
@@ -339,6 +473,50 @@ mod tests {
     use crate::widgets::Dialog;
 
     const OPTIONS: [&str; 3] = ["Low", "Medium", "High"];
+
+    #[test]
+    fn a_choice_list_picks_by_click_or_keys_and_closes_on_escape_or_a_press_outside() {
+        use crate::geom::Rect;
+        use crate::input::{InputEvent, UiInput};
+        let anchor = Rect::from_min_size(vec2(10.0, 10.0), vec2(120.0, 24.0));
+        let mut d = Driver::new();
+        let r = d.idle(|ui| ui.choice_popup("status", anchor, &OPTIONS, Some(0), false));
+        assert_eq!(r, super::ChoicePopup::default(), "open, nothing picked yet");
+        let (_, out) = d.frame(UiInput::default(), |ui| ui.choice_popup("status", anchor, &OPTIONS, Some(0), false));
+        let high = out.access.find(Role::ListBoxOption, "High").expect("listed").rect;
+        let r = d.click(high.center(), |ui| ui.choice_popup("status", anchor, &OPTIONS, Some(0), false));
+        assert_eq!(r.picked, Some(2));
+        // Suggestions: keys while the field has focus, the first active
+        let keyed = |k: Key| UiInput { events: vec![InputEvent::Key(k)], ..Default::default() };
+        d.idle(|ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        d.frame(keyed(Key::Down), |ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        let (r, _) = d.frame(keyed(Key::Enter), |ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        assert_eq!(r.picked, Some(1));
+        d.idle(|ui| ui.choice_popup("again", anchor, &OPTIONS, None, true));
+        let (r, _) = d.frame(keyed(Key::Escape), |ui| ui.choice_popup("again", anchor, &OPTIONS, None, true));
+        assert!(r.closed && r.picked.is_none());
+        d.idle(|ui| ui.choice_popup("outside", anchor, &OPTIONS, None, false));
+        let mut closed = false;
+        d.click(vec2(280.0, 280.0), |ui| closed |= ui.choice_popup("outside", anchor, &OPTIONS, None, false).closed);
+        assert!(closed, "a press outside closes it");
+    }
+
+    #[test]
+    fn a_long_choice_list_filters_by_the_words_typed() {
+        use crate::geom::Rect;
+        use crate::input::{InputEvent, UiInput};
+        let names = many();
+        let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let anchor = Rect::from_min_size(vec2(10.0, 10.0), vec2(120.0, 24.0));
+        let mut d = Driver::new();
+        let (_, out) = d.frame(UiInput::default(), |ui| ui.choice_popup("many", anchor, &names, None, false));
+        let filter = out.access.all(Role::TextInput).first().expect("a filter box").rect;
+        d.click(filter.center(), |ui| ui.choice_popup("many", anchor, &names, None, false));
+        d.frame(UiInput { events: vec![InputEvent::Text(String::from("n 3"))], ..Default::default() }, |ui| ui.choice_popup("many", anchor, &names, None, false));
+        let (_, out) = d.frame(UiInput::default(), |ui| ui.choice_popup("many", anchor, &names, None, false));
+        let listed: Vec<String> = out.access.all(Role::ListBoxOption).iter().map(|n| n.label.clone()).collect();
+        assert_eq!(listed, ["Option 3", "Option 13", "Option 23", "Option 30", "Option 31", "Option 32", "Option 33", "Option 34", "Option 35", "Option 36", "Option 37", "Option 38", "Option 39"]);
+    }
 
     #[test]
     fn a_dropdown_opens_and_sets_the_option_picked() {

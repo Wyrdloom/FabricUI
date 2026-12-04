@@ -35,6 +35,11 @@ use crate::theme::Theme;
 use crate::ui::{DRAG_THRESHOLD, MULTI_CLICK_DISTANCE, MULTI_CLICK_TIME, Response, Sense, Ui};
 
 /// One span of rich text and how it's drawn. Anything not set takes the theme's.
+///
+/// Fields are added as it learns more, so build one from `RichSpan::new` and set what's wanted,
+/// or end a struct literal with `..Default::default()`: a literal naming every field stops
+/// building when one is added (`link_continued`, 2026-12-03, needs `link_continued: false`, or
+/// `true` on a link's later spans to keep them one link).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RichSpan {
     pub text: String,
@@ -55,6 +60,11 @@ pub struct RichSpan {
     /// Where the span links to: it reports clicks, shows the pointing hand, and is a stop on
     /// the Tab order (Enter opens it).
     pub link: Option<String>,
+    /// Part of the link of the span before it (one link in several styles, as markdown's
+    /// `[Read **the docs**](...)`): one Tab stop and one link for screen readers with it.
+    /// Otherwise each link span is a link of its own, though it goes where the one before goes
+    /// (2026-12-03: links side by side to one place were one, `PDFHTML`).
+    pub link_continued: bool,
     /// A heading of this level (from 1), for screen readers.
     pub heading: Option<u32>,
 }
@@ -181,6 +191,19 @@ impl RichText {
     }
 
     /// A heading of `level` (1 is the largest) on a line of its own.
+    /// A heading of several spans (its links, code and emphasis kept), at `level`: one heading,
+    /// on a line of its own, as `heading_level`.
+    pub(crate) fn heading_spans(mut self, spans: Vec<RichSpan>, level: u32) -> RichText {
+        if self.spans.last().is_some_and(|s| !s.text.ends_with('\n')) {
+            self = self.newline();
+        }
+        for span in spans {
+            self = self.span(RichSpan { heading: Some(level.max(1)), ..span });
+        }
+        self.break_pending = true;
+        self
+    }
+
     pub fn heading_level(mut self, text: impl Into<String>, level: u32) -> RichText {
         if self.spans.last().is_some_and(|s| !s.text.ends_with('\n')) {
             self = self.newline();
@@ -437,11 +460,13 @@ struct RichKept {
     spoken_from: usize,
 }
 
-/// A link or heading: its span, the rectangle round its text (from the text's top-left), and
-/// the rows `a..b` it's on.
+/// A link or heading: its spans `span..=last` (a link's are the spans side by side going to the
+/// same place, as a link of several styles is: one link, 2026-12-03, not one for each style),
+/// the rectangle round its text (from the text's top-left), and the rows `a..b` it's on.
 #[derive(Copy, Clone, Debug)]
 struct Mark {
     span: usize,
+    last: usize,
     rect: Rect,
     rows: (usize, usize),
 }
@@ -454,9 +479,9 @@ fn marks_on(marks: &[Mark], (ra, rb): (usize, usize)) -> std::ops::Range<usize> 
 
 /// Whether two spans are alike but for their text.
 fn same_but_text(a: &RichSpan, b: &RichSpan) -> bool {
-    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, color, link, heading } = a;
-    (*size, *font, *weight, *italic, *underline, *strikethrough, *code, *color, link, *heading)
-        == (b.size, b.font, b.weight, b.italic, b.underline, b.strikethrough, b.code, b.color, &b.link, b.heading)
+    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, color, link, link_continued, heading } = a;
+    (*size, *font, *weight, *italic, *underline, *strikethrough, *code, *color, link, *link_continued, *heading)
+        == (b.size, b.font, b.weight, b.italic, b.underline, b.strikethrough, b.code, b.color, &b.link, b.link_continued, b.heading)
 }
 
 impl RichKept {
@@ -492,6 +517,7 @@ impl RichKept {
                 code: s.code,
                 color: s.color,
                 link: s.link.clone(),
+                link_continued: s.link_continued,
                 heading: s.heading,
             })
             .collect();
@@ -514,16 +540,32 @@ impl RichKept {
         }
         let galley = self.laid.as_ref().map(|l| l.galley.clone()).expect("laid out");
         if !self.marked.as_ref().is_some_and(|m| Arc::ptr_eq(m, &galley)) {
-            let mark = |i: usize| {
+            let mark = |(i, last): (usize, usize)| {
                 #[cfg(test)]
                 RICH_MARKED.with(|n| n.set(n.get() + 1));
-                let (a, b) = self.ranges[i];
+                let (a, b) = (self.ranges[i].0, self.ranges[last].1);
                 let rect = galley.selection_rects(a, b).iter().fold(Rect::NOTHING, |u, r| u.union(r));
                 let ra = galley.rows.partition_point(|r| r.char_start + r.spans.len() <= a);
-                Mark { span: i, rect, rows: (ra, galley.rows.partition_point(|r| r.char_start < b).max(ra + 1)) }
+                Mark { span: i, last, rect, rows: (ra, galley.rows.partition_point(|r| r.char_start < b).max(ra + 1)) }
             };
-            let links = (0..self.spans.len()).filter(|&i| self.spans[i].link.is_some()).map(mark).collect();
-            let headings = (0..self.spans.len()).filter(|&i| self.spans[i].heading.is_some()).map(mark).collect();
+            // (A link's spans: those going on from the one before, to the same place)
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for i in (0..self.spans.len()).filter(|&i| self.spans[i].link.is_some()) {
+                match runs.last_mut() {
+                    Some((_, last)) if *last + 1 == i && self.spans[i].link_continued && self.spans[i].link == self.spans[*last].link => *last = i,
+                    _ => runs.push((i, i)),
+                }
+            }
+            let links = runs.into_iter().map(mark).collect();
+            // (A heading's spans: those side by side at its level, its links and code among them)
+            let mut heads: Vec<(usize, usize)> = Vec::new();
+            for i in (0..self.spans.len()).filter(|&i| self.spans[i].heading.is_some()) {
+                match heads.last_mut() {
+                    Some((_, last)) if *last + 1 == i && self.spans[i].heading == self.spans[*last].heading => *last = i,
+                    _ => heads.push((i, i)),
+                }
+            }
+            let headings = heads.into_iter().map(mark).collect();
             (self.links, self.headings, self.marked) = (links, headings, Some(galley.clone()));
         }
         galley
@@ -531,8 +573,14 @@ impl RichKept {
 
     /// The link whose text character `c` is in, if any.
     fn link_of(&self, c: usize) -> Option<usize> {
-        let k = self.links.partition_point(|m| self.ranges[m.span].1 <= c);
+        let k = self.links.partition_point(|m| self.ranges[m.last].1 <= c);
         self.links.get(k).filter(|m| self.ranges[m.span].0 <= c).map(|m| m.span)
+    }
+
+    /// The spans of the link starting at span `i`.
+    fn link_spans(&self, i: usize) -> std::ops::RangeInclusive<usize> {
+        let k = self.links.partition_point(|m| m.span < i);
+        self.links.get(k).filter(|m| m.span == i).map_or(i..=i, |m| m.span..=m.last)
     }
 
     /// Which of its links (in `links`) are stops on the Tab order and in screen readers' tree,
@@ -645,11 +693,9 @@ fn apply_keys(plain: &Plain, galley: &Galley, st: &mut RichState, events: &[Inpu
                 st.anchor = 0;
                 st.cursor = n;
             }
-            Key::C if m.command => {
-                if a != b {
-                    copied = Some(plain.chars(a, b).to_string());
-                }
-            }
+            // (Only with something to copy: otherwise it's left, for the app's Ctrl+C,
+            // 2026-12-03: it was taken and did nothing)
+            Key::C if m.command && a != b => copied = Some(plain.chars(a, b).to_string()),
             // Only used when there's a selection to clear: otherwise it's left (to close a
             // dialog, say)
             Key::Escape if a != b => st.anchor = st.cursor,
@@ -835,16 +881,19 @@ impl Ui<'_> {
         self.paint_rich_galley(origin, &galley, &colors);
         // A hovered link is underlined, even where links aren't: over the layout, as laying it
         // out underlined would draw it, on the rows in view
-        if let Some(i) = hovered_link.filter(|&i| !styles[i].underline)
+        if let Some(link) = hovered_link
             && ra < rb
         {
             let last = &galley.rows[rb - 1];
-            let (a, b) = kept.ranges[i];
-            let (a, b) = (a.max(galley.rows[ra].char_start), b.min(last.char_start + last.spans.len()));
-            for u in galley.underline_rects(a, b, styles[i].size, |c| plain.char_at(c)) {
-                #[cfg(test)]
-                RICH_UNDERLINED.with(|n| n.set(n.get() + 1));
-                self.paint_rect(u.translate(origin), colors[i].text, 0.0);
+            // (Each of its spans, in its own size and colour)
+            for i in kept.link_spans(link).filter(|&i| !styles[i].underline) {
+                let (a, b) = kept.ranges[i];
+                let (a, b) = (a.max(galley.rows[ra].char_start), b.min(last.char_start + last.spans.len()));
+                for u in galley.underline_rects(a, b, styles[i].size, |c| plain.char_at(c)) {
+                    #[cfg(test)]
+                    RICH_UNDERLINED.with(|n| n.set(n.get() + 1));
+                    self.paint_rect(u.translate(origin), colors[i].text, 0.0);
+                }
             }
         }
         if hovered_link.is_some() {
@@ -876,8 +925,9 @@ impl Ui<'_> {
                 let span = &rich.spans[m.span];
                 let Some(level) = span.heading else { continue };
                 let hid = id.with(("heading", m.span));
-                let label = span.text.trim_end_matches('\n');
-                ui.access_node(hid, m.rect.translate(origin), Role::Heading, label).level = Some(level);
+                // (All its spans' text)
+                let label: String = (m.span..=m.last).map(|j| rich.spans[j].text.as_str()).collect();
+                ui.access_node(hid, m.rect.translate(origin), Role::Heading, label.trim_end_matches('\n')).level = Some(level);
             }
             for &k in &stops {
                 let (i, lr) = (kept.links[k].span, kept.links[k].rect.translate(origin));
@@ -890,7 +940,8 @@ impl Ui<'_> {
                     focused_link = Some(i);
                 }
                 let lresp = Response { id: lid, rect: lr, enabled, hovered: hovered_link == Some(i), has_focus, ..Default::default() };
-                ui.access(&lresp, Role::Link, &rich.spans[i].text).url = rich.spans[i].link.clone();
+                let label: String = (i..=kept.links[k].last).map(|j| rich.spans[j].text.as_str()).collect();
+                ui.access(&lresp, Role::Link, &label).url = rich.spans[i].link.clone();
             }
         });
 
@@ -1155,6 +1206,46 @@ mod tests {
         let out = h.run(crate::UiInput { pointer: Some(at), primary: crate::ButtonState { down: false, pressed: false, released: true }, ..Default::default() });
         assert_eq!(out.open_url.as_deref(), Some(DOCS));
         assert_eq!(h.step().open_url, None, "only that frame");
+    }
+
+    /// A link of several styles (`[Read **the docs**](...)` in markdown) is one link: one Tab
+    /// stop and one link for a screen reader, with its whole text, and a click on any part
+    /// opens it (2026-12-03: each styled part was a link of its own).
+    #[test]
+    fn a_link_of_several_styles_is_one_link() {
+        let mut h = Harness::new_state(
+            |ui, opened: &mut Vec<String>| {
+                ui.button("Before");
+                opened.extend(ui.rich_label(&crate::widgets::markdown("Go [Read **the docs**](https://example.com/docs) now")).clicked_link);
+                ui.button("After");
+            },
+            Vec::new(),
+        );
+        let links: Vec<String> = h.all(Role::Link).into_iter().map(|n| n.label).collect();
+        assert_eq!(links, ["Read the docs"]);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            h.press(Key::Tab);
+            seen.push(h.focused().map(|n| n.label).unwrap());
+        }
+        assert_eq!(seen, ["Before", "Read the docs", "After"]);
+        h.click(Role::Link, "Read the docs");
+        assert_eq!(h.state(), &vec!["https://example.com/docs".to_string()]);
+    }
+
+    /// Links side by side going to one place are each a link: a Tab stop and a link for screen
+    /// readers each, with its own text (2026-12-03: `[PDF](u)[HTML](u)` was one, `PDFHTML`).
+    #[test]
+    fn links_side_by_side_to_one_place_are_each_a_link() {
+        let h = Harness::new(|ui| {
+            ui.rich_label(&crate::widgets::markdown("[PDF](https://example.com/doc)[HTML](https://example.com/doc) [**Both** parts](https://example.com/doc)"));
+        });
+        let links: Vec<String> = h.all(Role::Link).into_iter().map(|n| n.label).collect();
+        assert_eq!(links, ["PDF", "HTML", "Both parts"]);
+        let h = Harness::new(|ui| {
+            ui.rich_label(&RichText::new().link("One", "https://x.dev").link("Two", "https://x.dev"));
+        });
+        assert_eq!(h.all(Role::Link).into_iter().map(|n| n.label).collect::<Vec<_>>(), ["One", "Two"]);
     }
 
     #[test]
@@ -1427,6 +1518,10 @@ mod tests {
         assert_eq!(st.cursor, 3, "after the accent, before the b");
         let (_, copied) = apply_keys(&plain, &g, &mut st, &[InputEvent::Key(Key::C)], Modifiers::COMMAND);
         assert_eq!(copied.as_deref(), Some("b"));
+        // With nothing selected, Ctrl+C is left for others
+        let mut none = RichState { anchor: 2, cursor: 2, ..Default::default() };
+        let (used, copied) = apply_keys(&plain, &g, &mut none, &[InputEvent::Key(Key::C)], Modifiers::COMMAND);
+        assert!(used.is_empty() && copied.is_none(), "{used:?}");
         // Up from there and down again keeps to whole clusters
         for k in [Key::Up, Key::Down, Key::End, Key::Up, Key::Home, Key::Down] {
             apply_keys(&plain, &g, &mut st, &[InputEvent::Key(k)], Modifiers::SHIFT);

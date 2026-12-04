@@ -41,7 +41,8 @@ impl TextureId {
 pub mod kind {
     /// A rounded rectangle; with `border` > 0 only its outline that wide.
     pub const SOLID: u32 = 0;
-    /// A glyph: the atlas's alpha (uv in atlas pixels) times the colour.
+    /// A glyph: the atlas's alpha (uv in atlas pixels) times the colour. A `radius` other than
+    /// 0 turns it round its centre by that many radians, clockwise (turned text).
     pub const GLYPH: u32 = 1;
     /// Saturation (x) by value (y) square for hue `color[0]`.
     pub const SV_SQUARE: u32 = 2;
@@ -57,7 +58,7 @@ pub mod kind {
     /// and `uv` (the last two), round in order.
     pub const CORNERS: u32 = 7;
     /// A colour glyph (an emoji): the atlas's colours (uv in atlas pixels), with the colour's
-    /// alpha.
+    /// alpha. Turned by `radius` as `GLYPH` is.
     pub const COLOR_GLYPH: u32 = 8;
     /// A rectangle with a radius for each corner, in `uv` (top left, top right, bottom right,
     /// bottom left); a negative one cuts the corner off straight instead. With `border` > 0
@@ -107,6 +108,9 @@ pub struct PopupOutput {
     pub rect: Rect,
     pub quads: Vec<Quad>,
     pub cmds: Vec<DrawCmd>,
+    /// The images loaded with `Context::load_image` (as `FrameOutput::images`), for a renderer
+    /// drawing it on its own.
+    pub images: crate::context::LoadedImages,
 }
 
 /// Drawing order: everything in `Background`, then `Popup` on top, then `Tooltip`.
@@ -127,7 +131,11 @@ pub(crate) struct Layer {
 impl Layer {
     fn push(&mut self, clip: Rect, texture: TextureId, q: Quad) {
         // Quads wholly outside the clip are dropped; partly visible ones are scissored
-        let r = if q.kind == kind::CORNERS {
+        let r = if (q.kind == kind::GLYPH || q.kind == kind::COLOR_GLYPH) && q.radius != 0.0 {
+            // (A turned glyph reaches as far as its corners do from its centre)
+            let r = Rect::from_min_max(crate::geom::vec2(q.rect[0], q.rect[1]), crate::geom::vec2(q.rect[2], q.rect[3]));
+            r.expand(r.size().length() * 0.5 - r.width().min(r.height()) * 0.5)
+        } else if q.kind == kind::CORNERS {
             // (Its four corners' bounds: two in rect, two in uv)
             let xs = [q.rect[0], q.rect[2], q.uv[0], q.uv[2]];
             let ys = [q.rect[1], q.rect[3], q.uv[1], q.uv[3]];
@@ -345,6 +353,25 @@ impl Painter {
         }
     }
 
+    /// Laid-out text turned `radians` clockwise round `pos` (its top left), as a table's titles
+    /// leaned at 45 degrees: each glyph placed along the turned line and turned with it.
+    pub fn text_turned(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, color: Color, radians: f32) {
+        let (sin, cos) = radians.sin_cos();
+        for g in &galley.glyphs {
+            let c = g.rect.center();
+            let at = pos + crate::geom::vec2(c.x * cos - c.y * sin, c.x * sin + c.y * cos);
+            let half = g.rect.size() * 0.5;
+            self.quad(layer, clip, TextureId::FONT, Quad {
+                rect: [at.x - half.x, at.y - half.y, at.x + half.x, at.y + half.y],
+                uv: [g.atlas[0] as f32, g.atlas[1] as f32, g.atlas[2] as f32, g.atlas[3] as f32],
+                color: if g.color { [1.0, 1.0, 1.0, color.0[3]] } else { color.0 },
+                radius: radians,
+                kind: if g.color { kind::COLOR_GLYPH } else { kind::GLYPH },
+                ..Default::default()
+            });
+        }
+    }
+
     /// Laid-out text in a colour running from `from` at its left to `to` at its right, glyph by
     /// glyph (a heading drawn in a gradient).
     pub fn text_gradient(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, from: Color, to: Color) {
@@ -541,7 +568,7 @@ impl Painter {
                         }
                     }
                     let c = a.layer.cmds.drain(..).map(|c| DrawCmd { clip: c.clip.translate(d), ..c }).collect();
-                    popups.push(PopupOutput { id: a.id, rect: a.rect, quads: q, cmds: c });
+                    popups.push(PopupOutput { id: a.id, rect: a.rect, quads: q, cmds: c, images: Default::default() });
                 }
             }
         }
@@ -700,6 +727,31 @@ mod tests {
             DrawCmd { clip, texture: TextureId::FONT, quads: 0..2 },
             DrawCmd { clip, texture: TextureId::FONT, quads: 2..3 },
         ]);
+    }
+
+    #[test]
+    fn turned_text_places_each_glyph_along_the_turned_line_and_turns_it() {
+        let angle = std::f32::consts::FRAC_PI_4;
+        let mut level = Vec::new();
+        let mut h = crate::Harness::new(|ui| {
+            let g = ui.layout_text("abc", 14.0, None);
+            ui.paint_galley(vec2(0.0, 0.0), &g, Color::WHITE);
+            ui.paint_galley_turned(vec2(100.0, 100.0), &g, Color::WHITE, angle);
+        });
+        h.step();
+        let glyphs: Vec<Quad> = h.output().quads.iter().filter(|q| q.kind == kind::GLYPH).copied().collect();
+        let center = |q: &Quad| vec2((q.rect[0] + q.rect[2]) / 2.0, (q.rect[1] + q.rect[3]) / 2.0);
+        for q in &glyphs[..3] {
+            assert_eq!(q.radius, 0.0, "level text isn't turned");
+            level.push(center(q));
+        }
+        for (q, flat) in glyphs[3..].iter().zip(&level) {
+            assert_eq!(q.radius, angle);
+            let at = center(q) - vec2(100.0, 100.0);
+            let (s, c) = angle.sin_cos();
+            let want = vec2(flat.x * c - flat.y * s, flat.x * s + flat.y * c);
+            assert!((at - want).length() < 0.01, "{at:?} is {want:?} turned");
+        }
     }
 
     #[test]
