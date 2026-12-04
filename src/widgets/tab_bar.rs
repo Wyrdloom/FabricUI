@@ -310,17 +310,11 @@ impl Ui<'_> {
             }
 
             let on_now = *selected == i;
-            let (bg, text) = if on_now {
-                (theme.group_bg, theme.strong_text)
-            } else if r.hovered {
-                (theme.button.hovered.bg, theme.text)
-            } else {
-                (theme.header_bg, theme.weak_text)
-            };
+            // As Web UI's tabs: each in the tabs' colour, the one shown in the active colour
+            let style = if on_now { theme.tab_on } else { theme.tab };
+            let v = if r.hovered && !on_now { style.hovered } else { style.idle };
+            let (bg, text) = (v.bg, v.text);
             self.paint_rect(rect, bg, theme.radius);
-            if on_now {
-                self.paint_rect(Rect::from_min_size(vec2(rect.min.x, rect.max.y - 2.0), vec2(rect.width(), 2.0)), theme.accent, 0.0);
-            }
             let g = &galleys[i];
             let saved = self.clip;
             // (The title is cut off before the close button)

@@ -227,9 +227,25 @@ impl Ui<'_> {
         let group = self.next_id();
         let start = Rect::from_min_size(self.cursor(), vec2(0.0, 0.0));
         self.access_node(group, start, Role::RadioGroup, "");
+        // As Web UI's switches: joined, outlined in the switched-on colour, the one chosen filled
+        // with it
+        let on = self.theme().button_on;
+        let line = on.idle.bg;
+        let text = self.theme().text;
+        let off_v = |bg: Color| WidgetVisuals { bg, text, border: Color::TRANSPARENT };
+        let off = ButtonStyle { idle: off_v(Color::TRANSPARENT), hovered: off_v(line.alpha(0.25)), active: off_v(line.alpha(0.35)), disabled: WidgetVisuals { text: text.alpha(0.45), ..off_v(Color::TRANSPARENT) } };
+        let saved = (self.ctx.theme.item_spacing.x, self.ctx.theme.radius);
+        let radius = saved.1;
+        self.ctx.theme.item_spacing.x = 0.0;
+        self.ctx.theme.radius = 0.0;
         self.with_access_parent(group, |ui| ui.horizontal_wrapped(|ui| {
             for (i, o) in options.iter().enumerate() {
-                let mut r = ui.selectable(*selected == i, o);
+                let style = if *selected == i { on } else { off };
+                let mut r = ui.button_with(o, &style, None);
+                ui.access(&r, Role::ToggleButton, o).selected = Some(*selected == i);
+                if i > 0 {
+                    ui.paint_rect(Rect::from_min_size(r.rect.min, vec2(1.0, r.rect.height())), line, 0.0);
+                }
                 ui.access(&r, Role::RadioButton, o).position = Some((i as u32 + 1, options.len() as u32));
                 if r.clicked && *selected != i {
                     *selected = i;
@@ -242,8 +258,10 @@ impl Ui<'_> {
                 });
             }
         }));
+        (self.ctx.theme.item_spacing.x, self.ctx.theme.radius) = saved;
         if let Some(o) = &out {
             self.set_access_rect(group, o.rect);
+            self.paint_stroke(o.rect, line, radius, 1.0);
         }
         // Each option's state from the choice as it is after this frame's click (one clicked after
         // the old choice was drawn would otherwise still say it's on)

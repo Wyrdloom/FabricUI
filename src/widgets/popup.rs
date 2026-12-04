@@ -166,8 +166,11 @@ impl Ui<'_> {
                 r.changed = true;
             }
         }
-        let v = self.visuals_for(&theme.button, &r);
+        // A field, as Web UI's selects are: the field colour with a line round it
+        let bg = if !r.enabled { theme.field_bg.lerp(theme.panel_bg, 0.5) } else if r.hovered { theme.field_bg_hovered } else { theme.field_bg };
+        let v = crate::theme::WidgetVisuals { bg, text: if r.enabled { theme.text } else { theme.weak_text }, border: if r.has_focus { theme.field_border_focused } else { theme.separator } };
         self.paint_rect(field, v.bg, theme.radius);
+        self.paint_stroke(field, v.border, theme.radius, 1.0);
         let current = options.get(*selected).copied().unwrap_or("");
         let g = self.layout_text(current, theme.text_size, None);
         let saved = self.clip;
