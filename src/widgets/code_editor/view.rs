@@ -721,6 +721,12 @@ fn spoken_part(line: &str, ch: usize) -> (usize, usize) {
     (from, text::floor_char(line, from + MOST_SPOKEN))
 }
 
+/// The font an editor draws in: its own, or the theme's code font when it was left the default (2026-12-04: code
+/// was drawn in the proportional default font on a grid of its `M`s, letters far apart).
+fn shown_font(ed: &CodeEditor, theme: &crate::theme::Theme) -> FontId {
+    if ed.font == FontId::DEFAULT { theme.code_font } else { ed.font }
+}
+
 /// Sizes the view is drawn with this frame.
 #[derive(Copy, Clone)]
 struct Metrics {
@@ -935,11 +941,14 @@ impl Ui<'_> {
     pub fn code_editor_at(&mut self, rect: Rect, id: Id, ed: &mut CodeEditor) -> CodeEditorResponse {
         let theme = self.ctx.theme.clone();
         let fs = ed.font_size.unwrap_or(theme.text_size);
+        // The theme's code font unless the editor was given one (2026-12-04: left the default, code was drawn in
+        // the proportional default font on a grid of its `M`s, letters far apart)
+        let font = shown_font(ed, &theme);
         let ppp = self.ctx.pixels_per_point();
         // Rows are a whole number of pixels, so row k is drawn where k rows down is reckoned to
         // be however far down the text (Task Proxy's editor drifted lines off without this)
-        let row_h = ((self.ctx.fonts.line_height(ed.font, fs) * ppp).round() / ppp).max(1.0);
-        let char_w = self.ctx.fonts.measure("M", ed.font, fs).x.max(1.0);
+        let row_h = ((self.ctx.fonts.line_height(font, fs) * ppp).round() / ppp).max(1.0);
+        let char_w = self.ctx.fonts.measure("M", font, fs).x.max(1.0);
         let digits = ed.line_count().to_string().len().max(2);
         let fold_w = (row_h * 0.8).round();
         let bar_w = theme.scrollbar_width;
@@ -950,7 +959,7 @@ impl Ui<'_> {
         // (Before the look: it draws and takes clicks with the tab width wrapping uses, also the
         // frame wrapping starts, stops or changes width, 2026-12-03)
         ed.set_wrap_columns(ed.wrap.then(|| ((text_rect.width() - char_w) / char_w).floor().max(1.0) as usize));
-        let look = Look { font: ed.font, size: fs, char_w, tab: ed.shown_tab(), grid: ed.wrapping.is_some() };
+        let look = Look { font, size: fs, char_w, tab: ed.shown_tab(), grid: ed.wrapping.is_some() };
         let m = Metrics { row_h, char_w, gutter, text: text_rect, fold_w, look };
         ed.view.page_rows = ((text_rect.height() / row_h).floor() as usize).saturating_sub(1).max(1);
         let now = self.ctx.input.time;
@@ -1716,7 +1725,7 @@ impl Ui<'_> {
                 continue;
             }
             let number = (line + 1).to_string();
-            let ng = self.ctx.fonts.layout(&number, ed.font, fs, None);
+            let ng = self.ctx.fonts.layout(&number, m.look.font, fs, None);
             let nx = m.gutter.max.x - m.fold_w - 4.0 - ng.size.x;
             let color = if line == primary.head.line { ct.line_number_active } else { ct.line_number };
             self.ctx.painter.text(layer, gutter_clip, vec2(nx, ty), &ng, color);
@@ -1733,7 +1742,7 @@ impl Ui<'_> {
         // after it, where a press is the caret's place)
         ed.view.preedit_rect = None;
         if let (Some(pre), Some(cr)) = (ed.view.preedit.clone(), ime_rect) {
-            let g = self.ctx.fonts.layout(&pre, ed.font, fs, None);
+            let g = self.ctx.fonts.layout(&pre, m.look.font, fs, None);
             let at = vec2(cr.min.x, cr.min.y + ((m.row_h - g.line_height) * 0.5).round());
             let over = Rect::from_min_size(vec2(at.x, cr.min.y), vec2(g.size.x, m.row_h));
             ed.view.preedit_rect = Some(over);
@@ -1763,6 +1772,18 @@ impl Ui<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An editor left on the default font draws in the theme's code font; one given a font keeps it.
+    #[test]
+    fn an_editor_left_on_the_default_font_uses_the_themes_code_font() {
+        let mut fonts = crate::text::Fonts::default();
+        let mono = fonts.add_font(include_bytes!("../../../tests/fonts/NotoSansCJK-test.otf")).unwrap();
+        let theme = crate::theme::Theme { code_font: mono, ..crate::theme::Theme::dark() };
+        let mut ed = CodeEditor::new("let x = 1;");
+        assert_eq!(shown_font(&ed, &theme), mono);
+        ed.font = mono;
+        assert_eq!(shown_font(&ed, &crate::theme::Theme::dark()), mono);
+    }
     use crate::harness::Harness;
     use crate::input::Modifiers;
     use super::super::EditorEvent;

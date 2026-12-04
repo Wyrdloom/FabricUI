@@ -663,6 +663,12 @@ fn font_size(state: &TerminalViewState, theme_size: f32) -> f32 {
 }
 
 /// The size of a cell and the font's ascent offset, for `font` at `size`.
+/// The font a terminal draws in: its own, or the theme's code font when it was left the default (2026-12-04: the
+/// proportional default font was drawn in cells of its `M`, letters far apart).
+fn font_of(state: &TerminalViewState, code: FontId) -> FontId {
+    if state.font == FontId::DEFAULT { code } else { state.font }
+}
+
 fn cell_size(ui: &mut Ui, font: FontId, size: f32) -> Vec2 {
     let ppp = ui.ctx.pixels_per_point();
     let w = ui.ctx.fonts.measure("M", font, size).x;
@@ -675,7 +681,7 @@ impl Ui<'_> {
     /// How many cells of `state`'s font fit in `size` points: columns and rows.
     pub fn terminal_cells_in(&mut self, state: &TerminalViewState, size: Vec2) -> (usize, usize) {
         let fs = font_size(state, self.ctx.theme.text_size);
-        let cell = cell_size(self, state.font, fs);
+        let cell = cell_size(self, font_of(state, self.ctx.theme.code_font), fs);
         cells_in(size, cell)
     }
 
@@ -698,7 +704,7 @@ impl Ui<'_> {
     /// says how many cells fit, for the app to resize the pty.
     pub fn terminal_at(&mut self, rect: Rect, id: crate::context::Id, grid: &TerminalGrid, state: &mut TerminalViewState) -> TerminalResponse {
         let fs = font_size(state, self.ctx.theme.text_size);
-        let cell = cell_size(self, state.font, fs);
+        let cell = cell_size(self, font_of(state, self.ctx.theme.code_font), fs);
         let mut out = TerminalResponse { size: cells_in(rect.size(), cell), ..Default::default() };
         let mut r = self.interact(rect, id, Sense::FOCUS);
         let now = self.ctx.input.time;
@@ -1007,7 +1013,7 @@ impl Ui<'_> {
         // What an input method is composing, over the cursor, underlined
         if let Some(p) = state.preedit.clone() {
             let at = vec2(origin.x + cursor.col as f32 * cell.x, origin.y + cursor.row as f32 * cell.y);
-            let g = self.ctx.fonts.layout(&p, state.font, fs, None);
+            let g = self.ctx.fonts.layout(&p, font_of(state, self.ctx.theme.code_font), fs, None);
             self.ctx.painter.rect(layer, clip, Rect::from_min_size(at, vec2(g.size.x, cell.y)), tt.bg, 0.0);
             self.ctx.painter.text(layer, clip, at, &g, tt.fg);
             self.ctx.painter.rect(layer, clip, Rect::from_min_size(vec2(at.x, at.y + cell.y - thin), vec2(g.size.x, thin)), tt.fg, 0.0);
@@ -1042,7 +1048,7 @@ impl Ui<'_> {
             (false, true) => state.italic_font,
             _ => None,
         }
-        .unwrap_or(state.font);
+        .unwrap_or_else(|| font_of(state, self.ctx.theme.code_font));
         let fake_bold = bold && state.bold_font.is_none();
         let d = 1.0 / self.ctx.pixels_per_point();
         let glyphs = cached_glyphs(&mut state.glyphs, &mut self.ctx.fonts, c, face, fs);
@@ -1211,6 +1217,18 @@ fn word_cells(grid: &TerminalGrid, at: GridPoint) -> Option<(GridPoint, GridPoin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A terminal left on the default font draws in the theme's code font, as if given it (2026-12-04: the
+    /// proportional default font was drawn in cells of its `M`, letters far apart); one given a font keeps it.
+    #[test]
+    fn a_terminal_left_on_the_default_font_uses_the_themes_code_font() {
+        let mut fonts = crate::text::Fonts::default();
+        let mono = fonts.add_font(include_bytes!("../../tests/fonts/NotoSansCJK-test.otf")).unwrap();
+        let left = TerminalViewState::default();
+        assert_eq!(font_of(&left, mono), mono);
+        let given = TerminalViewState { font: mono, ..TerminalViewState::default() };
+        assert_eq!(font_of(&given, FontId::DEFAULT), mono);
+    }
     use crate::harness::Harness;
 
     struct App {
