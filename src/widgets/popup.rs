@@ -136,8 +136,46 @@ impl Ui<'_> {
         r
     }
 
+    /// Runs `f` over everything drawn here at `rect` (in this UI's window), clipped to it, as a
+    /// drawer that floats over a page: widgets under it don't see the pointer, its own popups
+    /// open over it, and the page isn't moved. Nothing is drawn round it.
+    pub fn floating_area<R>(&mut self, id_source: impl std::hash::Hash, rect: Rect, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let id = self.make_id(id_source);
+        self.popup_area(id, rect, true, |ui| {
+            ui.clip = rect;
+            (f(ui), rect)
+        })
+    }
+
+    /// One option in a list: the row's width, its text left `lead` points after the padding.
+    fn option_row(&mut self, text: &str, style: &crate::theme::ButtonStyle, lead: f32) -> Response {
+        let theme = self.theme();
+        let (pad, h, size, radius) = (theme.button_padding, theme.row_height, theme.text_size, theme.radius);
+        let galley = self.layout_text(text, size, None);
+        let w = self.available_width().max(galley.size.x + pad.x * 2.0 + lead);
+        let rect = self.allocate(vec2(w, h.max(galley.size.y + pad.y * 2.0)));
+        let id = self.next_id();
+        let r = self.interact(rect, id, Sense::CLICK);
+        let v = self.visuals_for(style, &r);
+        self.paint_rect(rect, v.bg, radius);
+        self.paint_stroke(rect, v.border, radius, 1.0);
+        self.paint_galley(vec2(rect.min.x + pad.x + lead, rect.center().y - galley.size.y * 0.5), &galley, v.text);
+        if r.hovered && r.enabled {
+            self.set_cursor_icon(crate::context::CursorIcon::PointingHand);
+        }
+        self.access(&r, Role::Button, text);
+        r
+    }
+
     /// A dropdown choosing one of `options`; sets `selected` when one is picked.
     pub fn combo(&mut self, text: &str, selected: &mut usize, options: &[&str]) -> Response {
+        self.combo_decorated(text, selected, options, 0.0, |_, _, _| ())
+    }
+
+    /// `combo`, each option (and the field, for the one chosen) left `lead` points before its
+    /// text, and `decorate` called with the option's index and its row to draw more in it (an
+    /// icon in the lead, badges at its end), as Web UI's select draws options with pictures.
+    pub fn combo_decorated(&mut self, text: &str, selected: &mut usize, options: &[&str], lead: f32, mut decorate: impl FnMut(&mut Ui, usize, Rect)) -> Response {
         let theme = self.theme().clone();
         let field = self.labeled_row(text);
         let id = self.next_id();
@@ -175,7 +213,12 @@ impl Ui<'_> {
         let g = self.layout_text(current, theme.text_size, None);
         let saved = self.clip;
         self.clip = self.clip.intersect(&field.expand(-2.0));
-        self.paint_galley(vec2(field.min.x + theme.button_padding.x, field.center().y - g.size.y * 0.5), &g, v.text);
+        self.paint_galley(vec2(field.min.x + theme.button_padding.x + lead, field.center().y - g.size.y * 0.5), &g, v.text);
+        if *selected < options.len() {
+            // (Its end left for the arrow)
+            let row = Rect::from_min_max(field.min, vec2(field.max.x - theme.text_size, field.max.y));
+            decorate(self, *selected, row);
+        }
         self.clip = saved;
         let a = theme.text_size * 0.45;
         let tri = Rect::from_min_size(vec2(field.max.x - a - 8.0, field.center().y - a * 0.5), vec2(a, a));
@@ -221,7 +264,8 @@ impl Ui<'_> {
             let rows = |ui: &mut Ui| {
                 for (i, o) in options.iter().enumerate() {
                     let style = if i == current_i { ui.theme().button_on } else { ui.theme().button };
-                    let b = ui.button_with(o, &style, Some(f32::INFINITY));
+                    let b = ui.option_row(o, &style, lead);
+                    decorate(ui, i, b.rect);
                     let n = ui.access(&b, Role::ListBoxOption, o);
                     n.selected = Some(i == current_i);
                     n.position = Some((i as u32 + 1, options.len() as u32));
@@ -1039,6 +1083,65 @@ mod tests {
         h.step();
         assert_eq!(h.state().2, 2);
         assert_eq!(h.get(Role::Button, "Behind").rect, before, "a tree's row moved to in the dialog");
+    }
+
+    /// A decorated combo draws its extras in the field for the choice and in each option's row,
+    /// and picks as a plain one does.
+    #[test]
+    fn a_decorated_combo_draws_its_extras_in_each_row_and_picks() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        let app = |ui: &mut crate::ui::Ui, s: &mut (usize, Vec<usize>)| {
+            let mut seen = Vec::new();
+            ui.combo_decorated("Project", &mut s.0, &["Alpha", "Beta"], 20.0, |_, i, row| {
+                assert!(row.width() > 20.0);
+                seen.push(i);
+            });
+            s.1 = seen;
+        };
+        let mut h = Harness::new_state(app, (0usize, Vec::new()));
+        h.steps(2);
+        assert_eq!(h.state().1, vec![0]);
+        h.click(Role::ComboBox, "Project").steps(2);
+        assert_eq!(h.state().1, vec![0, 0, 1]);
+        h.click(Role::ListBoxOption, "Beta").steps(2);
+        assert_eq!(h.state().0, 1);
+        assert_eq!(h.state().1, vec![1]);
+    }
+
+    /// A drawer floating over a page takes the pointer where it is, the page keeping it elsewhere.
+    #[test]
+    fn a_floating_area_takes_the_pointer_over_what_is_under_it() {
+        use crate::access::Role;
+        use crate::geom::{Rect, vec2};
+        use crate::harness::Harness;
+        let app = |ui: &mut crate::ui::Ui, s: &mut (u32, u32, u32)| {
+            if ui.button_with("Under", &ui.theme().button.clone(), Some(400.0)).clicked() {
+                s.0 += 1;
+            }
+            if ui.button("Beside").clicked() {
+                s.2 += 1;
+            }
+            let over = Rect::from_min_size(vec2(200.0, 0.0), vec2(200.0, 300.0));
+            ui.floating_area("drawer", over, |ui| {
+                if ui.button_with("Over", &ui.theme().button.clone(), Some(200.0)).clicked() {
+                    s.1 += 1;
+                }
+            });
+        };
+        let mut h = Harness::new_state(app, (0u32, 0u32, 0u32));
+        h.steps(2);
+        h.click(Role::Button, "Over").steps(2);
+        assert_eq!(*h.state(), (0, 1, 0));
+        // Under where it floats: the drawer's, not the page's
+        let at = h.get(Role::Button, "Over").rect.center();
+        h.click_at(at).steps(2);
+        assert_eq!(*h.state(), (0, 2, 0));
+        // Where it doesn't: the page's
+        let under = h.get(Role::Button, "Under").rect;
+        h.click_at(vec2(under.min.x + 20.0, under.center().y)).steps(2);
+        h.click(Role::Button, "Beside").steps(2);
+        assert_eq!(*h.state(), (1, 2, 1));
     }
 
     #[test]
