@@ -24,7 +24,7 @@ pub enum TilePart {
 }
 
 /// How a `tile_select` is shown.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TileSelect<'a> {
     /// A tile's side, in points: Web UI's `item-size` (7.5 times the text size when None).
     pub item_size: Option<f32>,
@@ -36,17 +36,13 @@ pub struct TileSelect<'a> {
     pub placeholder: &'a str,
 }
 
-impl Default for TileSelect<'_> {
-    fn default() -> Self {
-        TileSelect { item_size: None, icon_only: false, titles: None, placeholder: "" }
-    }
-}
-
 /// An open panel's state: the filter typed, and whether it was just opened (focus goes in and the chosen tile is shown).
 #[derive(Default)]
 struct PanelState {
     filter: String,
     fresh: bool,
+    /// The filter field's id, as last drawn.
+    filter_id: Option<Id>,
 }
 
 /// How many columns of tiles the panel has for `n` options when `fit` fit across the window: enough to keep it wider
@@ -155,7 +151,7 @@ impl Ui<'_> {
             opening = true;
         }
         if opening {
-            *self.ctx.state::<PanelState>(panel_id) = PanelState { filter: String::new(), fresh: true };
+            *self.ctx.state::<PanelState>(panel_id) = PanelState { filter: String::new(), fresh: true, filter_id: None };
         }
 
         // The field: the field colour with a line round it, and the chosen option's picture, name and badge
@@ -262,9 +258,14 @@ impl Ui<'_> {
                 }
             }
         }
+        // Down or Enter in the filter goes to the first tile shown (before the field takes them as its own)
+        if state.filter_id.is_some() && self.ctx.memory.focus == state.filter_id && !shown.is_empty() && (self.consume_plain_key(Key::Down) || self.consume_plain_key(Key::Enter)) {
+            move_to = Some(0);
+        }
         let start = shown.iter().position(|s| *s == *selected).unwrap_or(0);
         let mut picked: Option<usize> = None;
         let mut filter = std::mem::take(&mut state.filter);
+        let mut filter_id = None;
         let current_i = *selected;
         let list = panel_id;
         self.access_node(list, panel, Role::ListBox, if text.is_empty() { "Choose" } else { text });
@@ -281,14 +282,13 @@ impl Ui<'_> {
                 let mut child = ui.child_ui_with_id(inner, crate::ui::Direction::Vertical, panel_id.with("inner"));
                 if filtering {
                     let f = child.text_edit(&mut filter, "Filter");
-                    child.access_get(f.id).map(|n| n.label = String::from("Filter the options"));
+                    if let Some(n) = child.access_get(f.id) {
+                        n.label = String::from("Filter the options");
+                    }
                     if fresh {
                         child.ctx.request_focus(f.id);
                     }
-                    // Down or Enter in the filter goes to the first tile shown
-                    if f.has_focus && (child.consume_plain_key(Key::Down) || child.consume_plain_key(Key::Enter)) {
-                        move_to = Some(0);
-                    }
+                    filter_id = Some(f.id);
                     child.allocate(vec2(0.0, gap - child.theme().item_spacing.y).max(Vec2::ZERO));
                 }
                 let draw = |ui: &mut Ui| {
@@ -327,7 +327,7 @@ impl Ui<'_> {
                         if paint(ui, i, TilePart::Picture, picture) <= 0.0 {
                             ui.monogram(names[i], picture);
                         }
-                        let name_top = picture.max.y + gap_in + if name.rows.len() == 1 { 0.0 } else { 0.0 };
+                        let name_top = picture.max.y + gap_in;
                         ui.paint_galley(vec2(tile.center().x - name.size.x / 2.0, name_top), &name, t.text);
                         if on {
                             let d = em * 1.35;
@@ -350,7 +350,7 @@ impl Ui<'_> {
                         if b.clicked || keyed {
                             picked = Some(i);
                         }
-                        let want = move_to.map(|m| shown[m]) .or(if fresh && !filtering { shown.get(start).copied() } else { None });
+                        let want = move_to.map(|m| shown[m]).or(if fresh && !filtering { shown.get(start).copied() } else { None });
                         if want == Some(i) {
                             ui.ctx.request_focus(tid);
                             ui.scroll_to_rect(rect);
@@ -366,6 +366,7 @@ impl Ui<'_> {
         });
         self.set_access_rect(list, frame);
         state.filter = filter;
+        state.filter_id = filter_id;
         *self.ctx.state::<PanelState>(panel_id) = state;
         self.keep_popup_focus(shown_id, id, stops);
         if let Some(i) = picked {
