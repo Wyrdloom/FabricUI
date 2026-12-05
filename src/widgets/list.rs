@@ -229,12 +229,15 @@ pub struct ListOptions<'a> {
     /// A measured table measures its rows again when it does, cells out of sight sideways too;
     /// lists measure every row they draw each frame, so they don't need it.
     pub version: u64,
+    /// A row brought into sight this frame (the app moving through its rows itself, in a list
+    /// whose rows can't be chosen).
+    pub reveal: Option<usize>,
 }
 
 impl<'a> ListOptions<'a> {
     /// `rows` rows, of the theme's row height, filling the height left, one chosen at a time.
     pub fn new(label: &'a str, rows: usize) -> ListOptions<'a> {
-        ListOptions { label, rows, row_height: None, measured: false, height: f32::INFINITY, selectable: true, multi_select: false, version: 0 }
+        ListOptions { label, rows, row_height: None, measured: false, height: f32::INFINITY, selectable: true, multi_select: false, version: 0, reveal: None }
     }
 
     /// The list `height` points tall.
@@ -265,6 +268,12 @@ impl<'a> ListOptions<'a> {
     pub fn multi_select(mut self) -> Self {
         self.multi_select = true;
         self.selectable = true;
+        self
+    }
+
+    /// Row `i` brought into sight this frame.
+    pub fn reveal(mut self, i: usize) -> Self {
+        self.reveal = Some(i);
         self
     }
 
@@ -782,6 +791,11 @@ impl Ui<'_> {
         }
         // The row kept in sight: the one a page goes from, at the edge it starts from, or the
         // one the keys went to, or the one followed since
+        if scroll_to.is_none()
+            && let Some(r) = opts.reveal.filter(|&r| r < total)
+        {
+            scroll_to = Some((r, Keep::Near));
+        }
         let followed = scroll_to.is_none() && paging.is_none();
         let mut target = paging.map(|(down, f)| (f, edge(down))).or(scroll_to).or(st.follow).filter(|&(c, _)| c < total);
         // (The scroll area round the list moved other than it was asked to, or further: the
@@ -1112,6 +1126,30 @@ mod tests {
         assert_eq!(last.position, Some((100_000, 100_000)));
         assert!(h.query(Role::ListBoxOption, "Row 0").is_none());
         assert!(h.all(Role::ListBoxOption).len() <= 12);
+    }
+
+    #[test]
+    fn a_row_the_app_reveals_is_scrolled_into_sight() {
+        let reveal = std::rc::Rc::new(Cell::new(None::<usize>));
+        let asked = reveal.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut opts = ListOptions::new("Log", 1000).height(240.0).not_selectable();
+            if let Some(i) = asked.take() {
+                opts = opts.reveal(i);
+            }
+            ui.virtual_list("log", opts, &mut Selection::new(), |ui, row| {
+                ui.label(&format!("Line {}", row.index));
+            });
+        });
+        h.step();
+        assert!(h.query(Role::ListItem, "Line 500").is_none());
+        reveal.set(Some(500));
+        h.step();
+        h.step();
+        assert!(!h.get(Role::ListItem, "Line 500").offscreen, "brought into sight");
+        // Left alone after, it stays where it went
+        h.step();
+        assert!(h.query(Role::ListItem, "Line 500").is_some());
     }
 
     #[test]

@@ -29,6 +29,9 @@ enum Pending {
     TabIn(bool),
     /// A GTK grab elsewhere in the app let go of the buttons held here (`GtkInput::grab_broken`).
     LetGo,
+    /// GTK placed the widget this far from where it was in its window (`GtkInput::widget_moved`),
+    /// in order with the events, so those before it are in the old place's points.
+    Moved(f64, f64),
 }
 
 /// How long input after the paste shortcut waits for the clipboard's text before going on
@@ -104,6 +107,8 @@ struct Shared {
     /// The last frame's time and error, for `last_frame_ms` and `last_error` while a frame runs.
     last_ms: Cell<f64>,
     last_error: RefCell<Option<OffscreenError>>,
+    /// Where GTK last placed the widget in its window (see `Pending::Moved`).
+    placed: Cell<Option<(i32, i32)>>,
 }
 
 /// A GTK widget showing a Fabric UI. `app` describes the UI each frame, as the closure given to
@@ -183,6 +188,7 @@ impl FabricArea {
             tab_stops: Cell::new(false),
             last_ms: Cell::new(0.0),
             last_error: RefCell::new(None),
+            placed: Cell::new(None),
         });
         connect_draw(&area, &shared);
         connect_pointer(&area, &shared);
@@ -417,6 +423,7 @@ fn handle_pending(area: &gtk::DrawingArea, shared: &Rc<Shared>, item: Pending) {
             focus_entered(&mut s.ctx, &mut s.input, backward);
         }
         Pending::LetGo => shared.state.borrow_mut().input.grab_broken(),
+        Pending::Moved(dx, dy) => shared.state.borrow_mut().input.widget_moved(dx, dy),
     }
 }
 
@@ -524,6 +531,18 @@ fn key_pressed(shared: &Rc<Shared>, e: &gdk::EventKey) {
 }
 
 fn connect_pointer(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
+    // Placed elsewhere in its window (a drawer sized by its own edge grows from the side it's
+    // dragged by): the pointer, which stayed, is elsewhere in the widget's points
+    area.connect_size_allocate({
+        let shared = shared.clone();
+        move |area, _| {
+            let Some(at) = area.toplevel().and_then(|top| area.translate_coordinates(&top, 0, 0)) else { return };
+            if let Some(was) = shared.placed.replace(Some(at)).filter(|was| *was != at) {
+                let moved = Pending::Moved(f64::from(at.0 - was.0), f64::from(at.1 - was.1));
+                input_event(area, &shared, moved, Held::Other);
+            }
+        }
+    });
     area.connect_motion_notify_event({
         let shared = shared.clone();
         move |area, e| {

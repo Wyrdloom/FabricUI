@@ -78,6 +78,18 @@ impl GtkInput {
         self.input.pointer = Some(vec2(x as f32, y as f32));
     }
 
+    /// The widget moved by `(dx, dy)` points in its window (GTK placed it again, as when a drawer
+    /// it holds is sized by its own edge) while the pointer stayed: the pointer is elsewhere in
+    /// the widget's points, where the next motion event would put it. Otherwise a frame drawn
+    /// before that event has the pointer at its old place in the widget, so somewhere else in the
+    /// window, and a drag that sizes the widget chases itself.
+    pub fn widget_moved(&mut self, dx: f64, dy: f64) {
+        if let Some(p) = self.input.pointer {
+            self.touched = true;
+            self.input.pointer = Some(p - vec2(dx as f32, dy as f32));
+        }
+    }
+
     /// The pointer left the widget.
     pub fn pointer_left(&mut self) {
         self.touched = true;
@@ -1313,6 +1325,20 @@ mod tests {
         assert_eq!(g.take(1.0).pointer, Some(vec2(12.5, 40.0)));
         g.pointer_left();
         assert_eq!(g.take(1.1).pointer, None);
+    }
+
+    #[test]
+    fn the_pointer_stays_where_it_is_in_the_window_when_the_widget_moves() {
+        let mut g = GtkInput::new();
+        g.pointer_moved(30.0, 40.0);
+        g.take(1.0);
+        // The widget moved 20 points left (grown by its left edge): the pointer is 20 further in
+        g.widget_moved(-20.0, 0.0);
+        assert_eq!(g.take(1.1).pointer, Some(vec2(50.0, 40.0)));
+        // Outside the widget, it stays outside
+        g.pointer_left();
+        g.widget_moved(5.0, 5.0);
+        assert_eq!(g.take(1.2).pointer, None);
     }
 
     #[test]

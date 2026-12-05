@@ -10,7 +10,7 @@ const THEMES = [
     ${theme},
 ];
 `;
-const read = text => readTables(text, 'build-themes.mjs');
+const read = text => readTables(text, 'themes.mjs');
 
 test('a division after an object or a block does not stop the tables being read', () => {
     const text = `const result = { valueOf: () => 6 } / 2;

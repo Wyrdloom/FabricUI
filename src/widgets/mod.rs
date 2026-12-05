@@ -6,7 +6,8 @@
 //!   read into rich text)
 //! - buttons: `button`, `button_with`, `small_button`, `checkbox`, `toggle`, `radio`,
 //!   `radio_value`, `selectable`, `segmented`
-//! - values: `slider`, `drag_value`, `text_edit`, `combo`, `color_edit`
+//! - values: `slider`, `drag_value`, `text_edit`, `combo`, `tile_select` (options as a grid of tiles with
+//!   pictures, Web UI's `webui-select`), `color_edit`
 //! - structure: `separator`, `group`, `panel`, `collapsing`, `tree_node`, `scroll_area`,
 //!   `tabs`, `tooltip`, `image`
 //! - lists: `virtual_list` (tens of thousands of rows, only those in view drawn), `table`
@@ -21,6 +22,7 @@
 //! - `badge`, `icon`, `icon_button` (`Icon`, from SVG path data or Web UI's icons)
 
 mod badge;
+mod tile_select;
 mod basic;
 pub mod code_editor;
 mod color;
@@ -123,6 +125,7 @@ pub(crate) use menu::end_frame as menu_end_frame;
 pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, CodeTheme, Completion, CompletionRequest, Diagnostic, EditorEvent, FoldRange, Severity, Signature, TokenUnits, code_class};
 pub use containers::CollapsingResponse;
 pub use popup::ChoicePopup;
+pub use tile_select::{TilePart, TileSelect};
 pub use list::{ListOptions, ListResponse, ListRow, Selection};
 pub use split::{SplitDirection, SplitOptions, SplitResponse};
 pub use tab_bar::{TabBarOptions, TabBarResponse};

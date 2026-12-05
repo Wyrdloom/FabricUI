@@ -1,10 +1,9 @@
-// Writes src/themes/table.rs, Fabric UI's copy of Task Proxy's themes, from the THEMES table in Task Proxy's
-// tools/themes/build-themes.mjs. Run it again whenever that table changes:
+// Writes src/themes/table.rs, Task Proxy's themes, from the tables in themes.mjs beside this. Run it again whenever
+// those tables change:
 //
-//     node tools/themes/generate.mjs <Task Proxy's repository>/tools/themes/build-themes.mjs
+//     node tools/themes/generate.mjs
 //
-// The table is read as text and parsed as data, never imported or run: importing build-themes.mjs builds Task Proxy's
-// CSS, and running it would run whatever the file holds. Only names and colours are copied: what each name draws is
+// The tables are read as text and parsed as data, never imported or run. Only names and colours are copied: what each name draws is
 // Fabric UI's own (src/look.rs, src/ui.wgsl), and every colour Fabric UI draws with is worked out from a theme's seven
 // by Theme::from_palette in Rust, which keeps text readable.
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -12,11 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readTables } from './tables.mjs';
 
-const source = process.argv[2];
-if (!source) {
-    console.error('Usage: node tools/themes/generate.mjs <path to TaskProxyApp/tools/themes/build-themes.mjs>');
-    process.exit(1);
-}
+const source = process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), 'themes.mjs');
 const { FONTS, CAPS, THEMES } = readTables(readFileSync(source, 'utf8'), source);
 
 // Names Fabric UI draws, in its enums' spelling. A name not listed here stops the script: add it to src/look.rs first.
@@ -62,8 +57,8 @@ const entries = THEMES.map(([value, name, scheme, category, colors, font, textur
     },`;
 });
 
-const out = `// Task Proxy's themes, written by tools/themes/generate.mjs from the THEMES table in Task Proxy's
-// tools/themes/build-themes.mjs. Don't change it here: change that table and run the script again.
+const out = `// Task Proxy's themes, written by tools/themes/generate.mjs from the tables in tools/themes/themes.mjs. Don't
+// change it here: change those tables and run the script again.
 
 use super::{Category, ThemeEntry};
 use crate::look::{HeadingStyle, Mark, SegmentLook, Texture};

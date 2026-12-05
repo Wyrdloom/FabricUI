@@ -1,5 +1,5 @@
-// Task Proxy's themes, written by tools/themes/generate.mjs from the THEMES table in Task Proxy's
-// tools/themes/build-themes.mjs. Don't change it here: change that table and run the script again.
+// Task Proxy's themes, written by tools/themes/generate.mjs from the tables in tools/themes/themes.mjs. Don't
+// change it here: change those tables and run the script again.
 
 use super::{Category, ThemeEntry};
 use crate::look::{HeadingStyle, Mark, SegmentLook, Texture};

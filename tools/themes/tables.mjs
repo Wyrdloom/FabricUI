@@ -1,10 +1,10 @@
-// Reads the FONTS, CAPS and THEMES tables from Task Proxy's tools/themes/build-themes.mjs for generate.mjs. The file is
+// Reads the FONTS, CAPS and THEMES tables from themes.mjs for generate.mjs. The file is
 // read as text and parsed as data, never imported or run (see generate.mjs). Its tests are tables.test.mjs:
 //
 //     node --test tools/themes/
 
 /**
- * The FONTS, CAPS and THEMES tables of `text`, the build-themes.mjs read from `source` (named in messages), checked.
+ * The FONTS, CAPS and THEMES tables of `text`, the themes.mjs read from `source` (named in messages), checked.
  * Anything else stops the script with a message.
  */
 export function readTables(text, source) {
@@ -132,7 +132,7 @@ export function readTables(text, source) {
     /**
      * Every `const NAME =` that starts a line, by name, each where its initializer starts. Telling a regular expression
      * from a division takes a whole JavaScript parser, which Node doesn't offer, so the file isn't read as code: only
-     * the starts of lines are looked at, as Task Proxy's build-themes.mjs declares its tables, and a line inside a
+     * the starts of lines are looked at, as themes.mjs declares its tables, and a line inside a
      * block comment or a template string is passed over (only those and strings are followed from line to line).
      * Whatever else the file holds, a division or a regular expression, can't stop the script. One holding a quote or a
      * comment's opening could hide a declaration, which stops it with a message; and whatever is taken must still be

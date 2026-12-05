@@ -27,6 +27,14 @@ pub(crate) struct OpenState {
     pub default: Option<bool>,
 }
 
+/// How far a `side_scroll_area` is scrolled, and how tall it was drawn.
+#[derive(Default, Clone, Copy)]
+struct SideScrollState {
+    offset: f32,
+    drag_start: f32,
+    height: f32,
+}
+
 impl OpenState {
     /// Holds nothing its widget doesn't start with (never opened or shut, or back as it was).
     pub(crate) fn at_rest(&self) -> bool {
@@ -357,6 +365,58 @@ impl Ui<'_> {
         r
     }
 
+    /// Content `content_w` points wide in the width this UI has left, scrolled sideways when it's
+    /// wider: by the wheel's sideways turn or Shift with the wheel over it, or by dragging the
+    /// scrollbar drawn under it. As tall as its content (and the scrollbar), its offset kept under
+    /// `id_source`. For a grid an app draws itself (a plugin's table), as `table` scrolls its
+    /// columns; content that fits is drawn as it is.
+    pub fn side_scroll_area<R>(&mut self, id_source: impl Hash, content_w: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let theme = self.theme().clone();
+        let id = self.make_id(("side-scroll", id_source));
+        let start = self.cursor();
+        let view_w = self.available_width().max(1.0);
+        let content_w = if content_w.is_finite() { content_w.max(0.0) } else { view_w };
+        let max_offset = (content_w - view_w).max(0.0);
+        let mut st = *self.ctx.state::<SideScrollState>(id);
+        if !st.offset.is_finite() {
+            st.offset = 0.0;
+        }
+        // The wheel over it, from what was drawn last frame (its height is known after)
+        if max_offset > 0.0 {
+            let seen = Rect::from_min_size(start, vec2(view_w, st.height.max(1.0)));
+            let wheel = self.wheel_over(seen);
+            if wheel.x != 0.0 {
+                st.offset -= self.take_wheel_x(seen);
+            } else if wheel.y != 0.0 && self.modifiers().shift {
+                st.offset -= self.take_wheel_y(seen);
+            }
+        }
+        st.offset = super::list::clamp_offset(st.offset as f64, max_offset) as f32;
+        let content = Rect::from_min_size(vec2(start.x - st.offset, start.y), vec2(content_w.max(view_w), 1e6));
+        let view = Rect::from_min_max(vec2(start.x, f32::NEG_INFINITY), vec2(start.x + view_w, f32::INFINITY));
+        let clip = self.clip.intersect(&view);
+        let (r, used) = {
+            let mut child = self.child_ui(content, Direction::Vertical);
+            child.clip = clip;
+            let r = f(&mut child);
+            (r, child.used_rect())
+        };
+        let mut height = if used.height() > 0.0 { used.max.y - start.y } else { 0.0 };
+        if max_offset > 0.0 {
+            let bar = theme.scrollbar_width;
+            let track = Rect::from_min_size(vec2(start.x, start.y + height + 2.0), vec2(view_w, bar));
+            let (mut offset, mut drag) = (st.offset as f64, st.drag_start as f64);
+            self.scrollbar(id.with("bar"), track, true, content_w as f64, &mut offset, &mut drag);
+            st.offset = super::list::clamp_offset(offset, max_offset) as f32;
+            st.drag_start = drag as f32;
+            height += bar + 4.0;
+        }
+        st.height = height;
+        *self.ctx.state::<SideScrollState>(id) = st;
+        self.allocate(vec2(view_w, height));
+        r
+    }
+
     /// A row of tabs, wrapping onto more rows when they don't fit; sets `selected` when one is
     /// clicked or moved to with Left and Right (see `tab_bar` for tabs that are dragged into
     /// another order or closed).
@@ -404,6 +464,34 @@ impl Ui<'_> {
 #[cfg(test)]
 mod tests {
     use crate::context::Context;
+
+    /// Content wider than the room scrolls sideways with the wheel's sideways turn (or Shift with
+    /// the wheel), clipped to the room, and content that fits doesn't move.
+    #[test]
+    fn a_side_scroll_area_scrolls_wide_content_sideways() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        let mut h = Harness::new(|ui: &mut crate::ui::Ui| {
+            ui.side_scroll_area("wide", 900.0, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate(crate::geom::vec2(820.0, 20.0));
+                    ui.button("Far");
+                });
+            });
+            ui.side_scroll_area("narrow", 100.0, |ui| ui.button("Near"));
+        });
+        h.set_size(crate::geom::vec2(400.0, 300.0)).step();
+        let before = h.get(Role::Button, "Far").rect;
+        assert!(before.min.x > 400.0, "out of view to start with: {before:?}");
+        for _ in 0..10 {
+            h.scroll_at(crate::geom::vec2(200.0, 10.0), crate::geom::vec2(-80.0, 0.0));
+        }
+        let after = h.get(Role::Button, "Far").rect;
+        assert!(after.max.x <= 400.0 && after.min.x < before.min.x, "scrolled into view: {after:?}");
+        let near = h.get(Role::Button, "Near").rect;
+        h.scroll_at(near.center(), crate::geom::vec2(-80.0, 0.0));
+        assert_eq!(h.get(Role::Button, "Near").rect, near, "content that fits stays");
+    }
     use crate::ui::Ui;
     use crate::geom::{Rect, Vec2, vec2};
     use crate::input::{ButtonState, UiInput};

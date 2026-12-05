@@ -206,8 +206,9 @@ impl crate::Fonts {
 /// the atlas (its id), size and generation they belong to (a new generation means a new, larger
 /// atlas, sent whole). They bring a copy that had every change up to `since` up to `seen`.
 ///
-/// Only the atlas makes them: read, never built elsewhere, so fields can be added without
-/// breaking code that uses it (`since` and `seen` were, 2026-12-03).
+/// Only the atlas makes them: read, never built elsewhere (an update sent to another process goes
+/// as `to_bytes` and comes back with `from_bytes`), so fields can be added without breaking code
+/// that uses it (`since` and `seen` were, 2026-12-03).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct AtlasUpdate {
@@ -232,6 +233,40 @@ impl AtlasUpdate {
     /// What a copy holds once this is applied (to it whole, or to a copy that had `since`).
     pub fn held(&self) -> AtlasHeld {
         AtlasHeld { atlas: self.atlas, size: self.size, generation: self.generation, seen: self.seen }
+    }
+
+    /// The update as bytes, for a renderer in another process (a remote screen): little-endian,
+    /// the atlas (u64), size and generation (u32s), region (4 u32s), `since` and `seen` (u64s),
+    /// then the texels with their length (u32) before them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(52 + self.data.len());
+        b.extend_from_slice(&self.atlas.to_le_bytes());
+        for v in [self.size, self.generation, self.region[0], self.region[1], self.region[2], self.region[3]] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&self.since.to_le_bytes());
+        b.extend_from_slice(&self.seen.to_le_bytes());
+        b.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        b.extend_from_slice(&self.data);
+        b
+    }
+
+    /// An update back from `to_bytes`'s bytes at the start of `bytes`, and how many it took; None
+    /// when they're cut short, or the texels aren't the region's.
+    pub fn from_bytes(bytes: &[u8]) -> Option<(AtlasUpdate, usize)> {
+        let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
+        let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
+        let atlas = u64_at(0)?;
+        let (size, generation) = (u32_at(8)?, u32_at(12)?);
+        let region = [u32_at(16)?, u32_at(20)?, u32_at(24)?, u32_at(28)?];
+        let (since, seen) = (u64_at(32)?, u64_at(40)?);
+        let n = u32_at(48)? as usize;
+        let data = bytes.get(52..52usize.checked_add(n)?)?.to_vec();
+        let texels = (region[2].checked_sub(region[0])? as u64) * (region[3].checked_sub(region[1])? as u64) * 4;
+        if data.len() as u64 != texels {
+            return None;
+        }
+        Some((AtlasUpdate { atlas, size, generation, region, data, since, seen }, 52 + n))
     }
 }
 
@@ -288,6 +323,25 @@ impl Atlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_comes_back_from_its_bytes_and_damaged_bytes_are_none() {
+        let mut a = Atlas::new();
+        let whole = a.update_since(None).unwrap();
+        let at = a.allocate(3, 2).unwrap();
+        a.write(at, 3, 2, &[7; 24]);
+        let part = a.update_since(Some(whole.held())).unwrap();
+        for u in [&whole, &part] {
+            let bytes = u.to_bytes();
+            let (back, used) = AtlasUpdate::from_bytes(&bytes).unwrap();
+            assert_eq!((back.to_bytes(), used), (bytes.clone(), bytes.len()));
+            assert!(AtlasUpdate::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        }
+        // Texels that aren't the region's
+        let mut wrong = part.to_bytes();
+        wrong[16..20].copy_from_slice(&0u32.to_le_bytes());
+        assert!(AtlasUpdate::from_bytes(&wrong).is_none());
+    }
 
     #[test]
     fn atlas_grows_when_full() {
