@@ -157,6 +157,8 @@ impl Ui<'_> {
         let width = finite_or(row.width(), 0.0).max(0.0);
         let label_w = longest.clamp(width * LABEL_LEAST, width * LABEL_MOST).floor();
         let color = if self.enabled { theme.text } else { theme.weak_text };
+        // (A label longer than its part of the row ends with "…")
+        let galley = if galley.size.x > label_w - 4.0 { self.layout_text_fitted(text, theme.text_size, label_w - 4.0).0 } else { galley };
         let clip_saved = self.clip;
         self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2(row.min.x + label_w - 4.0, row.max.y)));
         self.paint_galley(vec2(row.min.x, row.center().y - galley.size.y * 0.5), &galley, color);

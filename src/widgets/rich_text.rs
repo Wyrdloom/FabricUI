@@ -117,7 +117,10 @@ impl RichSpan {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RichText {
     pub spans: Vec<RichSpan>,
-    /// Its text can be selected with the mouse and keyboard and copied (Ctrl+C).
+    /// Its text is selected on its own, with the keyboard as well as the mouse (focused when
+    /// clicked; Shift with the arrows, Ctrl+A), and copied (Ctrl+C). Without it, its text is
+    /// selected with the mouse along with the other text round it, as all text is (see
+    /// `text_select`).
     pub selectable: bool,
     /// Kept on one line rather than wrapped to the width given.
     pub no_wrap: bool,
@@ -255,7 +258,7 @@ impl RichText {
         self
     }
 
-    /// Whether its text can be selected and copied.
+    /// Whether its text is selected on its own, with the keyboard too (see the field).
     pub fn selectable(mut self, selectable: bool) -> RichText {
         self.selectable = selectable;
         self
@@ -708,7 +711,8 @@ fn apply_keys(plain: &Plain, galley: &Galley, st: &mut RichState, events: &[Inpu
 
 impl Ui<'_> {
     /// Rich text (see `RichText`): wrapped to the width available unless `no_wrap`, its links
-    /// clicked or reached with Tab, and its text selected and copied when it's `selectable`.
+    /// clicked or reached with Tab, and its text selected and copied: on its own, with the
+    /// keyboard too, when it's `selectable`, or else with the mouse, with the text round it.
     pub fn rich_label(&mut self, rich: &RichText) -> RichResponse {
         let theme = self.theme().clone();
         let id = self.next_id();
@@ -724,10 +728,13 @@ impl Ui<'_> {
         let galley = kept.galley(&mut self.ctx.fonts, &styles, wrap);
         let rect = self.allocate(galley.size);
         let origin = rect.min;
+        // (Text that isn't `selectable` is selected with the rest of the page's, by `text_select`:
+        // it takes a press only on a link, or while one it took is held)
+        let on_link = || self.ctx.input.pointer.is_some_and(|p| galley.char_under(p - origin).is_some_and(|c| kept.link_of(c).is_some()));
         let sense = if rich.selectable {
             // Clicked into for the keyboard, but not a stop on the Tab order: its links are
             Sense { click: true, drag: true, focusable: true, tab: false }
-        } else if kept.links.is_empty() {
+        } else if kept.links.is_empty() || !(self.ctx.memory.active == Some(id) || on_link()) {
             Sense::HOVER
         } else {
             Sense::CLICK_NO_TAB
@@ -866,6 +873,8 @@ impl Ui<'_> {
         }
 
         // Drawn: the selection of the rows in view, then the text
+        let shared = !rich.selectable;
+        let passive = if shared { self.selectable_text(&r, origin, &galley, || galley.clone(), || kept.plain.text.clone()) } else { None };
         let (a, b) = sel(&st);
         let (ra, rb) = rows_in(&galley, origin, self.clip);
         if rich.selectable && a != b && ra < rb {
@@ -909,6 +918,9 @@ impl Ui<'_> {
         let said = &plain.text[from..to];
         let node = self.access(&r, role, said);
         node.read_only = true;
+        if shared && to - from == plain.text.len() {
+            node.text_selection = passive;
+        }
         if rich.selectable {
             let last = if to - from == plain.text.len() { plain.n } else { first + said.chars().count() };
             let at = |i: usize| i.clamp(first, last) - first;

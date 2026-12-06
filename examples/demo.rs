@@ -431,7 +431,7 @@ impl App {
 /// Lists, tables, trees, split panes and tab bars.
 fn lists(ui: &mut Ui, d: &mut ListsDemo) {
     let names: Vec<&str> = d.tabs.iter().map(|t| t.as_str()).collect();
-    let r = ui.tab_bar("open files", &mut d.tab, &names, TabBarOptions { reorderable: true, closable: true });
+    let r = ui.tab_bar("open files", &mut d.tab, &names, TabBarOptions { reorderable: true, closable: true, ..Default::default() });
     r.apply(&mut d.tabs, &mut d.tab);
     ui.split("files and table", SplitOptions::horizontal("Files and table", 150.0).height(260.0), |ui| {
         ui.scroll_area("tree", f32::INFINITY, |ui| {

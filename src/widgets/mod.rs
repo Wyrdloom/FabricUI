@@ -2,10 +2,14 @@
 //!
 //! - text: `label`, `heading`, `small`, `weak`, `colored_label`, `wrapped_label`
 //! - rich text: `rich_label` (spans of their own weight, slant, size and colour, inline code,
-//!   links, headings), `selectable_label` (text to select and copy), `markdown` (markdown
-//!   read into rich text)
+//!   links, headings), `selectable_label` (text to select and copy with the keyboard too),
+//!   `markdown` (markdown read into rich text)
+//! - selecting text: every label, heading and rich text is selected with the mouse and copied
+//!   as a browser's page text is, across the text widgets of a region (`text_region`,
+//!   `unselectable_text`; see `text_select`)
 //! - buttons: `button`, `button_with`, `small_button`, `checkbox`, `toggle`, `radio`,
-//!   `radio_value`, `selectable`, `segmented`
+//!   `radio_value`, `selectable`, `segmented`, `segmented_pictures` (Web UI's switch of icon options)
+//! - pages: `pagination` (Web UI's `webui-pagination`, with `Pagination`)
 //! - values: `slider`, `drag_value`, `text_edit`, `combo`, `tile_select` (options as a grid of tiles with
 //!   pictures, Web UI's `webui-select`), `color_edit`
 //! - structure: `separator`, `group`, `panel`, `collapsing`, `tree_node`, `scroll_area`,
@@ -34,6 +38,9 @@ mod icon;
 mod icon_style;
 mod menu;
 mod note;
+mod number_field;
+mod pagination;
+mod picture_switch;
 mod popup;
 mod markdown;
 mod rich_text;
@@ -42,6 +49,8 @@ mod tab_bar;
 mod table;
 mod terminal;
 mod text_edit;
+mod text_select;
+pub(crate) use text_select::{TextSelect, begin_frame as text_select_begin_frame, end_frame as text_select_end_frame};
 // (Where words start, for screen readers' text runs as for moving by words)
 #[cfg(feature = "accesskit")]
 pub(crate) use text_edit::is_word;
@@ -65,6 +74,7 @@ pub(crate) fn kept_state(t: std::any::TypeId) -> bool {
         TypeId::of::<containers::OpenState>(),
         TypeId::of::<containers::ScrollState>(),
         TypeId::of::<split::SizeState>(),
+        TypeId::of::<split::ShownPane>(),
         TypeId::of::<list::ListMemory>(),
         TypeId::of::<tree::TreeMemory>(),
         TypeId::of::<table::SideScroll>(),
@@ -72,6 +82,7 @@ pub(crate) fn kept_state(t: std::any::TypeId) -> bool {
         TypeId::of::<note::Notes>(),
         TypeId::of::<icon::IconCache>(),
         TypeId::of::<dnd::DragState>(),
+        TypeId::of::<pagination::SharedPerPage>(),
     ]
     .contains(&t)
 }
@@ -87,6 +98,9 @@ pub(crate) fn at_rest(v: &dyn std::any::Any) -> bool {
         return s.at_rest();
     }
     if let Some(s) = v.downcast_ref::<split::SizeState>() {
+        return s.at_rest();
+    }
+    if let Some(s) = v.downcast_ref::<split::ShownPane>() {
         return s.at_rest();
     }
     if let Some(s) = v.downcast_ref::<list::ListMemory>() {
@@ -127,7 +141,7 @@ pub use containers::CollapsingResponse;
 pub use popup::ChoicePopup;
 pub use tile_select::{TilePart, TileSelect};
 pub use list::{ListOptions, ListResponse, ListRow, Selection};
-pub use split::{SplitDirection, SplitOptions, SplitResponse};
+pub use split::{CollapsingSplitResponse, SplitDirection, SplitOptions, SplitPane, SplitResponse};
 pub use tab_bar::{TabBarOptions, TabBarResponse};
 pub use table::{Column, RowDetail, TableCell, TableResponse, TableSort};
 pub use tree::TreeResponse;
@@ -138,3 +152,4 @@ pub use dialog::Dialog;
 pub use icon::{Icon, IconError, Shade};
 pub use icon_style::{IconColors, IconFlip, IconLayer, IconShape, IconSpec, IconStyle, ShadeMix, mix};
 pub use toast::{Toast, Toasts};
+pub use pagination::{PER_PAGE_SIZES, Pagination};

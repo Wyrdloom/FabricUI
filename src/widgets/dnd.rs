@@ -23,6 +23,9 @@ pub(crate) struct DragState {
     /// A drag was cancelled (Escape) with the button still held: none starts again until it's
     /// let go.
     cancelled: bool,
+    /// What follows the pointer was drawn this frame by the app (`Ui::drag_ghost`), in place
+    /// of the label.
+    ghost_drawn: bool,
 }
 
 fn drag(ctx: &mut Context) -> &mut DragState {
@@ -66,7 +69,7 @@ pub(crate) fn end_frame(ctx: &mut Context) {
         }
         return;
     }
-    let label = st.label.clone();
+    let (label, drawn) = (st.label.clone(), st.ghost_drawn);
     if ctx.input.primary.released {
         *drag(ctx) = DragState::default();
         return;
@@ -74,6 +77,10 @@ pub(crate) fn end_frame(ctx: &mut Context) {
     ctx.output.cursor = CursorIcon::Grabbing;
     ctx.output.needs_repaint = true;
     ctx.output.wants_pointer = true;
+    if drawn {
+        drag(ctx).ghost_drawn = false;
+        return;
+    }
     let Some(p) = ctx.input.pointer else { return };
     let theme = ctx.theme.clone();
     let g = ctx.fonts.layout(if label.is_empty() { " " } else { &label }, crate::text::FontId::DEFAULT, theme.text_size, None);
@@ -106,8 +113,44 @@ impl Ui<'_> {
         let label = self.ctx.access.get(id).map(|n| n.label.clone()).unwrap_or_default();
         // (Let go of over itself, this press is a drag, not a click)
         self.ctx.memory.active_dragged = true;
-        *drag(self.ctx) = DragState { source: Some(id), payload: Some(Box::new(payload)), label, cancelled: false };
+        *drag(self.ctx) = DragState { source: Some(id), payload: Some(Box::new(payload)), label, ..Default::default() };
         true
+    }
+
+    /// Draws what follows the pointer during the drag in progress with `add` (laid out in a
+    /// row, framed as the dragged label is, above everything and passing the pointer through),
+    /// in place of the dragged widget's label: its icon and name, say. Called each frame of
+    /// the drag; does nothing when nothing is dragged.
+    pub fn drag_ghost(&mut self, add: impl FnOnce(&mut Ui)) {
+        let Some(p) = self.ctx.input.pointer else { return };
+        if drag(self.ctx).source.is_none() {
+            return;
+        }
+        drag(self.ctx).ghost_drawn = true;
+        let theme = self.theme().clone();
+        let pad = theme.button_padding;
+        let room = Rect::from_min_size(p + vec2(12.0, 8.0) + pad, vec2(4096.0, 4096.0));
+        self.popup_area_at(DND.with("ghost"), room, false, true, |ui| {
+            let bg = ui.ctx.painter.placeholder(LayerId::Popup, Rect::EVERYTHING);
+            ui.horizontal(add);
+            let used = ui.used_rect();
+            let frame = Rect::from_min_max(used.min - pad, used.max + pad);
+            ui.ctx.painter.fill_placeholder(LayerId::Popup, bg, frame, theme.popup_bg.alpha(0.92), theme.radius);
+            ui.ctx.painter.rect_stroke(LayerId::Popup, Rect::EVERYTHING, frame, theme.accent, theme.radius, 1.0);
+            ((), frame)
+        });
+    }
+
+    /// `drop_target` without its highlight: for a target that shows where a drop would go
+    /// itself (a line between rows).
+    pub fn drop_target_unmarked<T: Any + Send>(&mut self, rect: Rect) -> Option<T> {
+        if !self.drag_hovering::<T>(rect) || !self.ctx.input.primary.released {
+            return None;
+        }
+        let st = drag(self.ctx);
+        let payload = st.payload.take()?;
+        *st = DragState::default();
+        payload.downcast::<T>().ok().map(|b| *b)
     }
 
     /// A place things carrying a `T` can be dropped: while one is dragged over `rect` it's
@@ -120,13 +163,7 @@ impl Ui<'_> {
         let theme = self.theme().clone();
         self.paint_rect(rect, theme.accent.alpha(0.18), theme.radius);
         self.paint_stroke(rect, theme.accent, theme.radius, 2.0);
-        if !self.ctx.input.primary.released {
-            return None;
-        }
-        let st = drag(self.ctx);
-        let payload = st.payload.take()?;
-        *st = DragState::default();
-        payload.downcast::<T>().ok().map(|b| *b)
+        self.drop_target_unmarked(rect)
     }
 
     /// Whether a thing carrying a `T` is being dragged over `rect` (a list working out where
@@ -281,6 +318,39 @@ mod tests {
         assert!(h.state().clicked.is_empty(), "a cancelled drag is no click either");
         h.click(Role::Button, "Apples");
         assert_eq!(h.state().clicked, vec!["Apples"], "the next press clicks");
+    }
+
+    #[test]
+    fn what_follows_the_pointer_can_be_drawn_by_the_app_and_an_unmarked_target_takes_the_drop() {
+        let mut h = Harness::new_state(
+            |ui, got: &mut Option<u32>| {
+                let r = ui.button("Seven");
+                if ui.drag_source(&r, 7u32) {
+                    ui.drag_ghost(|ui| {
+                        ui.label("Seven, dragged");
+                    });
+                }
+                let bg = ui.theme().group_bg;
+                let (_, rect) = ui.frame(bg, 6.0, |ui| {
+                    ui.label("Target");
+                    ui.allocate(vec2(200.0, 80.0));
+                });
+                if let Some(v) = ui.drop_target_unmarked::<u32>(rect) {
+                    *got = Some(v);
+                }
+            },
+            None,
+        );
+        h.ctx().set_separate_popups(true);
+        let from = h.get(Role::Button, "Seven").rect.center();
+        h.drag_hold(from, from + vec2(30.0, 0.0));
+        assert!(h.query(Role::Label, "Seven, dragged").is_some(), "the app's ghost follows the pointer");
+        assert_eq!(h.output().popups.len(), 1, "in place of the label, not beside it");
+        let to = h.get_label("Target").rect.center() + vec2(0.0, 30.0);
+        h.release_at(to);
+        assert_eq!(*h.state(), Some(7));
+        assert!(h.query(Role::Label, "Seven, dragged").is_none());
+        assert!(h.output().popups.is_empty());
     }
 
     #[test]

@@ -127,14 +127,19 @@ impl Ui<'_> {
         let em = theme.text_size;
         let pad = theme.button_padding.x;
         let pic = (em * 1.4).round();
+        let id = self.next_id();
+        // As Web UI's field: at least 2em tall, with half its padding above and below what it shows (room for a count
+        // over an icon's corner), the picture, name and badges on one line
+        let height = theme.row_height.max(em * 2.0);
+        let inset = (theme.button_padding.x * 0.5).round();
         let field = if look.icon_only {
             self.allocate(vec2(em * 2.0 + pad * 2.0, theme.row_height.max(em * 2.0 + 4.0)))
-        } else if matches!(self.layout.dir, crate::ui::Direction::Horizontal { .. }) {
-            self.fitted_tile_row(text, names, pic)
         } else {
-            self.labeled_row(text)
+            let row_height = std::mem::replace(&mut self.ctx.theme.row_height, height);
+            let field = if matches!(self.layout.dir, crate::ui::Direction::Horizontal { .. }) { self.fitted_tile_row(text, names.get(*selected).copied().unwrap_or(look.placeholder), pic) } else { self.labeled_row(text) };
+            self.ctx.theme.row_height = row_height;
+            field
         };
-        let id = self.next_id();
         let panel_id: Id = id.with("tiles");
         let shown_id = panel_id.with("focus");
         self.popup_escape_first(id, panel_id, true);
@@ -165,17 +170,26 @@ impl Ui<'_> {
         match current {
             Some(name) => {
                 let side = if look.icon_only { em * 2.0 } else { pic };
-                let picture = Rect::from_min_size(vec2(field.min.x + pad, field.center().y - side / 2.0), vec2(side, side));
+                let line = field;
+                let picture = Rect::from_min_size(vec2(field.min.x + pad, line.center().y - side / 2.0), vec2(side, side));
                 if paint(self, *selected, TilePart::Picture, picture) <= 0.0 {
                     self.monogram(name, picture);
                 }
                 if !look.icon_only {
-                    let row = Rect::from_min_max(vec2(picture.max.x + 6.0, field.min.y), vec2(field.max.x - 4.0, field.max.y));
-                    let badge = paint(self, *selected, TilePart::Badge, row).max(0.0);
-                    let g = self.layout_text(name, em, None);
+                    // (What the field shows sits inside its padding; the badges at its end, beside the name)
+                    let row = Rect::from_min_max(vec2(picture.max.x + 6.0, line.min.y + inset), vec2(field.max.x - pad, line.max.y - inset));
+                    let badges = row;
+                    // (Its badges may stick out of the field, as a count over an icon's corner does: drawn in the clip of
+                    // what holds the field, not the field's own)
+                    let inside = std::mem::replace(&mut self.clip, saved);
+                    let badge = paint(self, *selected, TilePart::Badge, badges).max(0.0);
+                    self.clip = inside;
+                    // (The name ends with "…" where it meets them)
+                    let end = row.max.x - if badge > 0.0 { badge + em } else { 0.0 };
+                    let (g, _) = self.layout_text_fitted(name, em, end - row.min.x);
                     let clip = self.clip;
-                    self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2((row.max.x - badge - 4.0).max(row.min.x), row.max.y)));
-                    self.paint_galley(vec2(row.min.x, field.center().y - g.size.y * 0.5), &g, text_color);
+                    self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2(end.max(row.min.x), row.max.y)));
+                    self.paint_galley(vec2(row.min.x, line.center().y - g.size.y * 0.5), &g, text_color);
                     self.clip = clip;
                 }
             }
@@ -391,12 +405,12 @@ impl Ui<'_> {
         r
     }
 
-    /// A tile select's label and field in a horizontal row: as wide as its label and its widest option with its
-    /// picture, never wider than the row; the field's rect.
-    fn fitted_tile_row(&mut self, text: &str, names: &[&str], pic: f32) -> Rect {
+    /// A tile select's label and field in a horizontal row: as wide as its label and the option it shows with its
+    /// picture (the field holds only the one chosen, as Web UI's does), never wider than the row; the field's rect.
+    fn fitted_tile_row(&mut self, text: &str, shown: &str, pic: f32) -> Rect {
         let theme = self.theme().clone();
-        let widest = names.iter().map(|o| self.layout_text(o, theme.text_size, None).size.x).fold(0.0f32, f32::max);
-        let field_w = widest + pic + 6.0 + theme.button_padding.x * 2.0 + 8.0;
+        let shown_w = self.layout_text(shown, theme.text_size, None).size.x;
+        let field_w = shown_w + pic + 6.0 + theme.button_padding.x * 2.0 + 2.0;
         let label = (!text.is_empty()).then(|| self.layout_text(text, theme.text_size, None));
         let label_w = label.as_ref().map_or(0.0, |g| g.size.x + theme.item_spacing.x * 2.0);
         let row = self.allocate(vec2((label_w + field_w).min(self.layout.max_rect.width().max(0.0)), theme.row_height));
@@ -550,5 +564,66 @@ mod tests {
         }
         h.click_at(vec2(890.0, 690.0)).step();
         assert!(h.query(Role::ListBoxOption, "Docs").is_none());
+    }
+
+    #[test]
+    fn the_fields_badge_may_stick_out_of_it_as_a_count_over_a_corner_does() {
+        let seen = Rc::new(RefCell::new(None));
+        let kept = seen.clone();
+        let mut h = Harness::new(move |ui| {
+            ui.add_space(40.0);
+            let mut at = 0;
+            ui.horizontal(|ui| {
+                ui.tile_select("", &mut at, &FEW, |ui, _, part, row| {
+                    if part == TilePart::Badge && kept.borrow().is_none() {
+                        *kept.borrow_mut() = Some((ui.clip_rect(), row));
+                    }
+                    0.0
+                });
+            });
+        });
+        h.set_size(vec2(600.0, 400.0)).step();
+        let (clip, row) = seen.borrow().expect("asked for its badge");
+        // (A count's bubble over an icon's top right corner reaches above and right of the field)
+        let bubble = Rect::from_min_size(vec2(row.max.x - 10.0, row.min.y - 8.0), vec2(16.0, 14.0));
+        assert!(clip.contains(bubble.min) && clip.contains(bubble.max), "clipped to {clip:?}, the field's row {row:?}");
+    }
+
+    #[test]
+    fn the_name_and_badges_share_one_line_inside_the_fields_padding_and_the_name_ends_with_an_ellipsis() {
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        let kept = rows.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut at = 2;
+            ui.tile_select("", &mut at, &FEW, |_, _, part, row| {
+                if part == TilePart::Badge {
+                    kept.borrow_mut().push(row);
+                    return 120.0;
+                }
+                0.0
+            });
+        });
+        h.set_size(vec2(220.0, 400.0)).step();
+        let field = h.get(Role::ComboBox, "").rect;
+        let badges = *rows.borrow().last().unwrap();
+        // At least 2em tall, the badges on the field's one line, inside its padding
+        assert!(field.height() >= crate::theme::Theme::default().text_size * 2.0 - 0.5, "{field:?}");
+        assert!((badges.center().y - field.center().y).abs() < 0.5 && badges.min.y > field.min.y && badges.max.y < field.max.y, "{badges:?} in {field:?}");
+    }
+
+    #[test]
+    fn in_a_row_the_field_is_as_wide_as_the_option_it_shows() {
+        let mut h = Harness::new(|ui| {
+            ui.horizontal(|ui| {
+                let mut at = 0;
+                ui.tile_select("", &mut at, &["Export", "Save Web UI Markdown as a file"], |_, _, _, _| 0.0);
+                ui.button("After");
+            });
+        });
+        h.set_size(vec2(900.0, 300.0)).step();
+        let field = h.get(Role::ComboBox, "").rect;
+        let wide = h.ctx().fonts.layout("Save Web UI Markdown as a file", crate::text::FontId::DEFAULT, crate::theme::Theme::default().text_size, None).size.x;
+        assert!(field.width() < wide, "sized to Export, not the widest option: {field:?}");
+        assert!(h.get(Role::Button, "After").rect.min.x >= field.max.x);
     }
 }

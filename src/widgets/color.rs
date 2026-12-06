@@ -19,8 +19,20 @@ struct HsvState {
 impl Ui<'_> {
     /// A colour swatch labelled `text`; clicking it opens a picker. Edits `rgba` (0..1).
     pub fn color_edit(&mut self, rgba: &mut [f32; 4], text: &str) -> Response {
-        let theme = self.theme().clone();
         let field = self.labeled_row(text);
+        self.color_field(field, rgba, text)
+    }
+
+    /// A colour swatch `size` big, with no label drawn (`text` names it to screen readers), that
+    /// opens the same picker: for a row that draws its own label, as Web UI's `<input type="color">`
+    /// at the end of a row.
+    pub fn color_swatch(&mut self, rgba: &mut [f32; 4], text: &str, size: crate::geom::Vec2) -> Response {
+        let field = self.allocate(size);
+        self.color_field(field, rgba, text)
+    }
+
+    fn color_field(&mut self, field: Rect, rgba: &mut [f32; 4], text: &str) -> Response {
+        let theme = self.theme().clone();
         let id = self.next_id();
         let popup_id: Id = id.with("popup");
         // Escape closes the picker as it does a dropdown's list (not the dialog it's in): here
@@ -193,6 +205,19 @@ mod tests {
         // A click elsewhere closes it
         d.click(vec2(290.0, 290.0), |ui| ui.color_edit(&mut rgba, "Colour"));
         assert!(d.ctx.memory.open_popup.is_none());
+    }
+
+    /// A swatch with no label drawn is the size asked for, named for screen readers, and opens
+    /// the same picker.
+    #[test]
+    fn a_bare_swatch_is_named_and_opens_the_picker() {
+        let mut d = Driver::new();
+        let mut rgba = [1.0, 0.0, 0.0, 1.0];
+        let (swatch, out) = d.frame(Default::default(), |ui| ui.color_swatch(&mut rgba, "Primary", vec2(30.0, 20.0)));
+        assert_eq!((swatch.rect.width(), swatch.rect.height()), (30.0, 20.0));
+        assert!(out.access.nodes().iter().any(|n| n.label == "Primary" && n.role == crate::access::Role::ColorWell), "named");
+        d.click(swatch.rect.center(), |ui| ui.color_swatch(&mut rgba, "Primary", vec2(30.0, 20.0)));
+        assert!(d.ctx.memory.open_popup.is_some(), "the picker is open");
     }
 
     /// The pointer can move in the frame the button is let go, with no held frame since the

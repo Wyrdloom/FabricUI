@@ -76,6 +76,24 @@ impl GtkInput {
     pub fn pointer_moved(&mut self, x: f64, y: f64) {
         self.touched = true;
         self.input.pointer = Some(vec2(x as f32, y as f32));
+        self.input.popup_pointer = None;
+    }
+
+    /// The pointer moved to `(x, y)` on popup `id`'s own surface, from its top left, in points
+    /// (with `Context::set_separate_popups`, the popup shown in a widget of its own): only that
+    /// popup's widgets see it, wherever it is in the frame (`UiInput::popup_pointer`).
+    pub fn pointer_moved_on_popup(&mut self, id: Id, x: f64, y: f64) {
+        self.touched = true;
+        self.input.pointer = None;
+        self.input.popup_pointer = Some((id, vec2(x as f32, y as f32)));
+    }
+
+    /// The pointer left popup `id`'s own surface: it's nowhere, unless it has come elsewhere
+    /// already (into the widget, or another popup).
+    pub fn pointer_left_popup(&mut self, id: Id) {
+        if self.input.popup_pointer.is_some_and(|(on, _)| on == id) {
+            self.pointer_left();
+        }
     }
 
     /// The widget moved by `(dx, dy)` points in its window (GTK placed it again, as when a drawer
@@ -94,6 +112,7 @@ impl GtkInput {
     pub fn pointer_left(&mut self) {
         self.touched = true;
         self.input.pointer = None;
+        self.input.popup_pointer = None;
     }
 
     /// GDK's mouse button `button` (1 primary, 3 secondary) went down or up. GTK sends a second
@@ -129,9 +148,10 @@ impl GtkInput {
         self.held[usize::from(!primary)] = down;
         // With the modifiers held now, and where the pointer is now, not when the frame runs
         let (m, at) = (self.input.modifiers, self.input.pointer);
-        match time {
-            Some(t) => self.queue.button_timed(primary, down, m, at, t),
-            None => self.queue.button(primary, down, m, at),
+        match (self.input.popup_pointer, time) {
+            (Some((id, local)), time) => self.queue.button_on_popup(primary, down, m, id, local, time),
+            (None, Some(t)) => self.queue.button_timed(primary, down, m, at, t),
+            (None, None) => self.queue.button(primary, down, m, at),
         }
         true
     }
@@ -166,7 +186,10 @@ impl GtkInput {
         self.touched = true;
         self.alt_tap.other_pressed();
         // Where the pointer is now, not when the frame runs
-        self.queue.wheel(convert::scroll_delta(s), self.input.modifiers, self.input.pointer);
+        match self.input.popup_pointer {
+            Some((id, local)) => self.queue.wheel_on_popup(convert::scroll_delta(s), self.input.modifiers, id, local),
+            None => self.queue.wheel(convert::scroll_delta(s), self.input.modifiers, self.input.pointer),
+        }
     }
 
     /// GDK's modifier state, from any event that has one.
@@ -866,6 +889,69 @@ mod tests {
         g.grab_broken();
         g.buttons_in_state(0);
         assert!(!g.has_events());
+    }
+
+    /// A popup shown in a widget of its own (`Context::set_separate_popups`): the pointer, a
+    /// click and the wheel on it reach that popup's widgets where they are in it, though the
+    /// popup is outside the widget's own rect (shown over the rest of the window), and the
+    /// pointer leaving it is nowhere unless it has come back into the widget.
+    #[test]
+    fn the_pointer_and_clicks_on_a_popups_own_surface_reach_its_widgets() {
+        let names: Vec<String> = (0..30).map(|i| format!("Option {i}")).collect();
+        let options: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut ctx = Context::new();
+        ctx.fonts.set_system_fonts(false);
+        ctx.set_separate_popups(true);
+        // A narrow strip of a window 600 points tall
+        ctx.set_window_rect(Some(Rect::from_min_size(Vec2::ZERO, vec2(400.0, 600.0))));
+        let screen = Rect::from_min_size(Vec2::ZERO, vec2(150.0, 40.0));
+        let mut chosen = 0usize;
+        let mut g = GtkInput::new();
+        let mut t = 0.0;
+        let mut frame = |ctx: &mut Context, g: &mut GtkInput, chosen: &mut usize| {
+            loop {
+                t += 0.05;
+                let out = ctx.run(g.take(t), screen, |ui: &mut Ui| {
+                    ui.combo("Pick", chosen, &options);
+                });
+                if !g.has_events() {
+                    return out;
+                }
+            }
+        };
+        let out = frame(&mut ctx, &mut g, &mut chosen);
+        let combo = out.access.find(fabric_ui::Role::ComboBox, "Pick").unwrap().rect.center();
+        g.pointer_moved(f64::from(combo.x), f64::from(combo.y));
+        g.button(1, true);
+        g.button(1, false);
+        frame(&mut ctx, &mut g, &mut chosen);
+        let out = frame(&mut ctx, &mut g, &mut chosen);
+        let popup = out.popups.first().expect("the list is open on its own").clone();
+        assert!(popup.rect.max.y > screen.max.y, "below the strip: {:?}", popup.rect);
+        // The pointer leaves the strip for the list's own surface, and clicks an option there
+        let option = out.access.find(fabric_ui::Role::ListBoxOption, "Option 3").expect("Option 3 shown").rect.center();
+        assert!(!screen.contains(option), "outside the strip");
+        let local = option - popup.rect.min;
+        g.pointer_left();
+        g.pointer_moved_on_popup(popup.id, f64::from(local.x), f64::from(local.y));
+        frame(&mut ctx, &mut g, &mut chosen);
+        assert_eq!(ctx.input().pointer, Some(option), "the frame has it where it is on the popup");
+        g.button(1, true);
+        g.button(1, false);
+        frame(&mut ctx, &mut g, &mut chosen);
+        assert_eq!(chosen, 3);
+        let out = frame(&mut ctx, &mut g, &mut chosen);
+        assert!(!out.popups.iter().any(|p| p.id == popup.id), "picking closes it");
+        // Leaving a popup is nowhere, but not once the pointer came back into the widget first
+        g.pointer_moved_on_popup(popup.id, 1.0, 1.0);
+        g.pointer_left_popup(popup.id);
+        frame(&mut ctx, &mut g, &mut chosen);
+        assert_eq!(ctx.input().pointer, None);
+        g.pointer_moved_on_popup(popup.id, 1.0, 1.0);
+        g.pointer_moved(5.0, 5.0);
+        g.pointer_left_popup(popup.id);
+        frame(&mut ctx, &mut g, &mut chosen);
+        assert_eq!(ctx.input().pointer, Some(vec2(5.0, 5.0)));
     }
 
     #[test]

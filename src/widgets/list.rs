@@ -916,6 +916,10 @@ impl Ui<'_> {
             if r.pressed || r.secondary_clicked {
                 self.ctx.request_focus(id);
             }
+            // (A row that isn't chosen lets its text be selected, as a log's lines are)
+            if !opts.selectable {
+                self.let_text_select(row_id);
+            }
             // (A disabled list's rows can be seen, not chosen)
             let asked = self.take_access_request(row_id, |a| matches!(a, AccessAction::Click | AccessAction::ShowContextMenu));
             if self.take_scroll_into_view(row_id) || asked.is_some() {
@@ -1015,6 +1019,9 @@ impl Ui<'_> {
         let resp = self.interact(rows_rect, id, Sense::CLICK);
         if resp.pressed {
             self.ctx.request_focus(id);
+        }
+        if !opts.selectable {
+            self.let_text_select(id);
         }
         {
             let node = self.access(&resp, roles.list, opts.label);

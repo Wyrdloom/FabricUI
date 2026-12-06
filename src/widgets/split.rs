@@ -3,7 +3,7 @@
 
 use crate::access::{AccessAction, Numeric, Role};
 use crate::context::{Context, CursorIcon, Id};
-use crate::geom::{Rect, Vec2, vec2};
+use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::input::{InputEvent, Key};
 use crate::ui::{Direction, Response, Sense, Ui, finite_or};
 use std::hash::Hash;
@@ -246,6 +246,165 @@ impl Ui<'_> {
         node.numeric = Some(Numeric { value: size as f64, min: Some(min as f64), max: Some(max as f64), step: Some(KEY_STEP as f64) });
         self.allocate(vec2(w, h));
         SplitResponse { first, second, splitter: r, size, changed }
+    }
+}
+
+/// One of a split's two panes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum SplitPane {
+    First,
+    /// The second, which shows first when only one fits (as Web UI's split panes show the end
+    /// pane).
+    #[default]
+    Second,
+}
+
+/// Which pane a collapsing split shows while only one fits, kept by id as the user left it.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ShownPane {
+    pub pane: SplitPane,
+    /// Focus goes to the strip when it's next drawn (it was pressed from the keyboard).
+    pub focus_strip: bool,
+}
+
+impl ShownPane {
+    pub(crate) fn at_rest(&self) -> bool {
+        self.pane == SplitPane::default()
+    }
+}
+
+/// What a collapsing split returns: the result of each pane drawn (one is None while only the
+/// other shows), and which shows alone (None: both, side by side).
+pub struct CollapsingSplitResponse<A, B> {
+    pub first: Option<A>,
+    pub second: Option<B>,
+    pub alone: Option<SplitPane>,
+    /// The user moved the splitter, or switched panes, this frame.
+    pub changed: bool,
+}
+
+impl Ui<'_> {
+    /// `split`, but with only one pane at a time while the room is less than both panes' least
+    /// (or always, with `single`), as Web UI's `webui-split-panes` does when narrow: the pane
+    /// shown has a strip along its side next to where the other would be, named for the other
+    /// pane (`labels`: the first's name, then the second's) and written along it, which shows
+    /// that one instead. The pane shown is kept under `id_source` as the user left it; the
+    /// second shows first.
+    pub fn split_collapsing<A, B>(&mut self, id_source: impl Hash, options: SplitOptions, labels: (&str, &str), single: bool, first: impl FnOnce(&mut Ui) -> A, second: impl FnOnce(&mut Ui) -> B) -> CollapsingSplitResponse<A, B> {
+        let id = self.make_id(("split", &id_source));
+        let horizontal = options.direction == SplitDirection::Horizontal;
+        let w = self.available_width();
+        let h = if options.height.is_infinite() { self.fill_height() } else { options.height }.max(0.0);
+        let bar = self.theme().item_spacing.x.max(6.0);
+        let least = finite_or(options.min_first, 0.0).max(0.0) + finite_or(options.min_second, 0.0).max(0.0) + bar;
+        let room = if horizontal { w } else { h };
+        if !single && room >= least {
+            let r = self.split(id_source, options, first, second);
+            return CollapsingSplitResponse { first: Some(r.first), second: Some(r.second), alone: None, changed: r.changed };
+        }
+        let shown_id = id.with("shown");
+        let mut shown = self.ctx.state::<ShownPane>(shown_id).pane;
+        let theme = self.theme().clone();
+        let start = self.cursor();
+        let whole = Rect::from_min_size(start, vec2(w, h));
+        // The strip: 2.5em across, beside where the other pane would be
+        let across = (theme.text_size * 2.5).round();
+        // (The pane shown and its strip, for each pane)
+        let rects = |shown: SplitPane| match (horizontal, shown) {
+            (true, SplitPane::First) => (Rect::from_min_size(start, vec2((w - across).max(0.0), h)), Rect::from_min_max(vec2((whole.max.x - across).max(start.x), start.y), whole.max)),
+            (true, SplitPane::Second) => (Rect::from_min_max(vec2((start.x + across).min(whole.max.x), start.y), whole.max), Rect::from_min_size(start, vec2(across.min(w), h))),
+            (false, SplitPane::First) => (Rect::from_min_size(start, vec2(w, (h - across).max(0.0))), Rect::from_min_max(vec2(start.x, (whole.max.y - across).max(start.y)), whole.max)),
+            (false, SplitPane::Second) => (Rect::from_min_max(vec2(start.x, (start.y + across).min(whole.max.y)), whole.max), Rect::from_min_size(start, vec2(w, across.min(h)))),
+        };
+        let strip = rects(shown).1;
+        let other = if shown == SplitPane::First { SplitPane::Second } else { SplitPane::First };
+        let label = if other == SplitPane::First { labels.0 } else { labels.1 };
+        let sid = id.with(("strip", other == SplitPane::First));
+        if std::mem::take(&mut self.ctx.state::<ShownPane>(shown_id).focus_strip) {
+            self.ctx.request_focus_visible(sid);
+        }
+        let r = self.interact(strip, sid, Sense::CLICK);
+        let bg = theme.panel_bg.lerp(theme.text, if r.hovered || r.has_focus || r.is_pointer_down { 0.18 } else { 0.08 });
+        self.paint_rect(strip, bg, 0.0);
+        if r.hovered && r.enabled {
+            self.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        // A chevron toward where the other pane comes from, then its name along the strip
+        let em = theme.text_size;
+        let pad = (em * 0.75).round();
+        let icon = em;
+        let towards: u8 = match (horizontal, other) {
+            (true, SplitPane::Second) => 2,
+            (true, SplitPane::First) => 0,
+            (false, SplitPane::Second) => 1,
+            (false, SplitPane::First) => 3,
+        };
+        let ink = theme.text;
+        if horizontal {
+            let c = vec2(strip.center().x, strip.min.y + pad + icon / 2.0);
+            self.paint_chevron(c, icon, ink, towards);
+            let text_room = (strip.height() - pad * 2.0 - icon - em * 0.5).max(0.0);
+            let (g, _) = self.layout_text_fitted(label, theme.text_size, text_room);
+            // Written down the strip (turned a quarter clockwise round its top left)
+            let pos = vec2(strip.center().x + g.size.y / 2.0, strip.min.y + pad + icon + em * 0.5);
+            self.paint_galley_turned(pos, &g, ink, std::f32::consts::FRAC_PI_2);
+        } else {
+            let c = vec2(strip.min.x + pad + icon / 2.0, strip.center().y);
+            self.paint_chevron(c, icon, ink, towards);
+            let text_room = (strip.width() - pad * 2.0 - icon - em * 0.5).max(0.0);
+            let (g, _) = self.layout_text_fitted(label, theme.text_size, text_room);
+            self.paint_galley(vec2(strip.min.x + pad + icon + em * 0.5, strip.center().y - g.size.y / 2.0), &g, ink);
+        }
+        let node = self.access(&r, Role::Button, label);
+        node.rect = strip;
+        let mut changed = false;
+        if r.clicked {
+            shown = other;
+            changed = true;
+            // Focus goes to the strip that brings this pane back, as Web UI's does
+            *self.ctx.state::<ShownPane>(shown_id) = ShownPane { pane: shown, focus_strip: r.has_focus };
+        }
+        let (mut a, mut b) = (None, None);
+        // (The pane as it is now, switched this frame or not)
+        let pane = rects(shown).0;
+        {
+            let mut child = self.child_ui_clipped(pane, Direction::Vertical);
+            if shown == SplitPane::First {
+                child.id = id.with("first");
+                a = Some(first(&mut child));
+            } else {
+                child.id = id.with("second");
+                b = Some(second(&mut child));
+            }
+        }
+        self.allocate(vec2(w, h));
+        CollapsingSplitResponse { first: a, second: b, alone: Some(shown), changed }
+    }
+
+    /// Shows `pane` of the collapsing split under `id_source` while only one of its panes fits.
+    pub fn show_split_pane(&mut self, id_source: impl Hash, pane: SplitPane) {
+        let id = self.make_id(("split", id_source)).with("shown");
+        self.ctx.state::<ShownPane>(id).pane = pane;
+    }
+
+    /// A chevron `size` across centred on `c`, pointing right (0), down (1), left (2) or up (3).
+    fn paint_chevron(&mut self, c: Vec2, size: f32, color: Color, dir: u8) {
+        let (half, thick) = (size * 0.25, (size * 0.12).max(1.5));
+        // Pointing right: from top left to the point to bottom left
+        let pts = [vec2(-half, -half * 2.0), vec2(half, 0.0), vec2(-half, half * 2.0)];
+        let turn = |v: Vec2| match dir {
+            1 => vec2(-v.y, v.x),
+            2 => vec2(-v.x, v.y),
+            3 => vec2(v.y, -v.x),
+            _ => v,
+        };
+        for pair in pts.windows(2) {
+            let (p, q) = (c + turn(pair[0]), c + turn(pair[1]));
+            let d = q - p;
+            let len = d.length().max(0.001);
+            let n = vec2(-d.y / len, d.x / len) * (thick / 2.0);
+            self.paint_corners([p + n, q + n, q - n, p - n], color);
+        }
     }
 }
 
@@ -563,6 +722,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A collapsing split of panes at least 320 points each, as wide as the state says (and
+    /// one at a time when it says so).
+    fn collapsing() -> Harness<'static, (f32, bool, Option<SplitPane>)> {
+        Harness::new_state(
+            |ui, s: &mut (f32, bool, Option<SplitPane>)| {
+                let opts = SplitOptions::horizontal("Script and terminal", 320.0).min(320.0, 320.0).height(300.0);
+                let mut inner = ui.child_ui(Rect::from_min_size(ui.cursor(), vec2(s.0, 300.0)), Direction::Vertical);
+                s.2 = inner.split_collapsing("term", opts, ("Script", "Terminal"), s.1, |ui| ui.button("Run"), |ui| ui.button("Stop")).alone;
+            },
+            (500.0, false, None),
+        )
+    }
+
+    #[test]
+    fn a_split_too_narrow_for_both_panes_shows_one_with_a_strip_that_shows_the_other() {
+        let mut h = collapsing();
+        h.step();
+        assert_eq!(h.state().2, Some(SplitPane::Second), "the second first");
+        assert!(h.query(Role::Button, "Stop").is_some() && h.query(Role::Button, "Run").is_none());
+        assert!(h.query(Role::Splitter, "Script and terminal").is_none(), "no splitter for one pane");
+        h.click(Role::Button, "Script").step();
+        assert_eq!(h.state().2, Some(SplitPane::First));
+        assert!(h.query(Role::Button, "Run").is_some() && h.query(Role::Button, "Stop").is_none());
+        // The strip on the first pane brings back the second
+        h.click(Role::Button, "Terminal").step();
+        assert_eq!(h.state().2, Some(SplitPane::Second));
+        // Wide enough: both, with the splitter between
+        h.state_mut().0 = 700.0;
+        h.steps(2);
+        assert_eq!(h.state().2, None);
+        assert!(h.query(Role::Button, "Run").is_some() && h.query(Role::Button, "Stop").is_some());
+        assert!(h.query(Role::Button, "Script").is_none() && h.query(Role::Splitter, "Script and terminal").is_some());
+        // One at a time, whatever the room, when asked
+        h.state_mut().1 = true;
+        h.steps(2);
+        assert_eq!(h.state().2, Some(SplitPane::Second));
+        assert!(h.query(Role::Button, "Script").is_some());
+    }
+
+    #[test]
+    fn a_strip_is_pressed_from_the_keyboard_and_focus_goes_to_the_strip_that_comes_back() {
+        let mut h = collapsing();
+        h.steps(2);
+        h.focus(Role::Button, "Script");
+        h.press(Key::Enter).step();
+        assert_eq!(h.state().2, Some(SplitPane::First));
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Terminal"));
+        h.press(Key::Space).step();
+        assert_eq!(h.state().2, Some(SplitPane::Second));
+    }
+
+    #[test]
+    fn the_pane_an_app_shows_is_shown() {
+        let mut h = Harness::new_state(
+            |ui, s: &mut (bool, Option<SplitPane>)| {
+                if std::mem::take(&mut s.0) {
+                    ui.show_split_pane("v", SplitPane::First);
+                }
+                let opts = SplitOptions::vertical("Panes", 100.0).min(400.0, 400.0).height(300.0);
+                s.1 = ui.split_collapsing("v", opts, ("Top", "Bottom"), false, |ui| ui.label("A"), |ui| ui.label("B")).alone;
+            },
+            (false, None),
+        );
+        h.step();
+        assert_eq!(h.state().1, Some(SplitPane::Second));
+        h.state_mut().0 = true;
+        h.steps(2);
+        assert_eq!(h.state().1, Some(SplitPane::First));
+        assert!(h.query(Role::Label, "A").is_some() && h.query(Role::Button, "Bottom").is_some());
     }
 
     /// Least sizes below nothing are none: Home and End keep both panes at least none

@@ -19,6 +19,10 @@
 //! gtk::main();
 //! ```
 //!
+//! An area that is one part of a window (a nav beside a page, each an area) shows its popups
+//! over the rest of the window with `FabricArea::show_popups_over`, each in a widget of its own
+//! in a layer of a window-wide `gtk::Overlay`, rather than cut off at its own edges.
+//!
 //! GTK is only on Linux, so on other systems the crate has only [`convert`] and [`GtkInput`]
 //! (plain functions over GDK's numbers). Apps add it as a Linux dependency of their own.
 

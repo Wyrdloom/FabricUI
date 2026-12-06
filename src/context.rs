@@ -374,10 +374,14 @@ pub struct Context {
     heading_family_found: Option<(&'static [&'static str], Option<crate::text::FontId>, u64)>,
     /// Popups are drawn on their own (`FrameOutput::popups`), not in the frame.
     separate_popups: bool,
+    /// The whole window, in the frame's points, as the host gives it (`set_window_rect`).
+    host_window: Option<Rect>,
     /// Input events given for a frame that wait for the frames after it (see `begin_frame`).
     pub(crate) held_input: crate::input::InputQueue,
     /// Images loaded by the app (`load_image`), and the id the next one gets.
     images: LoadedImages,
+    /// The selection of text outside fields (labels, headings, rich text), shared by them all.
+    pub(crate) text_select: crate::widgets::TextSelect,
     next_image: u32,
     /// Each frame takes all the events it's given (for tests of a widget's own handling of
     /// several keys in one frame).
@@ -408,8 +412,10 @@ impl Context {
             tab_wraps: true,
             heading_family_found: None,
             separate_popups: false,
+            host_window: None,
             held_input: crate::input::InputQueue::new(),
             images: LoadedImages::default(),
+            text_select: Default::default(),
             next_image: LOADED_IMAGE_IDS,
             #[cfg(test)]
             whole_input: false,
@@ -461,6 +467,15 @@ impl Context {
         self.separate_popups
     }
 
+    /// The whole window, in the frame's points, when the UI is one part of it (a nav beside a
+    /// page, each a surface of its own) and its popups are shown over the rest of the window
+    /// (`set_separate_popups`, each in a surface of its own): popups are placed and sized within
+    /// it, dialogs are centred over it, and toasts go to its corner, as they would with the UI
+    /// filling the window. None (the start): the root UIs' rects are the window.
+    pub fn set_window_rect(&mut self, window: Option<Rect>) {
+        self.host_window = window.filter(|r| r.is_positive() && [r.min.x, r.min.y, r.max.x, r.max.y].iter().all(|v| v.is_finite()));
+    }
+
     /// Where a point `local` to popup `id`'s surface (from its top left) is in the frame, as the
     /// popup was last drawn; None when it isn't open.
     pub fn popup_to_frame(&self, id: Id, local: Vec2) -> Option<Vec2> {
@@ -495,11 +510,16 @@ impl Context {
     }
 
     /// The whole window as far as it's known: every root UI begun this frame and last (a modal
-    /// dialog drawn in the first of them dims, and is centred over, all of them). None before
-    /// any is begun.
+    /// dialog drawn in the first of them dims, and is centred over, all of them), and the window
+    /// the host gives (`set_window_rect`). None before any is begun or given.
     pub(crate) fn window_rect(&self) -> Option<Rect> {
         let (now, prev) = (self.memory.screen_rect, self.memory.screen_rect_prev);
         let r = if prev.is_positive() { now.union(&prev) } else { now };
+        let r = match self.host_window {
+            Some(w) if r.is_positive() => r.union(&w),
+            Some(w) => w,
+            None => r,
+        };
         r.is_positive().then_some(r)
     }
 
@@ -629,6 +649,7 @@ impl Context {
             self.memory.active_dragged = false;
         }
         crate::widgets::dnd::begin_frame(self);
+        crate::widgets::text_select_begin_frame(self);
         self.memory.focus_start = self.memory.focus;
         self.memory.focus_generation();
     }
@@ -689,6 +710,8 @@ impl Context {
     /// Ends the frame: what to draw and what the app should know.
     pub fn end_frame(&mut self) -> FrameOutput {
         crate::widgets::dnd::end_frame(self);
+        // (Before presses are counted: a press here is this frame's)
+        crate::widgets::text_select_end_frame(self);
         self.output.images = self.images.clone();
         let input = self.input.clone_state();
         // A click that no widget took clears focus and closes popups
@@ -1567,6 +1590,42 @@ mod tests {
         assert!(!h.step().needs_repaint);
         let out = h.run(UiInput { events: vec![InputEvent::Key(Key::Tab)], ..Default::default() });
         assert!(out.needs_repaint, "its ring is drawn the next frame");
+    }
+
+    /// A UI in one narrow part of a window, its popups shown over the rest of it: a dropdown's
+    /// list and a dialog are placed in the window the host gives, not in the UI's own rect.
+    #[test]
+    fn popups_are_placed_in_the_window_the_host_gives() {
+        const OPTIONS: [&str; 12] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"];
+        let placed = |window: Option<Rect>| {
+            let mut h = crate::Harness::new_state(
+                |ui, (i, open): &mut (usize, bool)| {
+                    ui.combo("Quality", i, &OPTIONS);
+                    if ui.button("Open").clicked() {
+                        *open = true;
+                    }
+                    crate::widgets::Dialog::new("Settings").show(ui, open, |ui| ui.label("Here"));
+                },
+                (0, false),
+            );
+            h.ctx().set_separate_popups(true);
+            h.ctx().set_window_rect(window);
+            h.set_size(vec2(120.0, 80.0));
+            h.click(Role::ComboBox, "Quality");
+            let list = h.get(Role::ListBox, "Quality").id;
+            let list = h.popup(list).rect;
+            h.run(UiInput { events: vec![InputEvent::Key(Key::Escape)], ..Default::default() });
+            h.click(Role::Button, "Open");
+            let dialog = h.get(Role::Dialog, "Settings").id;
+            (list, h.popup(dialog).rect)
+        };
+        let (list, dialog) = placed(None);
+        assert!(list.max.y <= 80.5, "in the UI's own rect: {list:?}");
+        assert!(dialog.center().x < 120.0, "{dialog:?}");
+        let window = Rect::from_min_size(vec2(-200.0, -100.0), vec2(800.0, 600.0));
+        let (list, dialog) = placed(Some(window));
+        assert!(list.max.y > 80.5 && list.max.y <= window.max.y, "down into the window: {list:?}");
+        assert!((dialog.center() - window.center()).length() < 1.0, "centred over the window: {dialog:?}");
     }
 
     #[test]

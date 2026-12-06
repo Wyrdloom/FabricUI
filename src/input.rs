@@ -912,6 +912,13 @@ impl InputQueue {
         self.button_at(primary, down, modifiers, At::window(at), Some(time));
     }
 
+    /// As `button_timed` (`time` None: as `button`), with the pointer on popup `id`'s own
+    /// surface at `local`, from its top left (`UiInput::popup_pointer`): only that popup's
+    /// widgets see it.
+    pub fn button_on_popup(&mut self, primary: bool, down: bool, modifiers: Modifiers, id: crate::context::Id, local: Vec2, time: Option<f64>) {
+        self.button_at(primary, down, modifiers, At { pointer: None, popup: Some((id, local)) }, time);
+    }
+
     fn button_at(&mut self, primary: bool, down: bool, modifiers: Modifiers, at: At, time: Option<f64>) {
         let Some(i) = self.batch_for(Kind::Button { primary, down, at }, modifiers, false) else { return };
         self.down[usize::from(!primary)] = down;
@@ -941,6 +948,12 @@ impl InputQueue {
     /// outside the window): the frame sees the pointer there, so what was under it scrolls.
     pub fn wheel(&mut self, delta: Vec2, modifiers: Modifiers, at: Option<Vec2>) {
         self.wheel_at(delta, modifiers, At::window(at));
+    }
+
+    /// As `wheel`, with the pointer on popup `id`'s own surface at `local`, from its top left
+    /// (`UiInput::popup_pointer`): what's under it there scrolls.
+    pub fn wheel_on_popup(&mut self, delta: Vec2, modifiers: Modifiers, id: crate::context::Id, local: Vec2) {
+        self.wheel_at(delta, modifiers, At { pointer: None, popup: Some((id, local)) });
     }
 
     fn wheel_at(&mut self, delta: Vec2, modifiers: Modifiers, at: At) {
@@ -2238,6 +2251,28 @@ mod tests {
         assert_eq!(clicked, [&(true, Vec2::ZERO, None, Some((menu, vec2(10.0, 30.0))))], "{seen:?}");
         let wheeled: Vec<_> = seen.iter().filter(|s| s.1 != Vec2::ZERO).collect();
         assert_eq!(wheeled, [&(false, vec2(0.0, -40.0), None, Some((menu, vec2(10.0, 90.0))))], "{seen:?}");
+    }
+
+    /// An adapter showing popups in surfaces of their own gives a click and a wheel turn on a
+    /// popup's surface as they come, behind a key: the frames they run in see the pointer on
+    /// that popup, where each was.
+    #[test]
+    fn an_adapter_gives_clicks_and_the_wheel_on_a_popups_surface() {
+        let menu = crate::context::Id::new("menu");
+        let mut q = InputQueue::new();
+        q.key(Key::Down, Modifiers::NONE);
+        q.button_on_popup(true, true, Modifiers::NONE, menu, vec2(10.0, 30.0), Some(0.1));
+        q.button_on_popup(true, false, Modifiers::NONE, menu, vec2(10.0, 30.0), Some(0.15));
+        q.wheel_on_popup(vec2(0.0, -40.0), Modifiers::NONE, menu, vec2(10.0, 90.0));
+        let mut held = UiInput { pointer: Some(vec2(200.0, 50.0)), ..Default::default() };
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let f = q.take(&mut held);
+            seen.push((f.primary.pressed, f.wheel, f.popup_pointer));
+        }
+        assert!(!seen[0].0, "the key's frame first");
+        assert_eq!(seen[1], (true, Vec2::ZERO, Some((menu, vec2(10.0, 30.0)))), "{seen:?}");
+        assert!(seen.contains(&(false, vec2(0.0, -40.0), Some((menu, vec2(10.0, 90.0))))), "{seen:?}");
     }
 
     /// A host giving more frames' events than frames run (a click of each button, or Alt

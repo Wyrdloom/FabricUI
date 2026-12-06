@@ -419,7 +419,8 @@ impl Ui<'_> {
                 self.set_cursor_icon(CursorIcon::PointingHand);
             }
             // Its title and sort mark, cut off at its edge
-            let g = self.layout_text(c.title, theme.text_size, None);
+            let mark = if sorted.is_some() { theme.text_size * 0.5 + 6.0 } else { 0.0 };
+            let (g, _) = self.layout_text_fitted(c.title, theme.text_size, cell_rect.width() - 12.0 - EDGE * 0.5 - mark);
             let ty = cell_rect.center().y - g.size.y * 0.5;
             self.clip = header_clip.intersect(&Rect::from_min_max(cell_rect.min, vec2(cell_rect.max.x - EDGE * 0.5, cell_rect.max.y)));
             self.paint_galley(vec2(cell_rect.min.x + 6.0, ty), &g, theme.strong_text);

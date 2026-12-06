@@ -153,6 +153,9 @@ pub struct Ui<'a> {
     /// by the panes placed in them, as `clip` is; across, `clip` says). A widget out of sight
     /// in it can be scrolled into view when the keyboard reaches it.
     pub(crate) scroll_view: Option<Rect>,
+    /// The region text placed here is selected in (see `text_select`): a drag selects text of
+    /// one region. The root UI's, a popup's, or `text_region`'s; None: not selectable.
+    pub(crate) text_region: Option<Id>,
 }
 
 /// Panels flowing into columns (`Ui::flow`), as they're placed.
@@ -204,7 +207,7 @@ impl<'a> Ui<'a> {
         let rect = sane_rect(rect, Vec2::ZERO);
         ctx.access.node(id, AccessTree::ROOT, Role::Group, rect);
         ctx.memory.screen_rect = ctx.memory.screen_rect.union(&rect);
-        Ui { ctx, id, layout: Layout::new(rect, Direction::Vertical), clip: rect, layer: LayerId::Background, enabled: true, counter: 0, flow: None, access_parent: id, focus_scope: None, scroll_view: None }
+        Ui { ctx, id, layout: Layout::new(rect, Direction::Vertical), clip: rect, layer: LayerId::Background, enabled: true, counter: 0, flow: None, access_parent: id, focus_scope: None, scroll_view: None, text_region: Some(id) }
     }
 
     pub fn ctx(&mut self) -> &mut Context {
@@ -392,6 +395,7 @@ impl<'a> Ui<'a> {
             access_parent: self.access_parent,
             focus_scope: self.focus_scope,
             scroll_view: self.scroll_view,
+            text_region: self.text_region,
         }
     }
 
@@ -637,6 +641,11 @@ impl<'a> Ui<'a> {
                     mem.last_click = Some((id, now, at, count, number));
                 }
             }
+        }
+        // Anything clicked shows the pointing hand while the pointer is on it (a widget wanting another, such as a
+        // text field's caret, sets its own after this)
+        if r.hovered && r.enabled && sense.click && !sense.drag && !sense.focusable && !blocked {
+            self.ctx.output.cursor = CursorIcon::PointingHand;
         }
         r
     }
@@ -1034,6 +1043,11 @@ impl<'a> Ui<'a> {
     pub fn paint_stroke(&mut self, r: Rect, color: Color, radius: f32, width: f32) {
         self.ctx.painter.rect_stroke(self.layer, self.clip, r, color, radius, width);
     }
+    /// `r`'s outline `width` wide, in dashes (a place something can be dropped). A rectangle
+    /// `width` × 2 tall (or wide) is a dashed line.
+    pub fn paint_dashed_stroke(&mut self, r: Rect, color: Color, radius: f32, width: f32) {
+        self.ctx.painter.box_corners(self.layer, self.clip, r, color, [radius; 4], width, true);
+    }
     /// A small triangle in `r`: pointing down (open) or right (closed), as collapsing sections
     /// draw theirs.
     pub fn paint_arrow(&mut self, r: Rect, color: Color, down: bool) {
@@ -1082,6 +1096,30 @@ impl<'a> Ui<'a> {
             self.ctx.painter.texture_pattern(self.layer, self.clip, r, t.index(), ink, 0.0);
         }
     }
+    /// `text` on one line no wider than `max_width`: cut short and ended with "…" when it's wider (and whether it was),
+    /// as text is where it can't wrap, never running past what holds it.
+    pub fn layout_text_fitted(&mut self, text: &str, size: f32, max_width: f32) -> (Galley, bool) {
+        self.layout_text_fitted_in(text, FontId::DEFAULT, size, max_width)
+    }
+
+    /// `layout_text_fitted` in font `font`.
+    pub fn layout_text_fitted_in(&mut self, text: &str, font: FontId, size: f32, max_width: f32) -> (Galley, bool) {
+        let fonts = &mut self.ctx.fonts;
+        let whole = fonts.layout(text, font, size, None);
+        if whole.size.x <= max_width + 0.5 || !max_width.is_finite() {
+            return (whole, false);
+        }
+        let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(text.len())).collect();
+        let cut = |n: usize| format!("{}…", text[..if n == 0 { 0 } else { ends[n - 1] }].trim_end());
+        // The most characters that fit with the ellipsis
+        let (mut lo, mut hi) = (0usize, ends.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fonts.layout(&cut(mid), font, size, None).size.x <= max_width + 0.5 { lo = mid } else { hi = mid - 1 }
+        }
+        (fonts.layout(&cut(lo), font, size, None), true)
+    }
+
     /// `layout_text` in font `font` (one added to the context's fonts).
     pub fn layout_text_in(&mut self, text: &str, font: FontId, size: f32, wrap: Option<f32>) -> Galley {
         self.ctx.fonts.layout(text, font, size, wrap)

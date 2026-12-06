@@ -528,16 +528,37 @@ impl Ui<'_> {
         Dialog::new(title).alert(true).description(message).show(self, open, |ui| {
             ui.wrapped_label(message);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Cancel at the left edge, the action going ahead at the right (2026-12-05, Erik: a
+            // panel's primary action is always at its right)
+            let pad = ui.theme().button_padding.x;
+            let size = ui.theme().text_size;
+            let yes_w = ui.layout_text(confirm, size, None).size.x + pad * 2.0;
+            let gap = ui.theme().item_spacing.x;
+            let no_w = ui.layout_text(cancel, size, None).size.x + pad * 2.0;
+            // (Too narrow for both on one row, the action goes on a row of its own below, still at
+            // the right)
+            let one_row = no_w + gap + yes_w <= ui.available_width();
+            let mut yes = |ui: &mut Ui| {
+                ui.add_space((ui.available_width() - yes_w).max(0.0));
                 let yes = ui.button(confirm);
                 ui.dialog_default(&yes);
                 if yes.clicked() {
                     answer = Some(true);
                 }
-                if ui.button(cancel).clicked() {
-                    answer = Some(false);
+            };
+            let no = ui.horizontal(|ui| {
+                let no = ui.button(cancel).clicked();
+                if one_row {
+                    yes(ui);
                 }
+                no
             });
+            if !one_row {
+                ui.horizontal(&mut yes);
+            }
+            if no {
+                answer = Some(false);
+            }
             if answer.is_some() {
                 ui.close_dialog();
             }
@@ -640,6 +661,21 @@ mod tests {
         h.step();
         assert!(h.query(Role::Dialog, "Rename file").is_none());
         assert_eq!(focused(&h), "Rename");
+    }
+
+    #[test]
+    fn a_confirm_dialogs_cancel_is_at_its_left_and_its_action_at_its_right() {
+        let mut h = Harness::new_state(app, App::default());
+        h.state_mut().confirm = true;
+        h.step();
+        let d = h.get(Role::AlertDialog, "Delete file?").rect;
+        let keep = h.get(Role::Button, "Keep").rect;
+        let delete = h.all(Role::Button).into_iter().filter(|n| n.label == "Delete").map(|n| n.rect).find(|r| d.contains(r.center())).expect("its Delete");
+        // (Its content inset by its padding on both sides)
+        let pad = keep.min.x - d.min.x;
+        assert!(pad > 0.0 && pad < d.width() / 4.0, "Keep at its left: {keep:?} in {d:?}");
+        assert!((d.max.x - delete.max.x - pad).abs() < 0.5, "Delete at its right: {delete:?} in {d:?}");
+        assert!((keep.center().y - delete.center().y).abs() < 0.5, "on one row");
     }
 
     #[test]

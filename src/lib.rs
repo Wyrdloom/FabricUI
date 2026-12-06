@@ -63,4 +63,4 @@ pub use text::{Atlas, AtlasHeld, AtlasUpdate, DEFAULT_FONT, Decoration, Decorati
 pub use look::{HeadingStyle, Mark, SegmentLook, Texture};
 pub use theme::{Accessibility, ButtonStyle, Look, Palette, Theme, Variant, WidgetVisuals, contrast, hex, luminance, readable};
 pub use ui::{Direction, Response, Sense, Ui};
-pub use widgets::{IconColors, IconFlip, IconShape, IconSpec, IconStyle, RichResponse, RichSpan, RichText, Shade, ShadeMix, TilePart, TileSelect};
+pub use widgets::{IconColors, IconFlip, IconShape, IconSpec, IconStyle, Pagination, RichResponse, RichSpan, RichText, Shade, ShadeMix, TilePart, TileSelect};

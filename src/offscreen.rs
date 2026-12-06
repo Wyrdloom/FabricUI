@@ -31,11 +31,13 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
-    /// The texture format drawn into. sRGB, so blending and edges look as they do in a window.
+    /// The texture format drawn into. Not an sRGB one, so colours blend in sRGB values, as a
+    /// browser blends them (blending in linear light made faint lines and see-through panels
+    /// look about three times brighter, 2026-12-05).
     pub fn texture_format(self) -> wgpu::TextureFormat {
         match self {
-            ImageFormat::Rgba8 => wgpu::TextureFormat::Rgba8UnormSrgb,
-            ImageFormat::Bgra8 => wgpu::TextureFormat::Bgra8UnormSrgb,
+            ImageFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            ImageFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
         }
     }
 }
@@ -221,9 +223,6 @@ impl OffscreenRenderer {
             unpad_rows(&data, stride as usize, size[0] as usize * 4, size[1] as usize, &mut self.pixels);
         }
         target.buffer.unmap();
-        if clear.0[3] < 1.0 {
-            premultiply_in_srgb(&mut self.pixels);
-        }
         Ok(&self.pixels)
     }
 }
@@ -280,39 +279,12 @@ fn unpad_rows(from: &[u8], stride: usize, row_bytes: usize, rows: usize, to: &mu
     }
 }
 
-/// The clear colour as the render pass wants it for an sRGB texture: in linear light, and
-/// premultiplied, so the image comes out premultiplied as `ImageFormat` says.
+/// The clear colour as the render pass wants it: premultiplied, so the image comes out
+/// premultiplied as `ImageFormat` says (blending premultiplies what's drawn over it the same way).
 fn clear_color(c: Color) -> wgpu::Color {
-    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
     let [r, g, b, a] = c.0;
     let a = a.clamp(0.0, 1.0) as f64;
-    wgpu::Color { r: linear(r) as f64 * a, g: linear(g) as f64 * a, b: linear(b) as f64 * a, a }
-}
-
-/// Blending into an sRGB texture premultiplies in linear light, so a partly transparent pixel's
-/// colour comes out as `srgb(linear(c) * a)`, brighter than the `c * a` cairo takes it for. This
-/// turns those pixels into the second (opaque and fully transparent ones are the same either way).
-fn premultiply_in_srgb(pixels: &mut [u8]) {
-    static TO_LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let to_linear = TO_LINEAR.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let v = i as f32 / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        })
-    });
-    let to_srgb = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-    // Alpha is the fourth byte in both formats
-    for p in pixels.as_chunks_mut::<4>().0 {
-        let a = p[3];
-        if a == 0 || a == 255 {
-            continue;
-        }
-        let af = a as f32 / 255.0;
-        for c in &mut p[..3] {
-            let straight = (to_linear[*c as usize] / af).min(1.0);
-            *c = ((to_srgb(straight) * af * 255.0).round() as u8).min(a);
-        }
-    }
+    wgpu::Color { r: r as f64 * a, g: g as f64 * a, b: b as f64 * a, a }
 }
 
 fn make_target(device: &wgpu::Device, size: [u32; 2], stride: u32, buffer_size: u64, format: wgpu::TextureFormat) -> Target {
@@ -383,19 +355,11 @@ mod tests {
     }
 
     #[test]
-    fn the_clear_colour_is_premultiplied_in_linear_light() {
+    fn the_clear_colour_is_premultiplied() {
         let c = clear_color(Color::rgba(1.0, 0.0, 0.0, 0.5));
         assert_eq!((c.r, c.g, c.a), (0.5, 0.0, 0.5));
         assert_eq!(clear_color(Color::BLACK), wgpu::Color::BLACK);
         assert_eq!(clear_color(Color::TRANSPARENT), wgpu::Color::TRANSPARENT);
-    }
-
-    #[test]
-    fn partly_transparent_pixels_are_premultiplied_in_srgb() {
-        // White at half alpha, as an sRGB texture stores it, then white as cairo wants it
-        let mut p = vec![188, 188, 188, 128, 0, 0, 0, 0, 10, 20, 30, 255];
-        premultiply_in_srgb(&mut p);
-        assert_eq!(p, vec![128, 128, 128, 128, 0, 0, 0, 0, 10, 20, 30, 255]);
     }
 
     #[test]
@@ -670,6 +634,22 @@ mod tests {
         let b = second.load_image(too_wide, 1, vec![255; too_wide as usize * 4]).unwrap();
         assert_eq!(a, b, "the same id");
         assert!(!blue_at(&mut image, &mut second, b));
+    }
+
+    /// Colours blend as a browser blends them, in sRGB values: a faint white line (6.3% alpha, as
+    /// the web themes' background patterns are) over black comes out about 16 of 255, not the 71
+    /// blending in linear light gave, which made the patterns read as content (2026-12-05).
+    #[test]
+    fn faint_white_over_black_blends_as_a_browser_does() {
+        for format in [ImageFormat::Rgba8, ImageFormat::Bgra8] {
+            let Some(mut image) = renderer([20, 20], format) else { return };
+            let mut ctx = Context::new();
+            let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(20.0, 20.0));
+            let out = ctx.run(UiInput::default(), screen, |ui| ui.paint_rect(screen, Color::WHITE.alpha(0.063), 0.0));
+            let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
+            let at = &pixels[(10 * 20 + 10) * 4..(10 * 20 + 10) * 4 + 3];
+            assert!(at.iter().all(|c| c.abs_diff(16) <= 2), "{format:?}: {at:?}");
+        }
     }
 
     /// A decoded image's pixels are sRGB values, drawn as they are: a midtone grey (and each

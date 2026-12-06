@@ -86,8 +86,10 @@ impl Ui<'_> {
             let mut child = self.child_ui_with_id(inner, Direction::Vertical, id);
             child.layer = LayerId::Popup;
             child.clip = Rect::EVERYTHING;
-            // (A popup doesn't scroll with the area it opened from)
+            // (A popup doesn't scroll with the area it opened from, and its text is selected
+            // apart from what's under it)
             child.scroll_view = None;
+            child.text_region = Some(id);
             let r = f(&mut child);
             (r, child.used_rect())
         };
@@ -122,8 +124,10 @@ impl Ui<'_> {
             let mut child = self.child_ui_with_id(rect, Direction::Vertical, id);
             child.layer = LayerId::Popup;
             child.clip = Rect::EVERYTHING;
-            // (A popup doesn't scroll with the area it opened from)
+            // (A popup doesn't scroll with the area it opened from, and its text is selected
+            // apart from what's under it)
             child.scroll_view = None;
+            child.text_region = Some(id);
             f(&mut child)
         };
         // (Nor does a request made in it that no scroll area in it took, a modal dialog's
@@ -161,6 +165,8 @@ impl Ui<'_> {
         self.paint_stroke(rect, v.border, radius, 1.0);
         // What's drawn at its end first, and the text stopping before it
         let trail = decorate(self, rect).max(0.0);
+        let room = rect.width() - trail - 2.0 - pad.x - lead;
+        let galley = if galley.size.x > room { self.layout_text_fitted(text, size, room).0 } else { galley };
         let saved = self.clip;
         self.clip = self.clip.intersect(&Rect::from_min_max(rect.min, vec2((rect.max.x - trail - 2.0).max(rect.min.x), rect.max.y)));
         self.paint_galley(vec2(rect.min.x + pad.x + lead, rect.center().y - galley.size.y * 0.5), &galley, v.text);
@@ -186,6 +192,8 @@ impl Ui<'_> {
         let row = self.allocate(vec2((label_w + field_w).min(self.layout.max_rect.width().max(0.0)), theme.row_height));
         if let Some(galley) = label {
             let color = if self.enabled { theme.text } else { theme.weak_text };
+            let room = (label_w - 4.0).min(row.width());
+            let galley = if galley.size.x > room { self.layout_text_fitted(text, theme.text_size, room).0 } else { galley };
             let saved = self.clip;
             self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2((row.min.x + label_w - 4.0).min(row.max.x), row.max.y)));
             self.paint_galley(vec2(row.min.x, row.center().y - galley.size.y * 0.5), &galley, color);
@@ -245,6 +253,8 @@ impl Ui<'_> {
         // (Its end left for the arrow; what's drawn at the row's end first, and the text stopping before it)
         let row = Rect::from_min_max(field.min, vec2(field.max.x - theme.text_size, field.max.y));
         let trail = if *selected < options.len() { decorate(self, *selected, row).max(0.0) } else { 0.0 };
+        let room = row.max.x - trail - 2.0 - field.min.x - theme.button_padding.x - lead;
+        let g = if g.size.x > room { self.layout_text_fitted(current, theme.text_size, room).0 } else { g };
         self.clip = self.clip.intersect(&Rect::from_min_max(field.min, vec2((row.max.x - trail - 2.0).max(field.min.x), field.max.y)));
         self.paint_galley(vec2(field.min.x + theme.button_padding.x + lead, field.center().y - g.size.y * 0.5), &g, v.text);
         self.clip = saved;

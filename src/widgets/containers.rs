@@ -153,6 +153,13 @@ impl Ui<'_> {
         (r, frame)
     }
 
+    /// A page's segment, across the available width: framed in the theme's segment look (an angled one's cut corners,
+    /// a neon one's glow), filled see-through as Web UI's segments are so the page shows through, `pad` inside.
+    pub fn segment<R>(&mut self, pad: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let (radius, bg) = (self.theme().radius, self.theme().segment_bg());
+        self.framed(pad, radius, bg, None, f)
+    }
+
     /// A card with a title bar, across the available width.
     pub fn panel<R>(&mut self, title: &str, f: impl FnOnce(&mut Ui) -> R) -> R {
         let (pad, radius, bg) = (self.theme().group_padding, self.theme().radius, self.theme().group_bg);
@@ -422,7 +429,8 @@ impl Ui<'_> {
     /// another order or closed).
     pub fn tabs(&mut self, selected: &mut usize, names: &[&str]) -> Response {
         let id = self.next_id();
-        self.tab_bar_with_id(id, selected, names, super::tab_bar::TabBarOptions::default()).response
+        // (With Web UI's names/icons toggle)
+        self.tab_bar_with_id(id, selected, names, super::tab_bar::TabBarOptions { views: true, ..Default::default() }).response
     }
 
     /// Height left below the cursor.

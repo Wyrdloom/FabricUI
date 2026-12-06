@@ -6,7 +6,7 @@ use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::paint::{TextureId, kind};
 use crate::text::{FontId, Galley, SharedGalley};
 use crate::theme::{ButtonStyle, WidgetVisuals};
-use crate::ui::{Response, Sense, Ui};
+use crate::ui::{Direction, Response, Sense, Ui};
 
 /// Labels longer than this (in bytes) keep their own layout, and tell screen readers the part
 /// in view rather than all of it (as a text field tells them the part round its caret).
@@ -91,15 +91,35 @@ impl Ui<'_> {
         let long = text.len() > LONG_LABEL;
         let mut kept = if long { self.ctx.take_state::<LongLabel>(id) } else { LongLabel::default() };
         let galley = if long { kept.galley(&mut self.ctx.fonts, text, size, wrap_w) } else { self.ctx.fonts.layout_shared(text, FontId::DEFAULT, size, wrap_w).galley };
+        // Text that doesn't wrap ends with "…" where it's wider than the room it has (a row's width, or what's left of a
+        // row that doesn't wrap), never running past what holds it; its whole text is its tooltip
+        let room = match self.layout.dir {
+            Direction::Horizontal { wrap: false } => self.available_width(),
+            _ => self.layout.max_rect.width(),
+        };
+        let fitted = (!wrap && !long && room.is_finite() && room > 0.0 && galley.size.x > room + 0.5).then(|| self.layout_text_fitted(text, size, room).0);
+        let cut = fitted.is_some();
+        let galley = match fitted {
+            Some(g) => std::sync::Arc::new(g),
+            None => galley,
+        };
         let rect = self.allocate(galley.size);
-        self.paint_galley(rect.min, &galley, color);
         let r = self.interact(rect, id, Sense::HOVER);
-        if long {
+        // (Selected with the mouse as a page's text is: its part highlighted under it)
+        let selected = self.selectable_text(&r, rect.min, &galley, || galley.clone(), || text.to_string());
+        self.paint_galley(rect.min, &galley, color);
+        let node = if long {
             let (a, b) = kept.spoken(&galley, rect.min, self.clip);
-            self.access(&r, role, &text[a..b]);
             *self.ctx.state::<LongLabel>(id) = kept;
+            self.access(&r, role, &text[a..b])
         } else {
-            self.access(&r, role, text);
+            self.access(&r, role, text)
+        };
+        if !long {
+            node.text_selection = selected;
+        }
+        if cut {
+            self.tooltip(&r, text);
         }
         r
     }
@@ -131,11 +151,19 @@ impl Ui<'_> {
             let square = Rect::from_min_size(vec2(rect.min.x, rect.min.y + (galley.line_height - side) * 0.5), vec2(side, side));
             crate::look::paint_mark(&mut self.ctx.painter, self.layer, self.clip, square, m, mark_colors);
         }
-        let theme = self.ctx.theme.clone();
-        crate::look::paint_heading(&mut self.ctx.painter, self.layer, self.clip, vec2(rect.min.x + lead, rect.min.y), &galley, &theme);
         let id = self.next_id();
         let r = self.interact(rect, id, Sense::HOVER);
-        self.access(&r, Role::Heading, text).level = Some(2);
+        let origin = vec2(rect.min.x + lead, rect.min.y);
+        // (Copied as written, unless shown in capitals of another length: then as shown)
+        let selected = self.selectable_text(&r, origin, &galley, || std::sync::Arc::new(galley.clone()), || {
+            let shown = galley.rows.last().map_or(0, |r| r.char_start + r.spans.len());
+            if text.chars().count() == shown { text.to_string() } else { text.to_uppercase() }
+        });
+        let theme = self.ctx.theme.clone();
+        crate::look::paint_heading(&mut self.ctx.painter, self.layer, self.clip, origin, &galley, &theme);
+        let node = self.access(&r, Role::Heading, text);
+        node.level = Some(2);
+        node.text_selection = selected;
         r
     }
     /// Smaller, dimmer text (hints, units, captions).
@@ -186,12 +214,19 @@ impl Ui<'_> {
         let v = self.visuals_for(style, &r);
         self.paint_rect(rect, v.bg, radius);
         self.paint_stroke(rect, v.border, radius, 1.0);
+        // (Text wider than the button ends with "…", its whole text the button's tooltip)
+        let room = rect.width() - pad.x * 2.0;
+        let cut = galley.size.x > room + 0.5 && room > 0.0;
+        let galley = if cut { self.layout_text_fitted(text, size, room).0 } else { galley };
         let pos = vec2(rect.center().x - galley.size.x * 0.5, rect.center().y - galley.size.y * 0.5);
         self.paint_galley(pos, &galley, v.text);
         if r.hovered && r.enabled {
             self.set_cursor_icon(CursorIcon::PointingHand);
         }
         self.access(&r, Role::Button, text);
+        if cut {
+            self.tooltip(&r, text);
+        }
         r
     }
 
@@ -391,6 +426,58 @@ impl Ui<'_> {
 mod tests {
     use crate::geom::vec2;
     use crate::testing::Driver;
+
+    const LONG: &str = "3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47.md in .taskproxy/pages";
+
+    #[test]
+    fn anything_clicked_shows_the_pointing_hand_and_a_text_field_its_caret() {
+        use crate::context::CursorIcon;
+        let mut h = crate::Harness::new(|ui| {
+            let mut on = false;
+            ui.checkbox(&mut on, "Queue");
+            let mut at = 0;
+            ui.tabs(&mut at, &["Commit", "Branches"]);
+            let id = ui.make_id("custom");
+            let rect = ui.allocate(vec2(80.0, 20.0));
+            let r = ui.interact(rect, id, crate::Sense::CLICK);
+            ui.access(&r, crate::Role::Button, "Custom");
+            let mut text = String::new();
+            ui.text_edit(&mut text, "Name");
+        });
+        h.set_size(vec2(400.0, 300.0)).step();
+        for (role, label) in [(crate::Role::CheckBox, "Queue"), (crate::Role::Tab, "Branches"), (crate::Role::Button, "Custom")] {
+            h.hover(role, label).step();
+            assert_eq!(h.output().cursor, CursorIcon::PointingHand, "{label}");
+        }
+        h.hover(crate::Role::TextInput, "Name").step();
+        assert_eq!(h.output().cursor, CursorIcon::Text);
+    }
+
+    #[test]
+    fn text_too_wide_for_its_room_ends_with_an_ellipsis_and_text_that_fits_is_left_whole() {
+        let mut h = crate::Harness::new(|ui| {
+            let (g, cut) = ui.layout_text_fitted("Short", 16.0, 300.0);
+            assert!(!cut && g.glyphs.len() == 5);
+            let (g, cut) = ui.layout_text_fitted(LONG, 16.0, 120.0);
+            assert!(cut && g.size.x <= 120.5, "{}", g.size.x);
+            let (none, _) = ui.layout_text_fitted(LONG, 16.0, 0.0);
+            assert!(none.size.x <= 20.0, "only the ellipsis: {}", none.size.x);
+        });
+        h.step();
+    }
+
+    #[test]
+    fn a_label_or_button_narrower_than_its_text_stays_inside_what_holds_it_with_its_whole_text_spoken() {
+        let mut h = crate::Harness::new(|ui| {
+            ui.label(LONG);
+            ui.button_with(LONG, &ui.theme().button.clone(), Some(100.0));
+        });
+        h.set_size(vec2(150.0, 200.0)).step();
+        let label = h.get(crate::Role::Label, LONG).rect;
+        assert!(label.max.x <= 150.5, "{label:?}");
+        let button = h.get(crate::Role::Button, LONG);
+        assert_eq!(button.description.as_deref(), Some(LONG), "its whole text as its tooltip");
+    }
 
     #[test]
     fn an_image_is_named_for_screen_readers_with_what_it_shows() {

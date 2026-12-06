@@ -214,17 +214,24 @@ fn pattern(n: u32, p: vec2<f32>) -> f32 {
             let l = length(q);
             return line_cov(min(abs(l - 44.0 - wobble), abs(l - 26.0 - wobble * 0.6)), 1.0) * 1.3;
         }
-        case 13u: { // circuit traces
+        case 13u: { // circuit traces: every trace leaving a tile's edge enters the next tile at the same
+                     // place, so they run on unbroken (2026-12-05: they ended at the edges, in steps)
             let q = tile(p, vec2<f32>(80.0));
+            // Two traces across, each jogging and coming back to its height at the edges
             var d = seg(q, vec2<f32>(0.0, 20.0), vec2<f32>(24.0, 20.0));
             d = min(d, seg(q, vec2<f32>(24.0, 20.0), vec2<f32>(36.0, 32.0)));
-            d = min(d, seg(q, vec2<f32>(36.0, 32.0), vec2<f32>(53.5, 32.0)));
-            d = min(d, seg(q, vec2<f32>(56.0, 34.5), vec2<f32>(56.0, 60.0)));
-            d = min(d, seg(q, vec2<f32>(56.0, 60.0), vec2<f32>(46.0, 70.0)));
-            d = min(d, seg(q, vec2<f32>(46.0, 70.0), vec2<f32>(0.0, 70.0)));
-            d = min(d, seg(q, vec2<f32>(80.0, 56.0), vec2<f32>(66.5, 56.0)));
-            d = min(d, abs(length(q - vec2<f32>(56.0, 32.0)) - 2.5));
-            d = min(d, abs(length(q - vec2<f32>(64.0, 56.0)) - 2.5));
+            d = min(d, seg(q, vec2<f32>(36.0, 32.0), vec2<f32>(66.0, 32.0)));
+            d = min(d, seg(q, vec2<f32>(66.0, 32.0), vec2<f32>(78.0, 20.0)));
+            d = min(d, seg(q, vec2<f32>(78.0, 20.0), vec2<f32>(80.0, 20.0)));
+            d = min(d, seg(q, vec2<f32>(0.0, 70.0), vec2<f32>(40.0, 70.0)));
+            d = min(d, seg(q, vec2<f32>(40.0, 70.0), vec2<f32>(50.0, 60.0)));
+            d = min(d, seg(q, vec2<f32>(50.0, 60.0), vec2<f32>(70.0, 60.0)));
+            d = min(d, seg(q, vec2<f32>(70.0, 60.0), vec2<f32>(80.0, 70.0)));
+            // A branch off each, ending in a pad inside the tile
+            d = min(d, seg(q, vec2<f32>(56.0, 32.0), vec2<f32>(56.0, 45.5)));
+            d = min(d, abs(length(q - vec2<f32>(56.0, 48.0)) - 2.5));
+            d = min(d, seg(q, vec2<f32>(20.0, 70.0), vec2<f32>(20.0, 56.5)));
+            d = min(d, abs(length(q - vec2<f32>(20.0, 54.0)) - 2.5));
             return line_cov(d, 1.2) * 1.4;
         }
         case 14u: { // stars

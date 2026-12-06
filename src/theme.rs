@@ -592,6 +592,23 @@ fn segment_fill(look: SegmentLook, bg: Color, ink: Color, a: Color, b: Color, da
     }
 }
 
+/// How much of a page segment's fill covers the page under it (`Theme::segment_bg`).
+pub const SEGMENT_OPACITY: f32 = 0.82;
+
+impl Theme {
+    /// A page segment's fill: partly see-through in a theme made from a palette, as Web UI's segments are, so the page
+    /// shows through it; the groups' own colour otherwise.
+    pub fn segment_bg(&self) -> Color {
+        // The groups' own colour (the tint mixed over the background as Web UI's browser mixes it), mostly opaque: the
+        // texture shows through faintly, and the text keeps the contrast it has on the groups (2026-12-05: the tint
+        // alone, blended by the GPU, came out lighter than Web UI's and the text harder to read)
+        match self.palette {
+            Some(_) => self.group_bg.alpha(SEGMENT_OPACITY),
+            None => self.group_bg,
+        }
+    }
+}
+
 impl Default for Theme {
     fn default() -> Self {
         Theme::dark()

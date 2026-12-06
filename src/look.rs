@@ -17,7 +17,7 @@ pub enum HeadingStyle {
     Solid,
     /// Running from the first heading colour to the second, left to right.
     Gradient,
-    /// In the first heading colour, glowing with it.
+    /// In the first heading colour (the neon themes'), crisp.
     Glow,
     /// In the strong text colour, over a marker stroke of the second heading colour.
     Highlight,
@@ -269,16 +269,9 @@ pub(crate) fn paint_heading(p: &mut Painter, layer: LayerId, clip: Rect, pos: Ve
         HeadingStyle::Plain => p.text(layer, clip, pos, galley, theme.strong_text),
         HeadingStyle::Solid => p.text(layer, clip, pos, galley, a),
         HeadingStyle::Gradient => p.text_gradient(layer, clip, pos, galley, a, b),
-        HeadingStyle::Glow => {
-            // Copies round it, faint and further out, then the text itself
-            for (reach, o) in [(3.0, 0.08), (1.5, 0.16)] {
-                for i in 0..8 {
-                    let t = i as f32 * std::f32::consts::FRAC_PI_4;
-                    p.text(layer, clip, pos + vec2(t.cos(), t.sin()) * reach, galley, a.alpha(o));
-                }
-            }
-            p.text(layer, clip, pos, galley, a);
-        }
+        // (In its colour, crisp: a halo of faint copies round it blurred the text and made it harder to read, and the
+        // web app's headings had none; 2026-12-05, Erik)
+        HeadingStyle::Glow => p.text(layer, clip, pos, galley, a),
         HeadingStyle::Highlight => {
             let h = galley.size.y;
             let mark = Rect::from_min_max(pos + vec2(-1.0, h * 0.58), pos + vec2(galley.size.x + 1.0, h * 0.9));
@@ -626,6 +619,19 @@ mod tests {
         let size = h.ctx().theme.heading_size;
         let capitals = h.ctx().fonts.layout("LIGHTS", FontId::DEFAULT, size, None);
         assert_eq!(h.state().as_ref(), Some(&capitals));
+    }
+
+    #[test]
+    fn a_glow_heading_is_its_text_once_with_no_halo_to_blur_it() {
+        let quads = |style: HeadingStyle| {
+            let mut h = crate::Harness::new(move |ui| {
+                ui.ctx().theme.heading_style = style;
+                ui.heading("Text size");
+            });
+            h.step();
+            h.output().quads.len()
+        };
+        assert_eq!(quads(HeadingStyle::Glow), quads(HeadingStyle::Solid));
     }
 
     #[test]

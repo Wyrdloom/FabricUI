@@ -15,14 +15,33 @@ pub struct TabBarOptions {
     pub reorderable: bool,
     /// Each tab has a close button (and Delete closes the focused tab).
     pub closable: bool,
+    /// A toggle at the row's end switches the tabs between their names and icons (two letters of each name, the name
+    /// its tooltip), as Web UI's tabs have ("Show tabs as icons" / "Show tab names").
+    pub views: bool,
+}
+
+thread_local! {
+    /// Web UI's compress and expand icons (cdn/icons), the names/icons toggle's, as Web UI's tabs draw it.
+    static VIEW_ICONS: [Option<super::Icon>; 2] = [
+        super::Icon::from_webui(include_str!("webui_icons/compress.webui")).ok(),
+        super::Icon::from_webui(include_str!("webui_icons/expand.webui")).ok(),
+    ];
+}
+
+/// Whether a tab bar shows its tabs as icons (`TabBarOptions::views`).
+#[derive(Default)]
+struct TabView {
+    icons: bool,
 }
 
 /// What happened to a tab bar this frame. Moves and closes are only asked for: the app makes
 /// them, with `apply` or its own way.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TabBarResponse {
     /// The tabs as one widget.
     pub response: Response,
+    /// Each tab's own response, in the bar's order (for a tab's context menu or tooltip).
+    pub tabs: Vec<Response>,
     /// Another tab was chosen.
     pub changed: bool,
     /// A tab was moved, from the first place to the second (each counted in the order as it
@@ -156,7 +175,19 @@ impl Ui<'_> {
         self.tab_bar_with_id(id, selected, names, options)
     }
 
+    /// A `tab_bar` whose tabs with `marked` true carry a dot after their names, as an editor
+    /// marks a file with unsaved changes ("Unsaved changes" to a screen reader). A tab beyond
+    /// `marked`'s end isn't marked.
+    pub fn tab_bar_marked(&mut self, id_source: impl Hash, selected: &mut usize, names: &[&str], marked: &[bool], options: TabBarOptions) -> TabBarResponse {
+        let id = self.make_id(("tab_bar", id_source));
+        self.tab_bar_marked_with_id(id, selected, names, marked, options)
+    }
+
     pub(crate) fn tab_bar_with_id(&mut self, id: Id, selected: &mut usize, names: &[&str], options: TabBarOptions) -> TabBarResponse {
+        self.tab_bar_marked_with_id(id, selected, names, &[], options)
+    }
+
+    fn tab_bar_marked_with_id(&mut self, id: Id, selected: &mut usize, names: &[&str], marked: &[bool], options: TabBarOptions) -> TabBarResponse {
         let theme = self.theme().clone();
         let n = names.len();
         let mut out = TabBarResponse::default();
@@ -164,13 +195,24 @@ impl Ui<'_> {
         let w = self.available_width().max(1.0);
         let (pad, h, gap) = (theme.button_padding, theme.row_height, 2.0);
         let close_w = if options.closable { h * 0.7 } else { 0.0 };
+        let is_marked = |i: usize| marked.get(i).copied().unwrap_or(false);
+        // (A marked tab's dot, between its name and its close button)
+        let dot_w = (h * 0.4).round();
+        let icons = options.views && self.ctx.state::<TabView>(id.with("view")).icons;
+        // (The names/icons toggle keeps its room at the first row's end)
+        let toggle_w = if options.views { h } else { 0.0 };
+        let full_w = w;
+        let w = if options.views { (w - toggle_w - gap).max(1.0) } else { w };
+        // What each tab shows: its name, or as an icon two letters of it
+        let shown: Vec<String> = names.iter().map(|name| if icons { super::tile_select::initials(name) } else { name.to_string() }).collect();
 
         // Each tab's place, onto a new row when the row is full
-        let galleys: Vec<_> = names.iter().map(|t| self.layout_text(t, theme.text_size, None)).collect();
+        let galleys: Vec<_> = shown.iter().map(|t| self.layout_text(t, theme.text_size, None)).collect();
         let mut rects = Vec::with_capacity(n);
         let (mut x, mut y) = (start.x, start.y);
-        for g in &galleys {
-            let tw = (g.size.x + pad.x * 2.0 + close_w).min(w);
+        for (i, g) in galleys.iter().enumerate() {
+            let mark_w = if is_marked(i) { dot_w } else { 0.0 };
+            let tw = (g.size.x + pad.x * 2.0 + close_w + mark_w).min(w);
             if x > start.x && x + tw > start.x + w {
                 x = start.x;
                 y += h + gap;
@@ -315,11 +357,20 @@ impl Ui<'_> {
             let v = if r.hovered && !on_now { style.hovered } else { style.idle };
             let (bg, text) = (v.bg, v.text);
             self.paint_rect(rect, bg, theme.radius);
-            let g = &galleys[i];
+            // (The title ends with "…" before the dot and the close button, when it's too wide)
+            let mark_w = if is_marked(i) { dot_w } else { 0.0 };
+            let room = rect.width() - close_w - mark_w - pad.x * 2.0;
+            let fitted = if galleys[i].size.x > room + 0.5 { Some(self.layout_text_fitted(&shown[i], theme.text_size, room).0) } else { None };
+            let cut = fitted.is_some();
+            let g = fitted.as_ref().unwrap_or(&galleys[i]);
             let saved = self.clip;
-            // (The title is cut off before the close button)
             self.clip = self.clip.intersect(&Rect::from_min_max(rect.min, vec2(rect.max.x - close_w, rect.max.y)));
             self.paint_galley(vec2(rect.min.x + pad.x, rect.center().y - g.size.y * 0.5), g, text);
+            if mark_w > 0.0 {
+                let d = (dot_w * 0.5).round();
+                let c = vec2(rect.min.x + pad.x + g.size.x + mark_w * 0.5, rect.center().y);
+                self.paint_rect(Rect::from_min_size(c - vec2(d, d) * 0.5, vec2(d, d)), text, d * 0.5);
+            }
             self.clip = saved;
             if let Some((c, cr)) = close {
                 if cr.hovered {
@@ -344,7 +395,19 @@ impl Ui<'_> {
                 node.selected = Some(on_now);
                 node.position = Some((i as u32 + 1, n as u32));
                 node.rect = rect;
+                // (As an icon, or cut short, its whole name is its tooltip; a marked tab says so)
+                let unsaved = is_marked(i).then_some("Unsaved changes");
+                if icons || cut {
+                    let tip = match unsaved {
+                        Some(u) => format!("{name} ({})", u.to_lowercase()),
+                        None => name.to_string(),
+                    };
+                    ui.tooltip(&r, &tip);
+                } else if let Some(u) = unsaved {
+                    node.description = Some(u.to_string());
+                }
             });
+            out.tabs.push(r);
             out.response = if i == 0 { r } else { out.response.union(r) };
         }
 
@@ -383,8 +446,35 @@ impl Ui<'_> {
         if let Some(k) = (0..n).find(|&k| focus == Some(tab_id(k))) {
             *self.ctx.state::<TabFocus>(focus_id) = TabFocus { slot: Some(k), name: names[k].to_string(), moved: out.moved, closed: out.closed };
         }
+        // The names/icons toggle, at the first row's end: inward arrows to show icons, outward to show names
+        if options.views && n > 0 {
+            let toggle = Rect::from_min_size(vec2(start.x + full_w - toggle_w, start.y), vec2(toggle_w, h));
+            let tr = self.interact(toggle, id.with("view-toggle"), Sense::CLICK);
+            if tr.clicked {
+                let view = self.ctx.state::<TabView>(id.with("view"));
+                view.icons = !view.icons;
+            }
+            let now = self.ctx.state::<TabView>(id.with("view")).icons;
+            let label = if now { "Show tab names" } else { "Show tabs as icons" };
+            let color = if tr.hovered { theme.strong_text } else { theme.text };
+            if tr.hovered {
+                self.paint_rect(toggle, theme.button.hovered.bg, theme.radius);
+            }
+            // Web UI's own icons for it: compress to show icons, expand to show names
+            let side = (h * 0.6).round();
+            let icon_rect = Rect::from_min_size(toggle.center() - vec2(side, side) * 0.5, vec2(side, side));
+            VIEW_ICONS.with(|icons| {
+                if let Some(icon) = &icons[usize::from(now)] {
+                    self.paint_icon(icon, icon_rect, color);
+                }
+            });
+            self.with_access_parent(list, |ui| {
+                ui.access(&tr, Role::ToggleButton, label).selected = Some(now);
+            });
+            self.tooltip(&tr, label);
+        }
         if n > 0 {
-            self.allocate(bar.size());
+            self.allocate(vec2(full_w.min(bar.width() + toggle_w + gap), bar.height()));
         }
         out.response.changed = out.changed;
         out
@@ -395,6 +485,28 @@ impl Ui<'_> {
 mod tests {
     use super::*;
     use crate::harness::Harness;
+
+    #[test]
+    fn tabs_switch_between_their_names_and_icons_with_the_toggle_at_the_rows_end() {
+        let mut h = Harness::new(|ui| {
+            let mut at = 0;
+            ui.tabs(&mut at, &["Commit", "Branches", "Ignore"]);
+        });
+        h.set_size(vec2(600.0, 200.0)).step();
+        let named = h.get(Role::Tab, "Branches").rect;
+        let toggle = h.get(Role::ToggleButton, "Show tabs as icons");
+        assert_eq!(toggle.selected, Some(false));
+        assert!(toggle.rect.max.x > 590.0, "at the row's end: {:?}", toggle.rect);
+        h.click(Role::ToggleButton, "Show tabs as icons").step();
+        // As icons: narrower, each still named for a screen reader, with its name as its tooltip
+        let icon = h.get(Role::Tab, "Branches");
+        assert!(icon.rect.width() < named.width(), "{:?} {named:?}", icon.rect);
+        assert_eq!(icon.description.as_deref(), Some("Branches"));
+        h.click(Role::ToggleButton, "Show tab names").step();
+        assert_eq!(h.get(Role::Tab, "Branches").rect.width(), named.width());
+        // Drawn with Web UI's compress and expand icons, as every other such toggle is
+        assert!(VIEW_ICONS.with(|icons| icons.iter().all(Option::is_some)));
+    }
     use crate::paint::{Quad, kind};
 
     struct Tabs {
@@ -455,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_tab_dragged_past_others_is_moved_there() {
-        let mut h = tabs(4, TabBarOptions { reorderable: true, closable: false });
+        let mut h = tabs(4, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
         let from = h.get(Role::Tab, "file0.rs").rect.center();
         let past = h.get(Role::Tab, "file2.rs").rect;
         h.drag_at(from, vec2(past.max.x - 2.0, past.center().y), 8);
@@ -471,7 +583,7 @@ mod tests {
 
     #[test]
     fn ctrl_shift_arrows_move_the_focused_tab() {
-        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false });
+        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
         h.press(Key::Tab).press(Key::Tab);
         assert_eq!(h.focused().map(|n| n.label), Some("file0.rs".into()));
         h.shortcut(Modifiers::COMMAND_SHIFT, Key::Right);
@@ -481,8 +593,22 @@ mod tests {
     }
 
     #[test]
+    fn marked_tabs_say_so_and_a_name_cut_short_is_its_tooltip() {
+        let long = "a_tab_with_a_name_far_too_long_to_fit_in_the_bar_beside_the_other.rs";
+        let mut h = Harness::new(move |ui| {
+            let mut at = 0;
+            let r = ui.tab_bar_marked("files", &mut at, &["file0.rs", "file1.rs", long], &[false, true, true], TabBarOptions { closable: true, ..Default::default() });
+            assert_eq!(r.tabs.len(), 3, "each tab's own response");
+        });
+        h.set_size(vec2(240.0, 300.0)).step();
+        assert_eq!(h.get(Role::Tab, "file0.rs").description, None);
+        assert_eq!(h.get(Role::Tab, "file1.rs").description.as_deref(), Some("Unsaved changes"));
+        assert_eq!(h.get(Role::Tab, long).description, Some(format!("{long} (unsaved changes)")));
+    }
+
+    #[test]
     fn tabs_are_closed_by_their_buttons_and_delete() {
-        let mut h = tabs(3, TabBarOptions { reorderable: false, closable: true });
+        let mut h = tabs(3, TabBarOptions { reorderable: false, closable: true, ..Default::default() });
         h.click(Role::Tab, "file2.rs");
         h.click(Role::Button, "Close file0.rs");
         assert_eq!(order(&h), ["file1.rs", "file2.rs"]);
@@ -495,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_close_button_is_drawn_over_its_tab_and_its_title_stops_before_it() {
-        let mut h = tabs(2, TabBarOptions { reorderable: false, closable: true });
+        let mut h = tabs(2, TabBarOptions { reorderable: false, closable: true, ..Default::default() });
         h.state_mut().names[1] = "a_tab_with_a_name_far_too_long_to_fit_in_the_bar_beside_the_other.rs".into();
         h.set_size(vec2(240.0, 300.0));
         for name in ["file0.rs", "a_tab_with_a_name_far_too_long_to_fit_in_the_bar_beside_the_other.rs"] {
@@ -543,7 +669,7 @@ mod tests {
 
     #[test]
     fn closing_every_tab_during_a_drag_ends_it() {
-        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: true });
+        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: true, ..Default::default() });
         let from = h.get(Role::Tab, "file0.rs").rect.center();
         let past = h.get(Role::Tab, "file2.rs").rect;
         h.drag_hold(from, vec2(past.max.x - 2.0, past.center().y));
@@ -565,7 +691,7 @@ mod tests {
             vec2(last.max.x + 1.0, last.center().y)
         };
         // A tab opened before it: it's still the one moved
-        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false });
+        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
         let from = h.get(Role::Tab, "file0.rs").rect.center();
         let past = h.get(Role::Tab, "file1.rs").rect;
         h.drag_hold(from, vec2(past.max.x - 2.0, past.center().y));
@@ -576,7 +702,7 @@ mod tests {
         assert_eq!(h.state().moved, Some((1, 3)));
         assert_eq!(order(&h), ["new.rs", "file1.rs", "file2.rs", "file0.rs"]);
         // Its tab closed meanwhile: no move, not even of the tab now in its place
-        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false });
+        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
         let from = h.get(Role::Tab, "file0.rs").rect.center();
         h.drag_hold(from, vec2(past.max.x - 2.0, past.center().y));
         h.state_mut().names.remove(0);
@@ -589,7 +715,7 @@ mod tests {
 
     #[test]
     fn a_move_and_a_close_in_one_frame_close_the_tab_asked_for() {
-        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: true });
+        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: true, ..Default::default() });
         h.focus(Role::Tab, "file0.rs");
         // (A frame takes every key it's given, not one: the widget's own order)
         h.ctx().whole_input = true;
@@ -620,7 +746,7 @@ mod tests {
         h.events(vec![InputEvent::Key(Key::End), InputEvent::Key(Key::Left), InputEvent::Key(Key::Home), InputEvent::Key(Key::Right)], Modifiers::NONE);
         assert_eq!(h.state().0, 1, "End, Left, Home, Right: on b");
         // A choice then Delete closes the tab chosen, which focus is on
-        let mut h = tabs(4, TabBarOptions { reorderable: false, closable: true });
+        let mut h = tabs(4, TabBarOptions { reorderable: false, closable: true, ..Default::default() });
         h.focus(Role::Tab, "file1.rs");
         h.events(vec![InputEvent::Key(Key::Right), InputEvent::Key(Key::Delete)], Modifiers::NONE);
         assert_eq!(order(&h), ["file0.rs", "file1.rs", "file3.rs"], "file2.rs, moved to, is the one closed");
@@ -629,7 +755,7 @@ mod tests {
 
     #[test]
     fn focus_stays_on_a_tab_dragged_to_another_place() {
-        let mut h = tabs(4, TabBarOptions { reorderable: true, closable: true });
+        let mut h = tabs(4, TabBarOptions { reorderable: true, closable: true, ..Default::default() });
         let from = h.get(Role::Tab, "file0.rs").rect.center();
         let past = h.get(Role::Tab, "file2.rs").rect;
         h.drag_at(from, vec2(past.max.x - 2.0, past.center().y), 8);
@@ -642,7 +768,7 @@ mod tests {
     #[test]
     fn closing_the_last_tab_leaves_focus_on_the_bar() {
         // (2026-12-03 review: focus went to nothing, so the next Tab started from the top)
-        let mut h = tabs(1, TabBarOptions { reorderable: false, closable: true });
+        let mut h = tabs(1, TabBarOptions { reorderable: false, closable: true, ..Default::default() });
         h.click(Role::Tab, "file0.rs");
         h.press(Key::Delete);
         h.steps(3);
@@ -651,7 +777,7 @@ mod tests {
         h.press(Key::Tab);
         assert_eq!(h.focused().map(|n| n.label), Some("After".into()), "Tab goes on from there");
         // A tab the app opens there takes focus from the bar
-        let mut h = tabs(1, TabBarOptions { reorderable: false, closable: true });
+        let mut h = tabs(1, TabBarOptions { reorderable: false, closable: true, ..Default::default() });
         h.click(Role::Tab, "file0.rs");
         h.press(Key::Delete);
         h.steps(3);
@@ -662,7 +788,7 @@ mod tests {
 
     #[test]
     fn focus_stays_on_its_tab_when_one_before_it_is_closed() {
-        let mut h = tabs(4, TabBarOptions { reorderable: false, closable: true });
+        let mut h = tabs(4, TabBarOptions { reorderable: false, closable: true, ..Default::default() });
         h.click(Role::Tab, "file2.rs");
         // (A screen reader's press, which leaves focus where it was)
         h.request(Role::Button, "Close file0.rs", crate::access::AccessAction::Click);
@@ -692,7 +818,7 @@ mod tests {
     /// press: a tab let go past others is moved there, and isn't chosen as a click.
     #[test]
     fn a_tab_let_go_past_others_in_the_frame_after_its_press_is_moved_there() {
-        let mut h = tabs(4, TabBarOptions { reorderable: true, closable: false });
+        let mut h = tabs(4, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
         let quick = |h: &mut Harness<_>, from: crate::geom::Vec2, to: crate::geom::Vec2| {
             use crate::input::{ButtonState, UiInput};
             h.hover_at(from);
@@ -722,7 +848,7 @@ mod tests {
             let mut out = (Rect::NOTHING, None);
             ctx.run(UiInput { pointer, primary, time, ..Default::default() }, Rect::from_min_size(Vec2::ZERO, vec2(600.0, 200.0)), |ui| {
                 let shown: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-                let r = ui.tab_bar("files", &mut selected, &shown, TabBarOptions { reorderable: true, closable: false });
+                let r = ui.tab_bar("files", &mut selected, &shown, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
                 out = (r.response.rect, r.moved);
                 r.apply(&mut names, &mut selected);
             });
@@ -743,7 +869,7 @@ mod tests {
 
     #[test]
     fn a_tab_dragged_away_and_back_is_not_chosen() {
-        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false });
+        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
         let from = h.get(Role::Tab, "file1.rs").rect.center();
         let away = h.get(Role::Tab, "file2.rs").rect.center();
         h.drag_hold(from, away);
@@ -759,7 +885,7 @@ mod tests {
         let mut h = Harness::new_state(
             |ui, s: &mut (Tabs, bool)| {
                 let names: Vec<&str> = s.0.names.iter().map(|n| n.as_str()).collect();
-                let r = ui.tab_bar("files", &mut s.0.selected, &names, TabBarOptions { reorderable: true, closable: true });
+                let r = ui.tab_bar("files", &mut s.0.selected, &names, TabBarOptions { reorderable: true, closable: true, ..Default::default() });
                 r.apply(&mut s.0.names, &mut s.0.selected);
                 ui.dialog(&mut s.1, "Sure?", |ui| { ui.button("Yes"); });
             },
@@ -799,7 +925,7 @@ mod tests {
         let mut h = Harness::new_state(
             |ui, s: &mut (Tabs, bool)| {
                 let names: Vec<&str> = s.0.names.iter().map(|n| n.as_str()).collect();
-                let r = ui.tab_bar("files", &mut s.0.selected, &names, TabBarOptions { reorderable: true, closable: false });
+                let r = ui.tab_bar("files", &mut s.0.selected, &names, TabBarOptions { reorderable: true, closable: false, ..Default::default() });
                 s.0.moved = s.0.moved.or(r.moved);
                 ui.dialog(&mut s.1, "Saved", |ui| ui.label("Done"));
             },
@@ -846,7 +972,7 @@ mod tests {
     /// focus was moved to it, so Tab started from the window's first stop.)
     #[test]
     fn tab_in_the_frame_the_last_tab_closes_goes_on_from_the_bar() {
-        let mut h = tabs(1, TabBarOptions { reorderable: false, closable: true });
+        let mut h = tabs(1, TabBarOptions { reorderable: false, closable: true, ..Default::default() });
         h.focus(Role::Tab, "file0.rs");
         h.events(vec![InputEvent::Key(Key::Delete), InputEvent::Key(Key::Tab)], Modifiers::NONE);
         h.steps(2);

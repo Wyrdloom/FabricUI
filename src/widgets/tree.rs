@@ -343,9 +343,10 @@ impl Ui<'_> {
             self.paint_stroke(label_rect.expand(-1.0), theme.focus_ring, theme.radius, 1.0);
         }
         if r.hovered {
-            self.set_cursor_icon(CursorIcon::Default);
+            self.set_cursor_icon(CursorIcon::PointingHand);
         }
-        let g = self.layout_text(label, theme.text_size, None);
+        // (Ended with "…" when it's wider than its row)
+        let (g, _) = self.layout_text_fitted(label, theme.text_size, label_rect.width() - 8.0);
         let color = if selected { theme.button_on.idle.text } else { theme.text };
         let saved = self.clip;
         self.clip = self.clip.intersect(&label_rect);

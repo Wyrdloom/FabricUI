@@ -4,7 +4,7 @@
 
 use crate::convert::{self, Scroll};
 use crate::input::{GtkInput, Held, HeldEvents, focus_entered};
-use fabric_ui::{Color, Context, CursorIcon, FrameOutput, Id, ImageFormat, ImeChange, ImeFocus, OffscreenError, OffscreenRenderer, PasteId, Rect, TabOut, Ui, Vec2, vec2};
+use fabric_ui::{Color, Context, CursorIcon, FrameOutput, Id, ImageFormat, ImeChange, ImeFocus, OffscreenError, OffscreenRenderer, PasteId, PopupOutput, Rect, TabOut, Ui, Vec2, vec2};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use std::cell::{Cell, RefCell, RefMut};
@@ -32,6 +32,46 @@ enum Pending {
     /// GTK placed the widget this far from where it was in its window (`GtkInput::widget_moved`),
     /// in order with the events, so those before it are in the old place's points.
     Moved(f64, f64),
+    /// A GDK pointer event on the widget showing popup `id` (`FabricArea::show_popups_over`), in
+    /// that widget's points, and when it came.
+    Popup(Id, gdk::Event, f64),
+    /// A press elsewhere in the window while popups are shown over it: at this place in the
+    /// area's points (outside it), when it came. It closes them, as a press outside does.
+    PressedElsewhere(f64, f64, f64),
+}
+
+/// The widget-name of the layer each area's popups are placed in (`FabricArea::show_popups_over`):
+/// one area's layer is kept above the overlay's other children, but for other areas' layers.
+const POPUP_LAYER: &str = "fabric-popups";
+
+/// Where an area's popups are shown (`FabricArea::show_popups_over`).
+struct Popups {
+    overlay: gtk::Overlay,
+    /// The overlay's layer the popups' widgets are placed in, which passes input through where
+    /// there's none.
+    layer: gtk::Fixed,
+    /// Sees every press in the overlay first, to close the popups on one elsewhere.
+    _press: gtk::GestureMultiPress,
+    /// The popups shown now, bottom to top.
+    shown: Vec<Shown>,
+}
+
+/// One popup's own widget.
+struct Shown {
+    id: Id,
+    widget: gtk::DrawingArea,
+    /// What it paints: the popup as the area's last frame drew it.
+    image: Rc<RefCell<Option<cairo::ImageSurface>>>,
+    /// Where it's placed in the overlay, and its size, in points.
+    at: gdk::Rectangle,
+}
+
+/// A popup a frame drew on its own, for its widget (see `sync_popups`).
+struct Drawn {
+    id: Id,
+    /// In the area's points.
+    rect: Rect,
+    image: Option<cairo::ImageSurface>,
 }
 
 /// How long input after the paste shortcut waits for the clipboard's text before going on
@@ -59,6 +99,9 @@ struct State {
     ime: ImeFocus,
     last_ms: f64,
     last_error: Option<OffscreenError>,
+    /// Draws the popups shown in widgets of their own (`FabricArea::show_popups_over`), one
+    /// after the other, on the area's device.
+    popup_renderer: Option<OffscreenRenderer>,
 }
 
 /// What a frame asks of GTK, done once the state is let go: the input method's signals and
@@ -76,6 +119,8 @@ struct Asks {
     /// on from here.
     tab_out: Option<TabOut>,
     repaint: bool,
+    /// The popups drawn on their own, bottom to top (`FabricArea::show_popups_over`).
+    popups: Vec<Drawn>,
     output: FrameOutput,
 }
 
@@ -109,6 +154,10 @@ struct Shared {
     last_error: RefCell<Option<OffscreenError>>,
     /// Where GTK last placed the widget in its window (see `Pending::Moved`).
     placed: Cell<Option<(i32, i32)>>,
+    /// Where popups are shown, when outside the area (`FabricArea::show_popups_over`).
+    popups: RefCell<Option<Popups>>,
+    /// The cursor the UI last asked for, for popups' widgets shown after.
+    cursor: Cell<Option<CursorIcon>>,
 }
 
 /// A GTK widget showing a Fabric UI. `app` describes the UI each frame, as the closure given to
@@ -172,6 +221,7 @@ impl FabricArea {
             ime: ImeFocus::default(),
             last_ms: 0.0,
             last_error: None,
+            popup_renderer: None,
         };
         let shared = Rc::new(Shared {
             state: RefCell::new(state),
@@ -189,11 +239,14 @@ impl FabricArea {
             last_ms: Cell::new(0.0),
             last_error: RefCell::new(None),
             placed: Cell::new(None),
+            popups: RefCell::new(None),
+            cursor: Cell::new(None),
         });
         connect_draw(&area, &shared);
         connect_pointer(&area, &shared);
         connect_keys(&area, &shared);
         connect_input_method(&area, &shared);
+        connect_popups(&area, &shared);
         FabricArea { area, shared }
     }
 
@@ -244,6 +297,292 @@ impl FabricArea {
     pub fn last_error(&self) -> Option<OffscreenError> {
         self.shared.last_error.borrow().clone()
     }
+
+    /// Shows the UI's popups (dropdown lists, menus, tooltips, pickers, dialogs, toasts) over
+    /// `overlay`, anywhere in it, rather than inside the area: for an area that is one part of
+    /// a window (a nav beside a page, each an area of its own), whose popups would otherwise be
+    /// cut off at its edges. `overlay` holds the area (as its child, or deeper) and covers what
+    /// the popups may cover: most often the whole window's content.
+    ///
+    /// The UI's context draws its popups on their own (`Context::set_separate_popups`) and is
+    /// told the overlay's rect as the window's (`Context::set_window_rect`), so popups are placed
+    /// and sized in it as they would be with the UI filling the window. Each is shown in a widget
+    /// of its own in a layer over the overlay's other children, kept in step with the area's
+    /// frames. The pointer, clicks and the wheel there reach that popup's widgets, and a press
+    /// there gives the area keyboard focus, so keys typed go to the popup's widget focused (a
+    /// list's filter field). A press anywhere else in the overlay closes them, as a press outside
+    /// does. Images loaded with `Context::load_image` are drawn in popups; textures registered
+    /// with the renderer (`renderer`) aren't.
+    ///
+    /// None: popups are drawn inside the area again.
+    pub fn show_popups_over(&self, overlay: Option<&gtk::Overlay>) {
+        let overlay = overlay.cloned();
+        when_free(&self.area, &self.shared, move |area, shared| {
+            close_popups(shared, true);
+            let on = overlay.is_some();
+            if let Some(overlay) = overlay {
+                let layer = gtk::Fixed::new();
+                layer.set_widget_name(POPUP_LAYER);
+                overlay.add_overlay(&layer);
+                overlay.set_overlay_pass_through(&layer, true);
+                layer.show();
+                let press = pressed_elsewhere(area, shared, &overlay);
+                shared.popups.replace(Some(Popups { overlay, layer, _press: press, shown: Vec::new() }));
+            }
+            let mut s = shared.state.borrow_mut();
+            s.ctx.set_separate_popups(on);
+            if !on {
+                s.ctx.set_window_rect(None);
+                s.popup_renderer = None;
+            }
+            drop(s);
+            area.queue_draw();
+        });
+    }
+
+    /// The widgets showing the UI's popups now (`show_popups_over`), bottom to top, each with the
+    /// popup's id (as `FrameOutput::popups` has it).
+    pub fn popup_widgets(&self) -> Vec<(Id, gtk::DrawingArea)> {
+        self.shared.popups.borrow().as_ref().map(|p| p.shown.iter().map(|s| (s.id, s.widget.clone())).collect()).unwrap_or_default()
+    }
+}
+
+/// Watches presses in `overlay` before its children get them: one outside the area and its
+/// popups, while they show, is a press elsewhere for the area's UI (see `Pending::PressedElsewhere`).
+/// It takes nothing from where it goes.
+fn pressed_elsewhere(area: &gtk::DrawingArea, shared: &Rc<Shared>, overlay: &gtk::Overlay) -> gtk::GestureMultiPress {
+    let press = gtk::GestureMultiPress::new(overlay);
+    press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // (Every button)
+    press.set_button(0);
+    let (weak, area) = (Rc::downgrade(shared), area.downgrade());
+    press.connect_pressed(move |g, _, x, y| {
+        let (Some(shared), Some(area)) = (weak.upgrade(), area.upgrade()) else { return };
+        let Some(overlay) = g.widget() else { return };
+        let inside = {
+            let Ok(popups) = shared.popups.try_borrow() else { return };
+            let Some(p) = popups.as_ref().filter(|p| !p.shown.is_empty()) else { return };
+            let (px, py) = (x.floor() as i32, y.floor() as i32);
+            p.shown.iter().any(|s| px >= s.at.x() && py >= s.at.y() && px < s.at.x() + s.at.width() && py < s.at.y() + s.at.height())
+        };
+        if inside {
+            return;
+        }
+        let Some((ax, ay)) = area.translate_coordinates(&overlay, 0, 0) else { return };
+        let (lx, ly) = (x - f64::from(ax), y - f64::from(ay));
+        let in_area = area.is_drawable() && lx >= 0.0 && ly >= 0.0 && lx < f64::from(area.allocated_width()) && ly < f64::from(area.allocated_height());
+        if !in_area {
+            let came = came(&shared);
+            input_event(&area, &shared, Pending::PressedElsewhere(lx, ly, came), Held::Other);
+        }
+    });
+    press
+}
+
+/// Takes the popups' widgets away (and the layer, when `layer`, with where they're shown).
+fn close_popups(shared: &Rc<Shared>, layer: bool) {
+    let mut popups = shared.popups.borrow_mut();
+    let Some(p) = popups.as_mut() else { return };
+    for s in p.shown.drain(..) {
+        p.layer.remove(&s.widget);
+    }
+    if layer {
+        if p.layer.parent().is_some() {
+            p.overlay.remove(&p.layer);
+        }
+        *popups = None;
+    }
+}
+
+/// The overlay popups are shown over, as the area's points see it: the window, for the UI's
+/// context (`Context::set_window_rect`). None when popups are drawn in the area.
+fn popup_window(area: &gtk::DrawingArea, shared: &Shared) -> Option<Rect> {
+    let popups = shared.popups.try_borrow().ok()?;
+    let p = popups.as_ref()?;
+    let (x, y) = area.translate_coordinates(&p.overlay, 0, 0)?;
+    let size = vec2(p.overlay.allocated_width().max(1) as f32, p.overlay.allocated_height().max(1) as f32);
+    Some(Rect::from_min_size(vec2(-x as f32, -y as f32), size))
+}
+
+/// A popup's own widget, painting `image` and handing its pointer input to the area's UI.
+fn popup_widget(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, image: &Rc<RefCell<Option<cairo::ImageSurface>>>) -> gtk::DrawingArea {
+    let widget = gtk::DrawingArea::new();
+    widget.set_can_focus(false);
+    widget.add_events(
+        gdk::EventMask::POINTER_MOTION_MASK
+            | gdk::EventMask::BUTTON_PRESS_MASK
+            | gdk::EventMask::BUTTON_RELEASE_MASK
+            | gdk::EventMask::SCROLL_MASK
+            | gdk::EventMask::SMOOTH_SCROLL_MASK
+            | gdk::EventMask::ENTER_NOTIFY_MASK
+            | gdk::EventMask::LEAVE_NOTIFY_MASK,
+    );
+    widget.connect_draw({
+        let image = image.clone();
+        move |_, cr| {
+            if let Some(image) = image.borrow().as_ref() {
+                let _ = cr.set_source_surface(image, 0.0, 0.0);
+                let _ = cr.paint();
+            }
+            glib::Propagation::Stop
+        }
+    });
+    let weak = || (Rc::downgrade(shared), area.downgrade());
+    widget.connect_realize({
+        let (shared, area) = weak();
+        move |widget| {
+            if let (Some(shared), Some(area), Some(window)) = (shared.upgrade(), area.upgrade(), widget.window())
+                && let Some(c) = shared.cursor.get()
+            {
+                window.set_cursor(gdk::Cursor::from_name(&area.display(), convert::cursor_name(c)).as_ref());
+            }
+        }
+    });
+    // (Each event as the area's own, at its place on the popup)
+    let forward = move |kind: Held| {
+        let (shared, area) = weak();
+        move |_: &gtk::DrawingArea, e: &gdk::Event| {
+            if let (Some(shared), Some(area)) = (shared.upgrade(), area.upgrade()) {
+                let came = came(&shared);
+                input_event(&area, &shared, Pending::Popup(id, e.clone(), came), kind);
+            }
+        }
+    };
+    let motion = forward(Held::Other);
+    widget.connect_motion_notify_event(move |w, e| {
+        motion(w, e);
+        glib::Propagation::Stop
+    });
+    let enter = forward(Held::Other);
+    widget.connect_enter_notify_event(move |w, e| {
+        enter(w, e);
+        glib::Propagation::Stop
+    });
+    let leave = forward(Held::Other);
+    widget.connect_leave_notify_event(move |w, e| {
+        leave(w, e);
+        glib::Propagation::Stop
+    });
+    let press = forward(Held::Press);
+    widget.connect_button_press_event({
+        let area = area.downgrade();
+        move |w, e| {
+            // (GTK's own double and triple click events: Fabric UI counts clicks itself)
+            if e.event_type() != gdk::EventType::ButtonPress {
+                return glib::Propagation::Stop;
+            }
+            // Keys typed after go to the popup's widgets, through the area
+            if let Some(area) = area.upgrade()
+                && !area.has_focus()
+            {
+                area.grab_focus();
+            }
+            press(w, e);
+            glib::Propagation::Stop
+        }
+    });
+    let release = forward(Held::Other);
+    widget.connect_button_release_event(move |w, e| {
+        release(w, e);
+        glib::Propagation::Stop
+    });
+    let scroll = forward(Held::Other);
+    widget.connect_scroll_event(move |w, e| {
+        scroll(w, e);
+        glib::Propagation::Stop
+    });
+    widget
+}
+
+/// Shows the popups a frame drew in widgets of their own, bottom to top, where the frame placed
+/// them: those shown already get the new picture (and place), new ones a widget, and those
+/// closed lose theirs.
+fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) {
+    let mut popups = shared.popups.borrow_mut();
+    let Some(Popups { overlay, layer, shown, .. }) = popups.as_mut() else { return };
+    let Some((ox, oy)) = area.translate_coordinates(overlay, 0, 0) else { return };
+    let before: Vec<Id> = shown.iter().map(|s| s.id).collect();
+    shown.retain(|s| {
+        let open = drawn.iter().any(|d| d.id == s.id);
+        if !open {
+            layer.remove(&s.widget);
+        }
+        open
+    });
+    let mut order = Vec::with_capacity(drawn.len());
+    for d in drawn {
+        let at = gdk::Rectangle::new(
+            (ox as f32 + d.rect.min.x).round() as i32,
+            (oy as f32 + d.rect.min.y).round() as i32,
+            d.rect.width().ceil().max(1.0) as i32,
+            d.rect.height().ceil().max(1.0) as i32,
+        );
+        let i = match shown.iter().position(|s| s.id == d.id) {
+            Some(i) => {
+                let s = &mut shown[i];
+                if (s.at.x(), s.at.y()) != (at.x(), at.y()) {
+                    layer.move_(&s.widget, at.x(), at.y());
+                }
+                if (s.at.width(), s.at.height()) != (at.width(), at.height()) {
+                    s.widget.set_size_request(at.width(), at.height());
+                }
+                s.at = at;
+                i
+            }
+            None => {
+                let image = Rc::new(RefCell::new(None));
+                let widget = popup_widget(area, shared, d.id, &image);
+                widget.set_size_request(at.width(), at.height());
+                layer.put(&widget, at.x(), at.y());
+                widget.show();
+                shown.push(Shown { id: d.id, widget, image, at });
+                shown.len() - 1
+            }
+        };
+        shown[i].image.replace(d.image);
+        shown[i].widget.queue_draw();
+        order.push(d.id);
+    }
+    // Bottom to top as drawn (a new one is on top already)
+    shown.sort_by_key(|s| order.iter().position(|id| *id == s.id));
+    let kept: Vec<Id> = before.into_iter().filter(|id| order.contains(id)).collect();
+    if !order.starts_with(&kept) {
+        for s in shown.iter() {
+            if let Some(window) = s.widget.window() {
+                window.raise();
+            }
+        }
+    }
+    // Over the overlay's other children (a drawer floated over the page after the layer was
+    // added), but for other areas' popups
+    if !shown.is_empty() {
+        let children = overlay.children();
+        let above = children.iter().skip_while(|c| *c != layer.upcast_ref::<gtk::Widget>()).skip(1);
+        if above.clone().any(|c| c.widget_name() != POPUP_LAYER) {
+            overlay.reorder_overlay(layer, -1);
+        }
+    }
+}
+
+/// A hidden area's popups are taken away (shown again with its next frame), and a destroyed
+/// one's layer.
+fn connect_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
+    area.connect_unmap({
+        let shared = Rc::downgrade(shared);
+        move |_| {
+            if let Some(shared) = shared.upgrade() {
+                close_popups(&shared, false);
+            }
+        }
+    });
+    area.connect_destroy({
+        let shared = Rc::downgrade(shared);
+        move |_| {
+            if let Some(shared) = shared.upgrade() {
+                close_popups(&shared, true);
+            }
+        }
+    });
 }
 
 fn connect_draw(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
@@ -258,7 +597,8 @@ fn connect_draw(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
                 shared.missed_draw.set(true);
                 return glib::Propagation::Stop;
             };
-            let asks = s.frame(area, cr);
+            let window = popup_window(area, &shared);
+            let asks = s.frame(area, cr, window);
             shared.tab_stops.set(s.ctx.has_tab_stops());
             shared.last_ms.set(s.last_ms);
             shared.last_error.replace(s.last_error.clone());
@@ -424,6 +764,66 @@ fn handle_pending(area: &gtk::DrawingArea, shared: &Rc<Shared>, item: Pending) {
         }
         Pending::LetGo => shared.state.borrow_mut().input.grab_broken(),
         Pending::Moved(dx, dy) => shared.state.borrow_mut().input.widget_moved(dx, dy),
+        Pending::Popup(id, e, came) => handle_popup(area, shared, id, &e, came),
+        Pending::PressedElsewhere(x, y, came) => {
+            let mut s = shared.state.borrow_mut();
+            // (Where nothing of the area's is, only what closes on a press outside sees it)
+            s.input.pointer_moved(x, y);
+            s.input.button_timed(1, true, came);
+            s.input.button_timed(1, false, came);
+            s.input.pointer_left();
+        }
+    }
+}
+
+/// Turns a GDK pointer event on popup `id`'s own widget, which came at `came`, into the UI's
+/// input at that place on the popup.
+fn handle_popup(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, e: &gdk::Event, came: f64) {
+    if let Some(e) = e.downcast_ref::<gdk::EventMotion>() {
+        let (x, y) = e.position();
+        let mut s = shared.state.borrow_mut();
+        s.input.pointer_moved_on_popup(id, x, y);
+        s.input.set_modifiers(e.state().bits());
+        s.input.buttons_in_state(e.state().bits());
+    } else if let Some(e) = e.downcast_ref::<gdk::EventCrossing>() {
+        let mut s = shared.state.borrow_mut();
+        if e.event_type() == gdk::EventType::EnterNotify {
+            let (x, y) = e.position();
+            s.input.pointer_moved_on_popup(id, x, y);
+        } else {
+            s.input.pointer_left_popup(id);
+        }
+    } else if let Some(e) = e.downcast_ref::<gdk::EventButton>() {
+        let (x, y) = e.position();
+        let down = e.event_type() == gdk::EventType::ButtonPress;
+        // A press held behind a Tab that took focus away brings it back, as in the area
+        if down && !area.has_focus() {
+            area.grab_focus();
+        }
+        let mut s = shared.state.borrow_mut();
+        s.input.pointer_moved_on_popup(id, x, y);
+        if down {
+            s.input.set_modifiers(e.state().bits());
+        }
+        s.input.button_timed(e.button(), down, came);
+    } else if let Some(e) = e.downcast_ref::<gdk::EventScroll>() {
+        let mut s = shared.state.borrow_mut();
+        s.input.set_modifiers(e.state().bits());
+        s.input.scroll(scroll_of(e));
+    }
+}
+
+/// Which way GDK's scroll event turns the wheel.
+fn scroll_of(e: &gdk::EventScroll) -> Scroll {
+    match e.direction() {
+        gdk::ScrollDirection::Up => Scroll::Up,
+        gdk::ScrollDirection::Down => Scroll::Down,
+        gdk::ScrollDirection::Left => Scroll::Left,
+        gdk::ScrollDirection::Right => Scroll::Right,
+        _ => {
+            let (dx, dy) = e.delta();
+            Scroll::Smooth { dx, dy }
+        }
     }
 }
 
@@ -476,19 +876,9 @@ fn handle(area: &gtk::DrawingArea, shared: &Rc<Shared>, e: &gdk::Event, came: f6
         // (Timed by when it came, not when a frame takes it, for double clicks)
         s.input.button_timed(e.button(), down, came);
     } else if let Some(e) = e.downcast_ref::<gdk::EventScroll>() {
-        let scroll = match e.direction() {
-            gdk::ScrollDirection::Up => Scroll::Up,
-            gdk::ScrollDirection::Down => Scroll::Down,
-            gdk::ScrollDirection::Left => Scroll::Left,
-            gdk::ScrollDirection::Right => Scroll::Right,
-            _ => {
-                let (dx, dy) = e.delta();
-                Scroll::Smooth { dx, dy }
-            }
-        };
         let mut s = shared.state.borrow_mut();
         s.input.set_modifiers(e.state().bits());
-        s.input.scroll(scroll);
+        s.input.scroll(scroll_of(e));
     } else if let Some(e) = e.downcast_ref::<gdk::EventKey>() {
         if e.event_type() == gdk::EventType::KeyPress {
             key_pressed(shared, e);
@@ -811,11 +1201,16 @@ fn to_window(keys: Vec<Pending>) {
 
 /// Does what a frame asked, with the state let go.
 fn apply(area: &gtk::DrawingArea, shared: &Rc<Shared>, asks: Asks) {
-    if let Some(c) = asks.cursor
-        && let Some(window) = area.window()
-    {
+    // The popups' widgets first, so a new one gets the cursor asked for now
+    sync_popups(area, shared, asks.popups);
+    if let Some(c) = asks.cursor {
+        shared.cursor.set(Some(c));
         let cursor = gdk::Cursor::from_name(&area.display(), convert::cursor_name(c));
-        window.set_cursor(cursor.as_ref());
+        let popups = shared.popups.borrow();
+        let shown = popups.as_ref().map(|p| p.shown.as_slice()).unwrap_or_default();
+        for window in area.window().into_iter().chain(shown.iter().filter_map(|s| s.widget.window())) {
+            window.set_cursor(cursor.as_ref());
+        }
     }
     // A screen reader moved focus into the UI: keys go there now, as after a click
     if asks.grab_focus && !area.has_focus() {
@@ -906,16 +1301,20 @@ fn apply(area: &gtk::DrawingArea, shared: &Rc<Shared>, asks: Asks) {
 }
 
 impl State {
-    /// Runs a frame at the widget's size and scale, and paints it with `cr`.
-    fn frame(&mut self, area: &gtk::DrawingArea, cr: &cairo::Context) -> Asks {
+    /// Runs a frame at the widget's size and scale, and paints it with `cr`. `window` is where
+    /// popups shown outside the area may go (`FabricArea::show_popups_over`), in its points.
+    fn frame(&mut self, area: &gtk::DrawingArea, cr: &cairo::Context, window: Option<Rect>) -> Asks {
         let began = Instant::now();
         let scale = area.scale_factor().max(1);
         let size = vec2(area.allocated_width().max(1) as f32, area.allocated_height().max(1) as f32);
         let pixels = [(size.x as i32 * scale) as u32, (size.y as i32 * scale) as u32];
         self.ctx.set_pixels_per_point(scale as f32);
         let input = self.input.take(self.start.elapsed().as_secs_f64());
+        if self.ctx.separate_popups() {
+            self.ctx.set_window_rect(window);
+        }
         let app = &mut self.app;
-        let out = self.ctx.run(input, Rect::from_min_size(Vec2::ZERO, size), |ui| app(ui));
+        let mut out = self.ctx.run(input, Rect::from_min_size(Vec2::ZERO, size), |ui| app(ui));
         let clear = self.clear.unwrap_or(self.ctx.theme.panel_bg);
         self.renderer.set_size(pixels);
         match self.renderer.render(&mut self.ctx.fonts, &out, scale as f32, clear) {
@@ -933,6 +1332,11 @@ impl State {
                 }
                 self.last_error = Some(e);
             }
+        }
+        let mut popups = Vec::with_capacity(out.popups.len());
+        for p in &mut out.popups {
+            let image = self.draw_popup(p, scale);
+            popups.push(Drawn { id: p.id, rect: p.rect, image });
         }
         let cursor = (self.cursor != Some(out.cursor)).then_some(out.cursor);
         self.cursor = Some(out.cursor);
@@ -954,8 +1358,34 @@ impl State {
             copied: out.copied_text.clone(),
             paste_for,
             repaint: out.needs_repaint,
+            popups,
             output: out,
         }
+    }
+
+    /// Draws popup `p` on its own, over nothing, into an image for its widget: its size in
+    /// points at `scale`. None when it couldn't be drawn (`last_error` says why).
+    fn draw_popup(&mut self, p: &mut PopupOutput, scale: i32) -> Option<cairo::ImageSurface> {
+        let size = p.rect.size();
+        let pixels = [(size.x * scale as f32).ceil().max(1.0) as u32, (size.y * scale as f32).ceil().max(1.0) as u32];
+        let main = &self.renderer;
+        let renderer = self.popup_renderer.get_or_insert_with(|| OffscreenRenderer::new(main.device(), main.queue(), pixels, ImageFormat::Bgra8));
+        renderer.set_size(pixels);
+        // (Its quads, lent and given back, for the output's handler)
+        let frame = FrameOutput { quads: std::mem::take(&mut p.quads), cmds: std::mem::take(&mut p.cmds), images: p.images.clone(), ..Default::default() };
+        let image = match renderer.render(&mut self.ctx.fonts, &frame, scale as f32, Color::TRANSPARENT) {
+            Ok(image) => fill_surface(None, image, pixels, scale),
+            Err(e) => {
+                if self.last_error.is_none() {
+                    eprintln!("fabric_gtk: a popup couldn't be drawn: {e}");
+                }
+                self.last_error = Some(e);
+                None
+            }
+        };
+        p.quads = frame.quads;
+        p.cmds = frame.cmds;
+        image
     }
 }
 
