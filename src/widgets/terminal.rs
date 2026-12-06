@@ -1052,6 +1052,10 @@ impl Ui<'_> {
         let fake_bold = bold && state.bold_font.is_none();
         let d = 1.0 / self.ctx.pixels_per_point();
         let glyphs = cached_glyphs(&mut state.glyphs, &mut self.ctx.fonts, c, face, fs);
+        // (A cell's text on a whole pixel row, as the painter places text, so a row's letters
+        // all end on the same pixel: see `snap_to_pixels`. Across, cells stay where the grid puts
+        // them)
+        let at = vec2(at.x, crate::paint::snap_to_pixels(at, self.ctx.pixels_per_point()).y);
         for g in glyphs.iter() {
             let r = g.rect.translate(at);
             let q = Quad {

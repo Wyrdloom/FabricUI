@@ -532,6 +532,7 @@ impl Context {
         // (Not a number, or infinite: as it was)
         self.pixels_per_point = if ppp.is_finite() { ppp.max(0.1) } else { self.pixels_per_point };
         self.fonts.set_pixels_per_point(self.pixels_per_point);
+        self.painter.ppp = self.pixels_per_point;
     }
 
     /// Starts a frame with this frame's input.
@@ -576,6 +577,7 @@ impl Context {
         }
         // (Fonts put in `fonts` since lay out at this scale too; nothing changes when it's the same)
         self.fonts.set_pixels_per_point(self.pixels_per_point);
+        self.painter.ppp = self.pixels_per_point;
         // (An atlas that filled last frame starts again before anything of this one is placed)
         self.fonts.begin_frame_at(self.input.time);
         let (p, q) = (self.input.primary, self.input.secondary);

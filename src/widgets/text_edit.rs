@@ -1103,7 +1103,8 @@ impl Ui<'_> {
             }
             st.scroll_y = st.scroll_y.clamp(0.0, (galley.size.y - view).max(0.0));
         }
-        let origin = vec2(inner.min.x - st.scroll, text_origin_y - st.scroll_y);
+        // (On whole pixels, as the painter places text: see `snap_to_pixels`)
+        let origin = crate::paint::snap_to_pixels(vec2(inner.min.x - st.scroll, text_origin_y - st.scroll_y), self.ctx.pixels_per_point());
         let saved = self.clip;
         self.clip = self.clip.intersect(&inner.expand(1.0));
         if focused_now && st.cursor != st.anchor && pre_range.is_none() {

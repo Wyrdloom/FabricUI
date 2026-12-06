@@ -23,6 +23,7 @@ mod outline;
 mod raster;
 mod reader;
 pub mod sfnt;
+mod zones;
 
 pub use cmap::Cmap;
 #[cfg(feature = "color")]
@@ -79,6 +80,8 @@ pub struct Font {
     /// Where the `kern` table's horizontal format 0 subtables are.
     kern: Vec<usize>,
     info: FaceInfo,
+    /// Its overshoot zones, read from its letters the first time a glyph is drawn.
+    zones: std::sync::OnceLock<zones::Zones>,
 }
 
 /// The most `kern` subtables a font is kerned from: fonts have one or a few, and each is looked
@@ -165,7 +168,7 @@ impl Font {
                 info.weight = info.weight.max(700);
             }
         }
-        let font = Font { data: data.clone(), tables: tables.clone(), units_per_em, glyph_count, metrics, h_metrics, long_loca, cmap, cff, kern, info };
+        let font = Font { data: data.clone(), tables: tables.clone(), units_per_em, glyph_count, metrics, h_metrics, long_loca, cmap, cff, kern, info, zones: std::sync::OnceLock::new() };
         Ok(font)
     }
 
@@ -247,9 +250,22 @@ impl Font {
     }
 
     /// Glyph `glyph`'s coverage at `ppem` pixels to the em, moved right by `x_shift` pixels.
+    /// Round letters' overshoots under a pixel are drawn on the baseline, x-height and cap
+    /// height (`fit_to_pixels`), so every letter of a line of text ends on the same pixel row.
     pub fn rasterize(&self, glyph: u16, ppem: f32, x_shift: f32) -> Option<Mask> {
-        let outline = self.outline(glyph)?;
+        let outline = self.fit_to_pixels(&self.outline(glyph)?, ppem);
         Some(rasterize(&outline, ppem / self.units_per_em as f32, x_shift))
+    }
+
+    /// `outline` (one of this font's, in font units) as it's drawn at `ppem` pixels to the em:
+    /// points where round letters reach past the baseline, the x-height or the cap height are
+    /// moved to the flat letters' edge, plus that reach in whole pixels (none under a pixel), so
+    /// round and flat letters end on the same pixel row. Rasterize a changed outline (synthetic
+    /// bold or italic) from this.
+    pub fn fit_to_pixels(&self, outline: &Outline, ppem: f32) -> Outline {
+        let upm = self.units_per_em as f32;
+        let zones = self.zones.get_or_init(|| zones::Zones::read(upm, |c| self.outline(self.glyph_index(c)).filter(|_| self.glyph_index(c) != 0)));
+        zones.apply(outline, ppem / upm)
     }
 }
 

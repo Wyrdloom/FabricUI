@@ -198,6 +198,18 @@ pub struct Painter {
     areas: Vec<Area>,
     /// The areas being drawn, innermost last.
     stack: Vec<usize>,
+    /// Screen pixels per point (the context's), which text is placed on whole pixels of: 0 is 1.
+    pub(crate) ppp: f32,
+}
+
+/// `pos` moved to the nearest whole screen pixel at `ppp` pixels per point (not a sensible
+/// number: 1). Text is placed with this once, at its top-left: its glyphs are whole pixels from
+/// there, so every glyph lands on the screen's pixels as it was rasterized. Placed between
+/// pixels, each glyph's edge rows are sampled half, and which pixel rows they cover is decided
+/// glyph by glyph by rounding error, so letters of a line seem to jump a pixel (2026-12-06).
+pub(crate) fn snap_to_pixels(pos: Vec2, ppp: f32) -> Vec2 {
+    let s = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    crate::geom::vec2((pos.x * s).round() / s, (pos.y * s).round() / s)
 }
 
 fn layer_index(l: LayerId) -> usize {
@@ -359,6 +371,7 @@ impl Painter {
 
     /// Laid-out text with its top-left at `pos` (only what's in `clip` is gone through).
     pub fn text(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, color: Color) {
+        let pos = snap_to_pixels(pos, self.ppp);
         for g in in_view(galley, pos, clip).0 {
             let r = g.rect.translate(pos);
             self.quad(layer, clip, TextureId::FONT, Quad {
@@ -374,6 +387,7 @@ impl Painter {
     /// Laid-out text turned `radians` clockwise round `pos` (its top left), as a table's titles
     /// leaned at 45 degrees: each glyph placed along the turned line and turned with it.
     pub fn text_turned(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, color: Color, radians: f32) {
+        let pos = snap_to_pixels(pos, self.ppp);
         let (sin, cos) = radians.sin_cos();
         for g in &galley.glyphs {
             let c = g.rect.center();
@@ -394,6 +408,7 @@ impl Painter {
     /// glyph (a heading drawn in a gradient).
     pub fn text_gradient(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, from: Color, to: Color) {
         let w = galley.size.x.max(1.0);
+        let pos = snap_to_pixels(pos, self.ppp);
         for g in in_view(galley, pos, clip).0 {
             let r = g.rect.translate(pos);
             let color = if g.color { [1.0, 1.0, 1.0, from.0[3]] } else { from.lerp(to, (g.rect.center().x / w).clamp(0.0, 1.0)).0 };
@@ -463,6 +478,7 @@ impl Painter {
     pub fn rich_text(&mut self, layer: LayerId, clip: Rect, pos: Vec2, galley: &Galley, colors: &[SpanColors]) {
         let Some(&last) = colors.last() else { return };
         let of = |span: u32| colors.get(span as usize).copied().unwrap_or(last);
+        let pos = snap_to_pixels(pos, self.ppp);
         let (glyphs, decorations) = in_view(galley, pos, clip);
         for d in decorations.iter().filter(|d| d.kind == DecorationKind::Background) {
             let r = d.rect.translate(pos);
@@ -858,5 +874,50 @@ mod tests {
         });
         h.step();
         assert_eq!(h.output().quads.iter().filter(|q| q.kind == kind::GLYPH).count(), 3);
+    }
+
+    /// Letters sitting on the baseline, round (a, c, e, o, S, C, O) and flat (x, n, i, H): on a
+    /// line of text they end on one pixel row, at any scale and wherever the line is placed
+    /// (2026-12-06: round letters drew a faint row under the rest, and text placed between
+    /// pixels had its glyphs' bottom rows sampled half or not at all, glyph by glyph).
+    #[test]
+    fn letters_on_the_baseline_end_on_the_same_pixel_row() {
+        const TEXT: &str = "SkiCaroUdate WaitForScreenshots Write with AI acexnuoHO";
+        let letters = TEXT.chars().filter(|c| !c.is_whitespace()).count();
+        for ppp in [1.0f32, 1.25, 1.5, 2.0] {
+            for size in [13.0f32, 14.0, 15.0, 16.0] {
+                let ys = [0.0f32, 0.3, 0.5, 0.75, 10.0 + 1.0 / 3.0];
+                let mut h = crate::Harness::new(|ui| {
+                    let g = ui.layout_text(TEXT, size, None);
+                    let rich = ui.ctx.fonts.layout_spans(&[(TEXT, crate::text::SpanStyle::new(crate::text::FontId::DEFAULT, size))], None);
+                    let colors = [SpanColors { text: Color::WHITE, background: Color::BLACK }];
+                    for (i, y) in ys.iter().enumerate() {
+                        let pos = vec2(3.6 + i as f32 * 0.21, 20.0 + 40.0 * i as f32 + y);
+                        ui.paint_galley(pos, &g, Color::WHITE);
+                        ui.paint_rich_galley(pos + vec2(0.0, 200.0), &rich, &colors);
+                        ui.paint_galley_turned(pos + vec2(0.0, 400.0), &g, Color::WHITE, 0.0);
+                    }
+                });
+                h.ctx().set_pixels_per_point(ppp);
+                h.step();
+                let glyphs: Vec<Quad> = h.output().quads.iter().filter(|q| q.kind == kind::GLYPH).copied().collect();
+                assert_eq!(glyphs.len(), letters * ys.len() * 3, "every letter is drawn");
+                let atlas = h.ctx().fonts.atlas();
+                let (n, px) = (atlas.size(), atlas.pixels());
+                for (line, quads) in glyphs.chunks(letters).enumerate() {
+                    let bottoms: Vec<f32> = quads
+                        .iter()
+                        .map(|q| {
+                            let top = q.rect[1] * ppp;
+                            assert!((top - top.round()).abs() < 1e-3, "ppp {ppp}, {size} pt, line {line}: a glyph placed between pixel rows, at {top}");
+                            let [x0, y0, x1, y1] = q.uv.map(|v| v as u32);
+                            let inked = (y0..y1).rev().find(|&y| (x0..x1).any(|x| px[((y * n + x) * 4 + 3) as usize] > 0)).expect("a letter has ink");
+                            top.round() + (inked - y0 + 1) as f32
+                        })
+                        .collect();
+                    assert!(bottoms.iter().all(|&b| b == bottoms[0]), "ppp {ppp}, {size} pt, line {line}: the letters' ink ends on pixel rows {bottoms:?}");
+                }
+            }
+        }
     }
 }

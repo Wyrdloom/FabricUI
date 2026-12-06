@@ -333,11 +333,14 @@ impl Ui<'_> {
                 Ok(n) if n > 0 => group_thousands(n),
                 _ => count.clone(),
             };
+            // (As Web UI's: an icon is 3ch tall, about 1.65 of its text's size, and its count is 0.6 of that text's
+            // size, at least 1rem wide)
             let side = rect.width().min(rect.height());
-            let size = (side * 0.6).max(8.0);
+            let em = side / 1.65;
+            let size = (em * 0.6).max(7.0);
             let galley = self.layout_text(&text, size, None);
             let h = galley.size.y + 2.0;
-            let w = (galley.size.x + 2.0 + h * 0.3).max(h);
+            let w = (galley.size.x + 2.0 + h * 0.3).max(h).max(em);
             // (Its bottom at the icon's middle, its right a little past the icon's)
             let max = vec2(rect.max.x + side * 0.05, rect.center().y);
             let pill = Rect::from_min_max(max - vec2(w, h), max);

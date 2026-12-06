@@ -1651,7 +1651,10 @@ impl Ui<'_> {
                 r.extend(&ed.lines[line], t, lv.bytes[lv.last]);
                 (&*r, t.as_slice())
             });
-            let ty = y + ((m.row_h - lv.galley.line_height) * 0.5).round();
+            // (The line's text from a whole pixel, as the painter places text: see `snap_to_pixels`)
+            let ppp = p.ppp;
+            let ty = crate::paint::snap_to_pixels(vec2(0.0, y + ((m.row_h - lv.galley.line_height) * 0.5).round()), ppp).y;
+            let x0 = crate::paint::snap_to_pixels(vec2(x0, 0.0), ppp).x;
             let order = lv.span_order();
             for g in &lv.galley.glyphs {
                 let (gx, i) = lv.place(g, order.as_deref());

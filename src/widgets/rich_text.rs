@@ -54,6 +54,8 @@ pub struct RichSpan {
     pub strikethrough: bool,
     /// Inline code: in the theme's code font, on its code background.
     pub code: bool,
+    /// Inline code's background (the theme's code background when None).
+    pub background: Option<Color>,
     /// The text's colour (the theme's text colour, its link colour for a link, its strong text
     /// colour for a heading, when None).
     pub color: Option<Color>,
@@ -99,7 +101,7 @@ impl RichSpan {
             theme.text
         });
         let text = if enabled { text } else { theme.weak_text };
-        SpanColors { text, background: if self.code { theme.code_bg } else { Color::TRANSPARENT } }
+        SpanColors { text, background: if self.code { self.background.unwrap_or(theme.code_bg) } else { Color::TRANSPARENT } }
     }
 }
 
@@ -482,9 +484,9 @@ fn marks_on(marks: &[Mark], (ra, rb): (usize, usize)) -> std::ops::Range<usize> 
 
 /// Whether two spans are alike but for their text.
 fn same_but_text(a: &RichSpan, b: &RichSpan) -> bool {
-    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, color, link, link_continued, heading } = a;
-    (*size, *font, *weight, *italic, *underline, *strikethrough, *code, *color, link, *link_continued, *heading)
-        == (b.size, b.font, b.weight, b.italic, b.underline, b.strikethrough, b.code, b.color, &b.link, b.link_continued, b.heading)
+    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, background, color, link, link_continued, heading } = a;
+    (*size, *font, *weight, *italic, *underline, *strikethrough, *code, *background, *color, link, *link_continued, *heading)
+        == (b.size, b.font, b.weight, b.italic, b.underline, b.strikethrough, b.code, b.background, b.color, &b.link, b.link_continued, b.heading)
 }
 
 impl RichKept {
@@ -518,6 +520,7 @@ impl RichKept {
                 underline: s.underline,
                 strikethrough: s.strikethrough,
                 code: s.code,
+                background: s.background,
                 color: s.color,
                 link: s.link.clone(),
                 link_continued: s.link_continued,

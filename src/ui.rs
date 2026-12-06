@@ -229,6 +229,10 @@ impl<'a> Ui<'a> {
     pub fn clip_rect(&self) -> Rect {
         self.clip
     }
+    /// Which way widgets are placed: down, or along a row.
+    pub fn direction(&self) -> Direction {
+        self.layout.dir
+    }
     /// The next free position.
     pub fn cursor(&self) -> Vec2 {
         self.layout.cursor

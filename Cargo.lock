@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_font"
-version = "0.1.58"
+version = "0.1.59"
 dependencies = [
  "fabric_png",
 ]
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_text"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "fabric_bidi",
  "fabric_font",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "accesskit",
  "accesskit_winit",

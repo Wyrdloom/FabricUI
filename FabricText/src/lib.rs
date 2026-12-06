@@ -538,6 +538,9 @@ struct LayoutKey {
     wrap: Option<u32>,
 }
 
+/// How far past its wrap width a row may reach before it wraps: rounding error, not room.
+const WRAP_SLACK: f32 = 0.01;
+
 /// What a layout is asked for with, as `LayoutKey` would hold it, borrowed.
 struct Asked<'a> {
     hash: u64,
@@ -1779,8 +1782,10 @@ impl Fonts {
         let mut i = 0;
         while i < n {
             // (Never a row of nothing but what's drawn as nothing: it would make the next no narrower)
+            // (Text measured to fit its room exactly fits it: a room worked out from that width can come back a
+            // rounding error narrower, which would wrap it, and only now and then)
             if let Some(w) = wrap
-                && x + advance[i] > w
+                && x + advance[i] > w + WRAP_SLACK
                 && x > 0.0
                 && cluster_of[i] == i
                 && !space_cluster[i]
@@ -2116,7 +2121,7 @@ impl Fonts {
             let mask = if key.synth == 0 {
                 font.rasterize(key.glyph, ppem, shift)
             } else {
-                font.outline(key.glyph).map(|o| fabric_font::rasterize(&synthesized(&o, key.synth, font.units_per_em() as f32), ppem / font.units_per_em() as f32, shift))
+                font.outline(key.glyph).map(|o| fabric_font::rasterize(&synthesized(&font.fit_to_pixels(&o, ppem), key.synth, font.units_per_em() as f32), ppem / font.units_per_em() as f32, shift))
             };
             if let Some(m) = mask {
                 let rgba = m.data.iter().flat_map(|&a| [255, 255, 255, a]).collect();

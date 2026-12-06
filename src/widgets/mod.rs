@@ -3,7 +3,7 @@
 //! - text: `label`, `heading`, `small`, `weak`, `colored_label`, `wrapped_label`
 //! - rich text: `rich_label` (spans of their own weight, slant, size and colour, inline code,
 //!   links, headings), `selectable_label` (text to select and copy with the keyboard too),
-//!   `markdown` (markdown read into rich text)
+//!   `markdown` (markdown read into rich text, or into blocks with `markdown_blocks`)
 //! - selecting text: every label, heading and rich text is selected with the mouse and copied
 //!   as a browser's page text is, across the text widgets of a region (`text_region`,
 //!   `unselectable_text`; see `text_select`)
@@ -149,7 +149,7 @@ pub use split::{CollapsingSplitResponse, SplitDirection, SplitOptions, SplitPane
 pub use tab_bar::{TabBarOptions, TabBarResponse};
 pub use table::{Column, RowDetail, TableCell, TableResponse, TableSort};
 pub use tree::TreeResponse;
-pub use markdown::{MarkdownLinks, markdown, markdown_with};
+pub use markdown::{ColumnAlign, LineBreaks, MarkdownBlock, MarkdownLinks, MarkdownOptions, markdown, markdown_blocks, markdown_with, markdown_with_options};
 pub use rich_text::{RichResponse, RichSpan, RichText};
 pub use terminal::{Cell, CellFlags, CursorShape, GridPoint, TermColor, TerminalCursor, TerminalGrid, TerminalInput, TerminalResponse, TerminalTheme, TerminalViewState, is_wide};
 pub use dialog::Dialog;

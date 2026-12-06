@@ -12,6 +12,10 @@
 //! HTML is shown as the text it is. What isn't read is shown as written, so nothing is lost.
 //! Links are clickable only as `MarkdownLinks` allows (web and mail links, by default): others
 //! are shown as their text.
+//!
+//! `markdown_with_options` reads a paragraph's lines as `LineBreaks` says (joined, kept, or each
+//! a paragraph), and `markdown_blocks` reads it into blocks (headings, text, quotes) for an app
+//! that draws each block itself.
 
 use super::rich_text::{RichSpan, RichText};
 
@@ -152,9 +156,133 @@ pub fn markdown(text: &str) -> RichText {
 
 /// `text` as markdown, read into rich text, its links checked by `links`.
 pub fn markdown_with(text: &str, links: &MarkdownLinks) -> RichText {
-    let mut rich = read(text);
-    for span in &mut rich.spans {
-        span.link = span.link.take().and_then(|url| links.resolve(&url));
+    markdown_with_options(text, &MarkdownOptions { links: *links, ..Default::default() })
+}
+
+/// How the lines of a paragraph are read (`MarkdownOptions::line_breaks`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineBreaks {
+    /// Joined into one line, as CommonMark reads them.
+    #[default]
+    Joined,
+    /// Each on a line of its own, in the one paragraph (GitHub's comments).
+    Kept,
+    /// Each a paragraph of its own (Web UI's markdown, which makes a `<p>` of each line).
+    Paragraphs,
+}
+
+/// How markdown is read: which links are clickable, and how a paragraph's lines are read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkdownOptions<'a> {
+    pub links: MarkdownLinks<'a>,
+    pub line_breaks: LineBreaks,
+}
+
+/// `text` as markdown, read into rich text as `options` say.
+pub fn markdown_with_options(text: &str, options: &MarkdownOptions) -> RichText {
+    flatten(markdown_blocks(text, options))
+}
+
+/// A block of markdown read by `markdown_blocks`, for an app that draws each block itself: quotes
+/// beside a bar, its own space between paragraphs, headings in a style of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarkdownBlock {
+    /// A heading of `level` (1 to 6), its spans marked as that heading.
+    Heading { level: u32, text: RichText },
+    /// A paragraph, a list, a code block or a rule.
+    Text(RichText),
+    /// A quote, read as blocks of its own.
+    Quote(Vec<MarkdownBlock>),
+    /// A table (GitHub's): its header's cells, each column's alignment, and its rows' cells (as
+    /// many as each row has, which may be more or fewer than the header's).
+    Table { header: Vec<RichText>, align: Vec<ColumnAlign>, rows: Vec<Vec<RichText>> },
+}
+
+/// How a table's column is aligned, from the line under its header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnAlign {
+    /// None given (`---`): as the text runs, left in a left to right language.
+    #[default]
+    Default,
+    Left,
+    Center,
+    Right,
+}
+
+/// `text` as markdown, read into blocks as `options` say (`markdown_with_options` is them as one
+/// rich text, quotes slanted).
+pub fn markdown_blocks(text: &str, options: &MarkdownOptions) -> Vec<MarkdownBlock> {
+    let mut blocks = read_at(text, 0, options.line_breaks);
+    resolve_links(&mut blocks, &options.links);
+    blocks
+}
+
+fn resolve_links(blocks: &mut [MarkdownBlock], links: &MarkdownLinks) {
+    for block in blocks {
+        match block {
+            MarkdownBlock::Heading { text, .. } | MarkdownBlock::Text(text) => {
+                for span in &mut text.spans {
+                    span.link = span.link.take().and_then(|url| links.resolve(&url));
+                }
+            }
+            MarkdownBlock::Quote(inner) => resolve_links(inner, links),
+            MarkdownBlock::Table { header, rows, .. } => {
+                for cell in header.iter_mut().chain(rows.iter_mut().flatten()) {
+                    for span in &mut cell.spans {
+                        span.link = span.link.take().and_then(|url| links.resolve(&url));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Blocks as one rich text: a blank line between blocks, a heading on a line of its own, and a
+/// quote's text slanted.
+fn flatten(blocks: Vec<MarkdownBlock>) -> RichText {
+    let mut rich = RichText::new();
+    let mut started = false;
+    for block in blocks {
+        if started {
+            rich = rich.paragraph();
+        }
+        match block {
+            MarkdownBlock::Heading { level, text } => {
+                rich = rich.heading_spans(text.spans, level);
+                // (heading_spans puts what follows on its next line)
+                started = false;
+            }
+            MarkdownBlock::Text(text) => {
+                for span in text.spans {
+                    rich = rich.span(span);
+                }
+                started = true;
+            }
+            MarkdownBlock::Quote(inner) => {
+                for mut span in flatten(inner).spans {
+                    span.italic |= !span.code;
+                    rich = rich.span(span);
+                }
+                started = true;
+            }
+            // (A row to a line, its cells between bars)
+            MarkdownBlock::Table { header, rows, .. } => {
+                for (r, row) in std::iter::once(header).chain(rows).enumerate() {
+                    if r > 0 {
+                        rich = rich.newline();
+                    }
+                    for (k, cell) in row.into_iter().enumerate() {
+                        if k > 0 {
+                            rich = rich.text(" \u{2502} ");
+                        }
+                        for span in cell.spans {
+                            rich = rich.span(span);
+                        }
+                    }
+                }
+                started = true;
+            }
+        }
     }
     rich
 }
@@ -162,13 +290,9 @@ pub fn markdown_with(text: &str, links: &MarkdownLinks) -> RichText {
 /// How deep quotes in quotes are read as blocks: deeper, a quote's lines are its text.
 const MOST_QUOTED: usize = 32;
 
-fn read(text: &str) -> RichText {
-    read_at(text, 0)
-}
-
-/// `read`, `depth` quotes deep.
-fn read_at(text: &str, depth: usize) -> RichText {
-    let mut out = Blocks { rich: RichText::new(), started: false, in_list: false };
+/// `text` read into blocks, `depth` quotes deep.
+fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
+    let mut out = Blocks { blocks: Vec::new(), in_list: false, breaks };
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     let mut paragraph: Vec<&str> = Vec::new();
@@ -252,7 +376,7 @@ fn read_at(text: &str, depth: usize) -> RichText {
         if is_rule(trimmed) {
             out.paragraph(&mut paragraph);
             out.block();
-            out.rich = std::mem::take(&mut out.rich).text("\u{2500}".repeat(24));
+            out.add(|r| r.text("\u{2500}".repeat(24)));
             i += 1;
             continue;
         }
@@ -264,15 +388,12 @@ fn read_at(text: &str, depth: usize) -> RichText {
                 quoted.push(rest.strip_prefix(' ').unwrap_or(rest));
                 i += 1;
             }
-            // Read as blocks, its lines kept, and slanted: a fenced example in it stays code, and
-            // what's in that stays text (2026-12-03: its lines were joined and read as one
-            // paragraph, so an example's link became one). Only so deep in other quotes
-            out.block();
-            let inner = if depth < MOST_QUOTED { read_at(&quoted.join("\n"), depth + 1) } else { RichText::new().text(quoted.join("\n")) };
-            for mut span in inner.spans {
-                span.italic |= !span.code;
-                out.rich = std::mem::take(&mut out.rich).span(span);
-            }
+            // Read as blocks, its lines kept: a fenced example in it stays code, and what's in
+            // that stays text (2026-12-03: its lines were joined and read as one paragraph, so an
+            // example's link became one). Only so deep in other quotes
+            let inner = if depth < MOST_QUOTED { read_at(&quoted.join("\n"), depth + 1, breaks) } else { vec![MarkdownBlock::Text(RichText::new().text(quoted.join("\n")))] };
+            out.blocks.push(MarkdownBlock::Quote(inner));
+            out.in_list = false;
             continue;
         }
         if let Some((marker, rest)) = list_item(trimmed) {
@@ -281,12 +402,12 @@ fn read_at(text: &str, depth: usize) -> RichText {
             let depth = (base + indent) / 2;
             // (Its text starts after the marker and its space)
             items.push(base + indent + (trimmed.len() - rest.len()));
-            out.rich = std::mem::take(&mut out.rich).text("  ".repeat(depth));
+            out.add(|r| r.text("  ".repeat(depth)));
             let (marker, rest) = match task_of(rest) {
                 Some((done, rest)) => (if done { "\u{2611}".to_string() } else { "\u{2610}".to_string() }, rest),
                 None => (marker, rest),
             };
-            out.rich = std::mem::take(&mut out.rich).text(format!("{marker} "));
+            out.add(|r| r.text(format!("{marker} ")));
             out.inline(rest, Style::default());
             i += 1;
             continue;
@@ -298,96 +419,118 @@ fn read_at(text: &str, depth: usize) -> RichText {
         // (Straight after a paragraph's line too, as GitHub reads it, 2026-12-03)
         if has_pipe(trimmed) && lines.get(i + 1).is_some_and(|next| is_table_rule(next.trim()) && cells(next.trim()).len() == cells(trimmed).len()) {
             out.paragraph(&mut paragraph);
-            out.table_row(trimmed);
+            let align = cells(lines[i + 1].trim()).iter().map(|c| align_of(c)).collect();
+            let header = row_of(trimmed);
             i += 2;
             // (Ending where another block starts, though it holds a pipe: a heading was a row,
             // 2026-12-03)
+            let mut rows = Vec::new();
             while i < lines.len() && has_pipe(lines[i].trim()) && !starts_block(lines[i].trim_start()) {
-                out.table_row(lines[i].trim());
+                rows.push(row_of(lines[i].trim()));
                 i += 1;
             }
+            out.blocks.push(MarkdownBlock::Table { header, align, rows });
+            out.in_list = false;
             continue;
         }
         paragraph.push(trimmed.trim_end());
         i += 1;
     }
     out.paragraph(&mut paragraph);
-    out.rich
+    out.blocks
 }
 
-/// The rich text being made, whether a block has been added (so the next starts after a blank
-/// line), and whether the last was a list item or table row (so the next of those starts on the
-/// next line).
+/// The blocks being read, whether the last was a list item or table row (so the next of those
+/// goes on its next line), and how a paragraph's lines are read.
 struct Blocks {
-    rich: RichText,
-    started: bool,
+    blocks: Vec<MarkdownBlock>,
     in_list: bool,
+    breaks: LineBreaks,
 }
 
 impl Blocks {
-    /// Starts a block: after a blank line when one came before.
+    /// Starts a text block.
     fn block(&mut self) {
-        if self.started {
-            self.rich = std::mem::take(&mut self.rich).paragraph();
-        }
-        self.started = true;
+        self.blocks.push(MarkdownBlock::Text(RichText::new()));
         self.in_list = false;
     }
 
-    /// Starts a list item or table row: on the next line after another, otherwise as a block.
+    /// Adds to the text block last started.
+    fn add(&mut self, f: impl FnOnce(RichText) -> RichText) {
+        if !matches!(self.blocks.last(), Some(MarkdownBlock::Text(_))) {
+            self.block();
+        }
+        if let Some(MarkdownBlock::Text(rich)) = self.blocks.last_mut() {
+            *rich = f(std::mem::take(rich));
+        }
+    }
+
+    /// Starts a list item: on the next line after another, otherwise as a block.
     fn list_line(&mut self) {
         if self.in_list {
-            self.rich = std::mem::take(&mut self.rich).newline();
+            self.add(RichText::newline);
         } else {
             self.block();
         }
         self.in_list = true;
     }
 
-    fn table_row(&mut self, row: &str) {
-        self.list_line();
-        for (k, cell) in cells(row).iter().enumerate() {
-            if k > 0 {
-                self.rich = std::mem::take(&mut self.rich).text(" \u{2502} ");
-            }
-            self.inline(cell, Style::default());
-        }
-    }
-
     fn heading(&mut self, title: &str, level: u32) {
-        self.block();
         // (Its inline marks kept: links, code and emphasis, 2026-12-03: it was its plain text)
-        self.rich = std::mem::take(&mut self.rich).heading_spans(inline_spans(title, Style::default()), level);
-        // (heading_level puts what follows on its next line)
-        self.started = false;
+        let text = RichText::new().heading_spans(inline_spans(title, Style::default()), level);
+        self.blocks.push(MarkdownBlock::Heading { level: level.max(1), text });
         self.in_list = false;
     }
 
+    /// A paragraph of `lines`, read as `breaks` says.
     fn paragraph(&mut self, lines: &mut Vec<&str>) {
         if lines.is_empty() {
             return;
         }
-        let text = lines.join(" ");
+        match self.breaks {
+            LineBreaks::Joined => {
+                let text = lines.join(" ");
+                self.block();
+                self.inline(&text, Style::default());
+            }
+            LineBreaks::Kept => {
+                self.block();
+                for (k, line) in lines.iter().enumerate() {
+                    if k > 0 {
+                        self.add(RichText::newline);
+                    }
+                    self.inline(line, Style::default());
+                }
+            }
+            LineBreaks::Paragraphs => {
+                for line in lines.iter() {
+                    self.block();
+                    self.inline(line, Style::default());
+                }
+            }
+        }
         lines.clear();
-        self.block();
-        self.inline(&text, Style::default());
     }
 
     fn code_block(&mut self, lines: &[&str]) {
         self.block();
         for (k, line) in lines.iter().enumerate() {
             if k > 0 {
-                self.rich = std::mem::take(&mut self.rich).newline();
+                self.add(RichText::newline);
             }
-            self.rich = std::mem::take(&mut self.rich).code(if line.is_empty() { " " } else { line });
+            self.add(|r| r.code(if line.is_empty() { " " } else { line }));
         }
     }
 
     /// Inline text: emphasis, code, links and escapes.
     fn inline(&mut self, text: &str, style: Style) {
-        for span in inline_spans(text, style) {
-            self.rich = std::mem::take(&mut self.rich).span(span);
-        }
+        let spans = inline_spans(text, style);
+        self.add(|mut r| {
+            for span in spans {
+                r = r.span(span);
+            }
+            r
+        });
     }
 }
 
@@ -467,6 +610,21 @@ fn cells(row: &str) -> Vec<&str> {
         out.pop();
     }
     out.into_iter().map(str::trim).collect()
+}
+
+/// A table row's cells, each read inline.
+fn row_of(row: &str) -> Vec<RichText> {
+    cells(row).iter().map(|cell| inline_spans(cell, Style::default()).into_iter().fold(RichText::new(), RichText::span)).collect()
+}
+
+/// A column's alignment from its cell in the line under the header (`:--`, `:-:`, `--:`).
+fn align_of(cell: &str) -> ColumnAlign {
+    match (cell.starts_with(':'), cell.ends_with(':') && cell.len() > 1) {
+        (true, true) => ColumnAlign::Center,
+        (false, true) => ColumnAlign::Right,
+        (true, false) => ColumnAlign::Left,
+        (false, false) => ColumnAlign::Default,
+    }
 }
 
 /// The line under a table's header: `|---|:-:|`.
@@ -1439,5 +1597,58 @@ mod tests {
         assert_eq!(s.iter().filter(|s| s.code).map(|s| s.text.as_str()).collect::<Vec<_>>(), vec!["cmd"], "{s:?}");
         assert!(texts(md).contains("Next"));
         assert!(s.iter().any(|s| s.heading.is_some() && s.text == "After"), "{s:?}");
+    }
+
+    /// Markdown read into blocks: headings with their level, a quote as blocks of its own (its
+    /// text not slanted, as the app draws it), and the rest as text blocks; links checked in all.
+    #[test]
+    fn markdown_is_read_into_headings_quotes_and_text_blocks() {
+        let blocks = markdown_blocks("### Results\n\nText\n> **Update**: `tool` failed\n> [x](javascript:alert)\nAfter", &MarkdownOptions::default());
+        let MarkdownBlock::Heading { level, text } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!((*level, text.plain_text().as_str()), (3, "Results"));
+        assert!(text.spans.iter().all(|s| s.heading == Some(3)));
+        assert!(matches!(&blocks[1], MarkdownBlock::Text(t) if t.plain_text() == "Text"), "{blocks:?}");
+        let MarkdownBlock::Quote(inner) = &blocks[2] else { panic!("{blocks:?}") };
+        let MarkdownBlock::Text(quoted) = &inner[0] else { panic!("{inner:?}") };
+        assert_eq!(quoted.plain_text(), "Update: tool failed x");
+        assert!(quoted.spans.iter().any(|s| s.code && s.text == "tool") && quoted.spans.iter().all(|s| !s.italic));
+        assert!(quoted.spans.iter().all(|s| s.link.is_none()), "a link the options don't allow is text");
+        assert!(matches!(&blocks[3], MarkdownBlock::Text(t) if t.plain_text() == "After"), "{blocks:?}");
+    }
+
+    /// A paragraph's lines are joined (CommonMark), kept on lines of their own, or each a
+    /// paragraph (Web UI), as the options say.
+    #[test]
+    fn a_paragraphs_lines_are_read_as_the_options_say() {
+        let md = "**Linux**: fine\n**Windows**: failed";
+        let with = |line_breaks| MarkdownOptions { line_breaks, ..Default::default() };
+        assert_eq!(markdown_with_options(md, &with(LineBreaks::Joined)).plain_text(), "Linux: fine Windows: failed");
+        assert_eq!(markdown_with_options(md, &with(LineBreaks::Kept)).plain_text(), "Linux: fine\nWindows: failed");
+        assert_eq!(markdown_with_options(md, &with(LineBreaks::Paragraphs)).plain_text(), "Linux: fine\n\nWindows: failed");
+        let blocks = markdown_blocks(md, &with(LineBreaks::Paragraphs));
+        let texts: Vec<String> = blocks.iter().map(|b| match b {
+            MarkdownBlock::Text(t) => t.plain_text(),
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(texts, ["Linux: fine", "Windows: failed"]);
+        assert_eq!(markdown_blocks(md, &with(LineBreaks::Kept)).len(), 1);
+    }
+
+    /// A table is read into a table block: its header's cells, each column's alignment, and its
+    /// rows' cells, each read inline (code, emphasis and escaped pipes kept).
+    #[test]
+    fn a_table_is_read_into_its_header_alignment_and_rows() {
+        let md = "Before\n\n| Part | Is | For `PROJ-123` |\n|:---|:-:|--:|\n| `{key}` | **the key** | PROJ\\|123 |\n| `{summary}` | words |\n\nAfter";
+        let blocks = markdown_blocks(md, &MarkdownOptions::default());
+        let MarkdownBlock::Table { header, align, rows } = &blocks[1] else { panic!("{blocks:?}") };
+        assert_eq!(header.iter().map(RichText::plain_text).collect::<Vec<_>>(), ["Part", "Is", "For PROJ-123"]);
+        assert!(header[2].spans.iter().any(|s| s.code && s.text == "PROJ-123"));
+        assert_eq!(align, &[ColumnAlign::Left, ColumnAlign::Center, ColumnAlign::Right]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].iter().map(RichText::plain_text).collect::<Vec<_>>(), ["{key}", "the key", "PROJ|123"]);
+        assert!(rows[0][0].spans.iter().all(|s| s.code) && rows[0][1].spans.iter().all(|s| s.weight == Some(700)));
+        assert_eq!(rows[1].len(), 2, "a row keeps the cells it has");
+        assert!(matches!(&blocks[2], MarkdownBlock::Text(t) if t.plain_text() == "After"));
+        assert_eq!(texts("| a | b |\n|---|---|\n| 1 | 2 |"), "a \u{2502} b\n1 \u{2502} 2", "as one rich text, a row to a line");
     }
 }

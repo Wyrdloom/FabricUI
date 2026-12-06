@@ -1882,3 +1882,17 @@ fn wrapping_never_leaves_a_row_of_only_a_hidden_control() {
         }
     }
 }
+
+/// Text laid out in the width it was measured at, give or take rounding error, stays on one line.
+#[test]
+fn text_in_a_room_its_own_width_less_rounding_error_stays_on_one_line() {
+    let mut f = own_fonts();
+    let text = "2026-12-03 22:50";
+    let whole = f.layout(text, FontId::DEFAULT, 14.0, None);
+    for less in [0.0, 1e-5, 1e-3] {
+        let g = f.layout(text, FontId::DEFAULT, 14.0, Some(whole.size.x - less));
+        assert_eq!(g.rows.len(), 1, "{less} short of its width");
+    }
+    let g = f.layout(text, FontId::DEFAULT, 14.0, Some(whole.size.x - 1.0));
+    assert_eq!(g.rows.len(), 2, "a point short wraps");
+}
