@@ -1040,6 +1040,19 @@ impl<'a> Ui<'a> {
     pub fn paint_rect(&mut self, r: Rect, color: Color, radius: f32) {
         self.ctx.painter.rect(self.layer, self.clip, r, color, radius);
     }
+
+    /// Runs `f`, then draws what it drew (in the window, not its popups) at `opacity` (0 to 1) and scaled by `scale`
+    /// about the middle of this UI's region: a page fading out or in as it changes, as a web page's `opacity` and
+    /// `transform: scale()` do. Where widgets react to the pointer is left as laid out.
+    pub fn faded<R>(&mut self, opacity: f32, scale: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let mark = self.ctx.painter.background_len();
+        let centre = self.layout.max_rect.center();
+        let out = f(self);
+        if opacity < 1.0 || scale != 1.0 {
+            self.ctx.painter.fade_since(mark, centre, opacity, scale);
+        }
+        out
+    }
     pub fn paint_stroke(&mut self, r: Rect, color: Color, radius: f32, width: f32) {
         self.ctx.painter.rect_stroke(self.layer, self.clip, r, color, radius, width);
     }

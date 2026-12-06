@@ -218,6 +218,24 @@ impl Painter {
         }
     }
 
+    /// How many quads drawing in `layer` holds now (where it goes: see `target`): a mark for
+    /// `fade_target_since`.
+    pub(crate) fn target_len(&mut self, layer: LayerId) -> usize {
+        self.target(layer).quads.len()
+    }
+
+    /// Draws what's been drawn in `layer` since `mark` (where it goes now: see `target`) at
+    /// `opacity` (0 to 1) of its own, as a web page's `opacity`.
+    pub(crate) fn fade_target_since(&mut self, layer: LayerId, mark: usize, opacity: f32) {
+        let opacity = if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) };
+        for q in self.target(layer).quads.iter_mut().skip(mark) {
+            // (The colour pickers' quads carry a hue in their colour and draw opaque)
+            if q.kind != kind::SV_SQUARE && q.kind != kind::HUE_BAR {
+                q.color[3] *= opacity;
+            }
+        }
+    }
+
     pub fn quad(&mut self, layer: LayerId, clip: Rect, texture: TextureId, q: Quad) {
         self.target(layer).push(clip, texture, q);
     }
@@ -519,6 +537,82 @@ impl Painter {
     pub(crate) fn fill_placeholder_quad(&mut self, layer: LayerId, index: Option<usize>, q: Quad) {
         if let Some(i) = index {
             self.target(layer).quads[i] = q;
+        }
+    }
+
+    /// How many quads the background layer holds: a mark for `fade_since`.
+    pub(crate) fn background_len(&self) -> usize {
+        self.layers[0].quads.len()
+    }
+
+    /// What's been drawn in the background layer since `mark`, each quad with its clip rect: drawn
+    /// again later with `redraw`. Only the font texture's quads (text, shapes, patterns): an image's
+    /// texture may be gone by then.
+    pub(crate) fn drawn_since(&self, mark: usize) -> Vec<(Rect, Quad)> {
+        let l = &self.layers[0];
+        let mut out = Vec::new();
+        for c in l.cmds.iter().filter(|c| c.texture == TextureId::FONT && c.quads.end as usize > mark) {
+            let from = (c.quads.start as usize).max(mark);
+            out.extend(l.quads[from..c.quads.end as usize].iter().map(|q| (c.clip, *q)));
+        }
+        out
+    }
+
+    /// Draws what `drawn_since` gave in the background layer again.
+    pub(crate) fn redraw(&mut self, drawn: &[(Rect, Quad)]) {
+        for (clip, q) in drawn {
+            self.layers[0].push(*clip, TextureId::FONT, *q);
+        }
+    }
+
+    /// Forgets what's been drawn in the background layer since `mark`.
+    pub(crate) fn truncate_background(&mut self, mark: usize) {
+        let l = &mut self.layers[0];
+        let m = mark as u32;
+        l.quads.truncate(mark);
+        l.cmds.retain(|c| c.quads.start < m);
+        if let Some(c) = l.cmds.last_mut() {
+            c.quads.end = c.quads.end.min(m);
+        }
+    }
+
+    /// Fades what's been drawn in the background layer since `mark` to `opacity` (0 to 1), and
+    /// scales it by `scale` about `centre`, clip rects included (a page fading in or out as it
+    /// changes, as a web page's `opacity` and `transform: scale()` do).
+    pub(crate) fn fade_since(&mut self, mark: usize, centre: Vec2, opacity: f32, scale: f32) {
+        let l = &mut self.layers[0];
+        if mark >= l.quads.len() {
+            return;
+        }
+        let m = mark as u32;
+        // (A run crossing the mark becomes two, so only the part after it changes)
+        if let Some(i) = l.cmds.iter().position(|c| c.quads.start < m && m < c.quads.end) {
+            let after = DrawCmd { clip: l.cmds[i].clip, texture: l.cmds[i].texture, quads: m..l.cmds[i].quads.end };
+            l.cmds[i].quads.end = m;
+            l.cmds.insert(i + 1, after);
+        }
+        let at = |x: f32, c: f32| c + (x - c) * scale;
+        let point = |r: [f32; 4]| [at(r[0], centre.x), at(r[1], centre.y), at(r[2], centre.x), at(r[3], centre.y)];
+        for c in l.cmds.iter_mut().filter(|c| c.quads.start >= m) {
+            let [x0, y0, x1, y1] = point([c.clip.min.x, c.clip.min.y, c.clip.max.x, c.clip.max.y]);
+            c.clip = Rect::from_min_max(vec2(x0, y0), vec2(x1, y1));
+        }
+        for q in &mut l.quads[mark..] {
+            q.rect = point(q.rect);
+            match q.kind {
+                kind::CORNERS => q.uv = point(q.uv),
+                kind::BOX | kind::DASHED_BOX => q.uv = q.uv.map(|r| r * scale),
+                _ => {}
+            }
+            // (A glyph's radius is how far it's turned, not a size)
+            if q.kind != kind::GLYPH && q.kind != kind::COLOR_GLYPH {
+                q.radius *= scale;
+                q.border *= scale;
+            }
+            // (The colour pickers' quads carry a hue in their colour and draw opaque)
+            if q.kind != kind::SV_SQUARE && q.kind != kind::HUE_BAR {
+                q.color[3] *= opacity.clamp(0.0, 1.0);
+            }
         }
     }
 

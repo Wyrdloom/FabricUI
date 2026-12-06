@@ -21,10 +21,13 @@
 //! - menus: `context_menu`, `menu_bar`, `menu`, `submenu`, `menu_item`, `menu_item_shortcut`,
 //!   `menu_check`, `menu_separator`
 //! - dialogs: `dialog`, `Dialog`, `confirm_dialog`
+//! - animation: `animate_bool` (a value easing between two states on the frames' clock),
+//!   `with_opacity` (what a closure draws, faded)
 //! - messages: `Toasts` (`show_toasts`), `action_row`, `action_note`, `clear_action_note`
 //! - drag and drop: `drag_source`, `drop_target`
 //! - `badge`, `icon`, `icon_button` (`Icon`, from SVG path data or Web UI's icons)
 
+pub mod animate;
 mod badge;
 mod tile_select;
 mod basic;
@@ -56,6 +59,7 @@ pub(crate) use text_select::{TextSelect, begin_frame as text_select_begin_frame,
 pub(crate) use text_edit::is_word;
 #[cfg(all(test, feature = "accesskit"))]
 pub(crate) use text_edit::prev_word;
+mod transition;
 mod tree;
 mod toast;
 mod value;

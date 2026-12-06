@@ -108,6 +108,20 @@ impl GtkInput {
         }
     }
 
+    /// Popup `id` was drawn `(dx, dy)` points from where the frame before drew it (dragged by its
+    /// own header, say) while the pointer stayed: the pointer, and the places waiting, on its
+    /// surface are that much the other way from its top left, as the next frames take them.
+    /// Otherwise each frame drawn before the next motion event moves a dragged popup on by as
+    /// much again, and it chases the pointer about the window.
+    pub fn popup_moved(&mut self, id: Id, dx: f64, dy: f64) {
+        let by = vec2(dx as f32, dy as f32);
+        if let Some((on, local)) = self.input.popup_pointer.filter(|(on, _)| *on == id) {
+            self.touched = true;
+            self.input.popup_pointer = Some((on, local - by));
+        }
+        self.queue.popup_moved(id, by);
+    }
+
     /// The pointer left the widget.
     pub fn pointer_left(&mut self) {
         self.touched = true;

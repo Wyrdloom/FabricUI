@@ -309,13 +309,26 @@ impl Ui<'_> {
         out.unwrap_or_default()
     }
 
+    /// A checkbox's, switch's or radio button's label after its mark (`mark` wide with its gap), wrapped within the
+    /// space left: the label, the whole size, and where the label's top is (its first line centred on the mark's row).
+    fn mark_label(&mut self, text: &str, mark: f32) -> (crate::text::Galley, Vec2, f32) {
+        let theme = self.theme().clone();
+        let h = theme.row_height;
+        let wrap = (self.available_width() - mark).max(theme.text_size * 4.0);
+        let galley = self.layout_text(text, theme.text_size, Some(wrap));
+        let line = self.layout_text("Ag", theme.text_size, None).size.y;
+        let top = ((h - line) * 0.5).max(0.0);
+        let size = vec2(mark + galley.size.x, h.max(top + galley.size.y));
+        (galley, size, top)
+    }
+
     fn check_like(&mut self, value: &mut bool, text: &str, switch: bool) -> Response {
         let theme = self.theme().clone();
         let h = theme.row_height;
-        let galley = self.layout_text(text, theme.text_size, None);
         let box_w = if switch { h * 1.5 } else { h * 0.72 };
         let gap = if text.is_empty() { 0.0 } else { theme.item_spacing.x };
-        let rect = self.allocate(vec2(box_w + gap + galley.size.x, h));
+        let (galley, size, text_y) = self.mark_label(text, box_w + gap);
+        let rect = self.allocate(size);
         let id = self.next_id();
         let mut r = self.interact(rect, id, Sense::CLICK);
         if r.clicked {
@@ -323,7 +336,8 @@ impl Ui<'_> {
             r.changed = true;
         }
         let hover = r.hovered && r.enabled;
-        let cy = rect.center().y;
+        // (Beside the label's first line)
+        let cy = rect.min.y + h * 0.5;
         if switch {
             let track = Rect::from_min_size(vec2(rect.min.x, cy - h * 0.32), vec2(box_w, h * 0.64));
             let on_bg = if r.enabled { theme.accent } else { theme.accent.lerp(Color::BLACK, 0.5) };
@@ -342,7 +356,7 @@ impl Ui<'_> {
             }
         }
         let color = if r.enabled { theme.text } else { theme.weak_text };
-        self.paint_galley(vec2(rect.min.x + box_w + gap, cy - galley.size.y * 0.5), &galley, color);
+        self.paint_galley(vec2(rect.min.x + box_w + gap, rect.min.y + text_y), &galley, color);
         if hover {
             self.set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -364,19 +378,19 @@ impl Ui<'_> {
     pub fn radio(&mut self, selected: bool, text: &str) -> Response {
         let theme = self.theme().clone();
         let h = theme.row_height;
-        let galley = self.layout_text(text, theme.text_size, None);
         let d = h * 0.7;
-        let rect = self.allocate(vec2(d + theme.item_spacing.x + galley.size.x, h));
+        let (galley, size, text_y) = self.mark_label(text, d + theme.item_spacing.x);
+        let rect = self.allocate(size);
         let id = self.next_id();
         let r = self.interact(rect, id, Sense::CLICK);
-        let cy = rect.center().y;
+        let cy = rect.min.y + h * 0.5;
         let c = Rect::from_min_size(vec2(rect.min.x, cy - d * 0.5), vec2(d, d));
         self.paint_rect(c, if r.hovered { theme.field_bg_hovered } else { theme.field_bg }, d * 0.5);
         self.paint_stroke(c, if selected { theme.accent } else { theme.separator }, d * 0.5, 1.0);
         if selected {
             self.paint_rect(c.expand(-d * 0.27), theme.accent, d);
         }
-        self.paint_galley(vec2(c.max.x + theme.item_spacing.x, cy - galley.size.y * 0.5), &galley, theme.text);
+        self.paint_galley(vec2(c.max.x + theme.item_spacing.x, rect.min.y + text_y), &galley, theme.text);
         self.access(&r, Role::RadioButton, text).toggled = Some(selected.into());
         r
     }
@@ -428,6 +442,25 @@ mod tests {
     use crate::testing::Driver;
 
     const LONG: &str = "3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47.md in .taskproxy/pages";
+
+    /// A label longer than the space it has wraps under itself (as a web page's does), never reaching past it.
+    #[test]
+    fn a_checkbox_radio_or_switch_label_wraps_within_its_space() {
+        use crate::access::Role;
+        let text = "Check for app and plugin updates every 6 hours, and the plugins' too";
+        let mut h = crate::Harness::new(move |ui| {
+            let (mut a, mut b) = (false, true);
+            ui.checkbox(&mut a, text);
+            ui.toggle(&mut b, &format!("Switch: {text}"));
+            ui.radio(true, &format!("Radio: {text}"));
+        });
+        h.set_size(vec2(160.0, 600.0)).step();
+        for (role, label) in [(Role::CheckBox, text.to_string()), (Role::Switch, format!("Switch: {text}")), (Role::RadioButton, format!("Radio: {text}"))] {
+            let r = h.get(role, &label).rect;
+            assert!(r.max.x <= 160.0 + 0.5, "{label} reaches {}", r.max.x);
+            assert!(r.height() > crate::Theme::default().row_height, "{label} wraps onto more lines");
+        }
+    }
 
     #[test]
     fn anything_clicked_shows_the_pointing_hand_and_a_text_field_its_caret() {

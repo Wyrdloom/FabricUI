@@ -64,6 +64,9 @@ struct Shown {
     image: Rc<RefCell<Option<cairo::ImageSurface>>>,
     /// Where it's placed in the overlay, and its size, in points.
     at: gdk::Rectangle,
+    /// Its top left in the overlay as the last frame drew it, in points (`at`, unrounded): what the
+    /// UI takes the pointer on it from (`UiInput::popup_pointer`).
+    drawn: Vec2,
 }
 
 /// A popup a frame drew on its own, for its widget (see `sync_popups`).
@@ -510,7 +513,10 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
         open
     });
     let mut order = Vec::with_capacity(drawn.len());
+    // Popups drawn elsewhere than the frame before drew them, and how far
+    let mut moved = Vec::new();
     for d in drawn {
+        let min = vec2(ox as f32, oy as f32) + d.rect.min;
         let at = gdk::Rectangle::new(
             (ox as f32 + d.rect.min.x).round() as i32,
             (oy as f32 + d.rect.min.y).round() as i32,
@@ -526,7 +532,11 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
                 if (s.at.width(), s.at.height()) != (at.width(), at.height()) {
                     s.widget.set_size_request(at.width(), at.height());
                 }
+                if min != s.drawn {
+                    moved.push((s.id, min - s.drawn));
+                }
                 s.at = at;
+                s.drawn = min;
                 i
             }
             None => {
@@ -535,7 +545,7 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
                 widget.set_size_request(at.width(), at.height());
                 layer.put(&widget, at.x(), at.y());
                 widget.show();
-                shown.push(Shown { id: d.id, widget, image, at });
+                shown.push(Shown { id: d.id, widget, image, at, drawn: min });
                 shown.len() - 1
             }
         };
@@ -560,6 +570,17 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
         let above = children.iter().skip_while(|c| *c != layer.upcast_ref::<gtk::Widget>()).skip(1);
         if above.clone().any(|c| c.widget_name() != POPUP_LAYER) {
             overlay.reorder_overlay(layer, -1);
+        }
+    }
+    drop(popups);
+    // The pointer resting on a popup drawn elsewhere is elsewhere on it (see `GtkInput::popup_moved`):
+    // what the UI has now changes at once, since the events still to be handled are taken from
+    // where it's drawn now (`handle_popup`)
+    for (id, by) in moved {
+        let (dx, dy) = (f64::from(by.x), f64::from(by.y));
+        match shared.state.try_borrow_mut() {
+            Ok(mut s) => s.input.popup_moved(id, dx, dy),
+            Err(_) => when_free(area, shared, move |_, shared| shared.state.borrow_mut().input.popup_moved(id, dx, dy)),
         }
     }
 }
@@ -779,8 +800,12 @@ fn handle_pending(area: &gtk::DrawingArea, shared: &Rc<Shared>, item: Pending) {
 /// Turns a GDK pointer event on popup `id`'s own widget, which came at `came`, into the UI's
 /// input at that place on the popup.
 fn handle_popup(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, e: &gdk::Event, came: f64) {
+    // GDK's place is from where GTK has the popup's widget now, which is where the last frame drew
+    // it only once GTK has placed it again: taken from where it's drawn, as the UI takes it
+    let (ex, ey) = drawn_offset(shared, id);
+    let on_drawn = |(x, y): (f64, f64)| (x + ex, y + ey);
     if let Some(e) = e.downcast_ref::<gdk::EventMotion>() {
-        let (x, y) = e.position();
+        let (x, y) = on_drawn(e.position());
         let mut s = shared.state.borrow_mut();
         s.input.pointer_moved_on_popup(id, x, y);
         s.input.set_modifiers(e.state().bits());
@@ -788,13 +813,13 @@ fn handle_popup(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, e: &gdk::E
     } else if let Some(e) = e.downcast_ref::<gdk::EventCrossing>() {
         let mut s = shared.state.borrow_mut();
         if e.event_type() == gdk::EventType::EnterNotify {
-            let (x, y) = e.position();
+            let (x, y) = on_drawn(e.position());
             s.input.pointer_moved_on_popup(id, x, y);
         } else {
             s.input.pointer_left_popup(id);
         }
     } else if let Some(e) = e.downcast_ref::<gdk::EventButton>() {
-        let (x, y) = e.position();
+        let (x, y) = on_drawn(e.position());
         let down = e.event_type() == gdk::EventType::ButtonPress;
         // A press held behind a Tab that took focus away brings it back, as in the area
         if down && !area.has_focus() {
@@ -811,6 +836,17 @@ fn handle_popup(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, e: &gdk::E
         s.input.set_modifiers(e.state().bits());
         s.input.scroll(scroll_of(e));
     }
+}
+
+/// How far popup `id`'s widget is now from where the last frame drew the popup, in the overlay's
+/// points: GTK places a widget moved (`sync_popups`) only when it next lays the window out, and
+/// draws whole points.
+fn drawn_offset(shared: &Shared, id: Id) -> (f64, f64) {
+    let Ok(popups) = shared.popups.try_borrow() else { return (0.0, 0.0) };
+    let Some(p) = popups.as_ref() else { return (0.0, 0.0) };
+    let Some(s) = p.shown.iter().find(|s| s.id == id) else { return (0.0, 0.0) };
+    let Some((x, y)) = s.widget.translate_coordinates(&p.overlay, 0, 0) else { return (0.0, 0.0) };
+    (f64::from(x) - f64::from(s.drawn.x), f64::from(y) - f64::from(s.drawn.y))
 }
 
 /// Which way GDK's scroll event turns the wheel.

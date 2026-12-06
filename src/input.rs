@@ -956,6 +956,26 @@ impl InputQueue {
         self.wheel_at(delta, modifiers, At { pointer: None, popup: Some((id, local)) });
     }
 
+    /// Popup `id` was drawn `by` points from where the frame before drew it (dragged by a part of
+    /// itself, say): the places on its surface waiting here, each from its top left as it was,
+    /// are from where it is now, so the frames that take them see the pointer where it was in the
+    /// window. (Else a popup dragged by its header moves on by as much again each frame.)
+    pub fn popup_moved(&mut self, id: crate::context::Id, by: Vec2) {
+        let shift = |at: &mut Option<At>| {
+            if let Some(At { popup: Some((on, local)), .. }) = at
+                && *on == id
+            {
+                *local = *local - by;
+            }
+        };
+        for b in &mut self.batches {
+            shift(&mut b.click_at);
+            shift(&mut b.wheel_at);
+            shift(&mut b.held_at);
+        }
+        shift(&mut self.last_at);
+    }
+
     fn wheel_at(&mut self, delta: Vec2, modifiers: Modifiers, at: At) {
         let Some(i) = self.batch_for(Kind::Wheel { at }, modifiers, false) else { return };
         self.last_at = Some(at);
@@ -2273,6 +2293,23 @@ mod tests {
         assert!(!seen[0].0, "the key's frame first");
         assert_eq!(seen[1], (true, Vec2::ZERO, Some((menu, vec2(10.0, 30.0)))), "{seen:?}");
         assert!(seen.contains(&(false, vec2(0.0, -40.0), Some((menu, vec2(10.0, 90.0))))), "{seen:?}");
+    }
+
+    /// A popup drawn elsewhere (dragged by its header) while a press on its surface waits: the
+    /// frame taking it sees the pointer where it was in the window, from where the popup is now.
+    #[test]
+    fn a_place_waiting_on_a_popup_drawn_elsewhere_is_from_where_it_is_now() {
+        let panel = crate::context::Id::new("panel");
+        let other = crate::context::Id::new("other");
+        let mut q = InputQueue::new();
+        q.key(Key::Down, Modifiers::NONE);
+        q.button_on_popup(true, true, Modifiers::NONE, panel, vec2(20.0, 10.0), None);
+        q.wheel_on_popup(vec2(0.0, -40.0), Modifiers::NONE, other, vec2(5.0, 5.0));
+        q.popup_moved(panel, vec2(6.0, 4.0));
+        let mut held = UiInput::default();
+        let seen: Vec<_> = (0..4).map(|_| q.take(&mut held).popup_pointer).collect();
+        assert!(seen.contains(&Some((panel, vec2(14.0, 6.0)))), "{seen:?}");
+        assert!(seen.contains(&Some((other, vec2(5.0, 5.0)))), "another popup's stays: {seen:?}");
     }
 
     /// A host giving more frames' events than frames run (a click of each button, or Alt
