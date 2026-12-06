@@ -1,6 +1,6 @@
 [package]
 name = "fabric_ui"
-version = "0.1.65"
+version = "0.1.66"
 # Its tests' font, in the package, is under the SIL Open Font License 1.1 (tests/fonts/OFL-1.1.txt)
 license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
@@ -9,7 +9,7 @@ repository = "https://github.com/Wyrdloom/FabricUI"
 keywords = ["gui", "immediate-mode", "wgpu", "widgets", "ui"]
 categories = ["gui", "rendering"]
 # Task Proxy pages, scripts and tools for working on Fabric UI, not part of the crate
-exclude = [".taskproxy/", "PowerShell/", "tools/"]
+exclude = [".taskproxy/", "PowerShell/", "tools/", "tests/fixtures/"]
 
 [workspace]
 # Fabric UI and the crates it's made of, each in its own folder, as Fabric Engine's are.
@@ -33,7 +33,7 @@ fabric_jpeg = { path = "FabricJpeg", version = "0.1.56" }
 fabric_png = { path = "FabricPng", version = "0.1.57" }
 fabric_shape = { path = "FabricShape", version = "0.1.58" }
 fabric_text = { path = "FabricText", version = "0.1.59" }
-fabric_ui = { path = ".", version = "0.1.65", default-features = false }
+fabric_ui = { path = ".", version = "0.1.66", default-features = false }
 fabric_unicode = { path = "FabricUnicode", version = "0.1.57" }
 fabric_webp = { path = "FabricWebp", version = "0.1.57" }
 

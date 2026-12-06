@@ -34,6 +34,9 @@ renderer.paint(&mut render_pass, target_size_px);
 - Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default (`FabricText/fonts/`,
   SIL Open Font License). Text is shaped (kerning, ligatures, marks), and a character Noto Sans
   lacks comes from another font added with `Fonts::add_font`.
+- `svg::rasterize` draws an SVG picture in its own colours (gradients, opacity, transforms, clips,
+  masks, blur filters, text in Noto Sans), as a browser's `<img>` does; `widgets::Icon` draws an
+  SVG's shapes in one colour.
 - The `winit` feature (on by default) fills `UiInput` from winit window events.
 - Every widget is in an accessibility tree (for screen readers, with the `accesskit` features)
   that `Harness` also finds widgets in, to test a UI headless as a user would use it.

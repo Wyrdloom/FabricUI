@@ -380,7 +380,7 @@ fn signed_area(p: &[Vec2]) -> f32 {
 }
 
 /// `p` turning counterclockwise, so overlapping pieces of a stroke add up rather than cancel.
-fn ccw(mut p: Vec<Vec2>) -> Vec<Vec2> {
+pub(crate) fn ccw(mut p: Vec<Vec2>) -> Vec<Vec2> {
     if signed_area(&p) < 0.0 {
         p.reverse();
     }

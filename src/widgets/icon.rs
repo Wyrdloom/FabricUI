@@ -119,7 +119,7 @@ struct SvgStyle {
 
 /// An SVG colour (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()`, or a common name),
 /// RGBA; None for one it doesn't read (`currentColor`, `url(#gradient)`).
-fn svg_color(v: &str) -> Option<[u8; 4]> {
+pub(crate) fn svg_color(v: &str) -> Option<[u8; 4]> {
     let v = v.trim().to_ascii_lowercase();
     if let Some(hex) = v.strip_prefix('#') {
         let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
@@ -567,7 +567,8 @@ impl Icon {
     /// RGBA, not premultiplied, rows from the top, as `Context::load_image` takes them: each
     /// path's fill, then its stroke, painted over what's below in its SVG colour, or in `tint`
     /// where it has none (a `.webui` icon's paths, `currentColor`). For a picture such as a
-    /// project's logo, where `paint_icon` draws one colour.
+    /// project's logo, where `paint_icon` draws one colour. Only flat colours are painted, without
+    /// transforms: `svg::rasterize` draws an SVG file in full as a browser does.
     pub fn rasterize_rgba(&self, px: u32, tint: crate::Color) -> Vec<u8> {
         let n = px as usize;
         let mut out = vec![0u8; n * n * 4];
@@ -904,7 +905,7 @@ fn svg_tag<'a>(text: &'a str, name: &str) -> Option<(usize, &'a str)> {
 
 /// Where the tag starting at byte `from` of `text` (its `<`, or inside it) ends: its `>`,
 /// passing over any inside a quoted value.
-fn tag_end(text: &str, from: usize) -> Option<usize> {
+pub(crate) fn tag_end(text: &str, from: usize) -> Option<usize> {
     let mut quote = None;
     for (at, c) in text[from..].char_indices() {
         match quote {

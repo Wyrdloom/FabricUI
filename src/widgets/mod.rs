@@ -150,6 +150,7 @@ pub use rich_text::{RichResponse, RichSpan, RichText};
 pub use terminal::{Cell, CellFlags, CursorShape, GridPoint, TermColor, TerminalCursor, TerminalGrid, TerminalInput, TerminalResponse, TerminalTheme, TerminalViewState, is_wide};
 pub use dialog::Dialog;
 pub use icon::{Icon, IconError, Shade};
+pub(crate) use icon::{svg_color, tag_end};
 pub use icon_style::{IconColors, IconFlip, IconLayer, IconShape, IconSpec, IconStyle, ShadeMix, mix};
 pub use toast::{Toast, Toasts};
 pub use pagination::{PER_PAGE_SIZES, Pagination};

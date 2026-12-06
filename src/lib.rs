@@ -26,6 +26,8 @@
 //! - Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default. Text is
 //!   shaped, and characters Noto Sans lacks come from other fonts (see [`Fonts`], and the
 //!   features for right-to-left text, Arabic, colour emoji and the system's fonts).
+//! - [`svg::rasterize`] draws an SVG picture in its own colours; `widgets::Icon` draws one in a
+//!   single colour.
 
 pub mod access;
 mod context;
@@ -39,6 +41,7 @@ mod paint;
 mod path;
 mod render;
 pub mod remote;
+pub mod svg;
 #[cfg(test)]
 mod testing;
 mod text;
