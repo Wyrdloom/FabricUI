@@ -30,9 +30,17 @@ pub mod convert;
 mod input;
 #[cfg(target_os = "linux")]
 mod area;
+#[cfg(target_os = "linux")]
+mod gpu;
+#[cfg(target_os = "linux")]
+mod present;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 #[cfg(target_os = "linux")]
 pub use area::FabricArea;
+#[cfg(target_os = "linux")]
+pub use gpu::Gpu;
 pub use input::{GtkInput, KeyMark};
 #[cfg(target_os = "linux")]
 pub use gtk;

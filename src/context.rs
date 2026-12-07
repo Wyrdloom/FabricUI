@@ -395,6 +395,12 @@ impl Default for Context {
     }
 }
 
+/// Whether `p` is on one of `rects` (popups) where it takes the pointer: all of it, or only the
+/// parts `hits` names for it.
+pub(crate) fn on_popup_in(rects: &[(Id, Rect)], hits: &HashMap<Id, Vec<Rect>>, p: Vec2) -> bool {
+    rects.iter().any(|(id, r)| r.contains(p) && hits.get(id).is_none_or(|parts| parts.iter().any(|h| h.contains(p))))
+}
+
 impl Context {
     pub fn new() -> Context {
         Context {
@@ -489,6 +495,15 @@ impl Context {
         if self.memory.in_frame { &self.memory.popup_rects_prev } else { &self.memory.popup_rects }
     }
 
+    /// Whether `p` is on a popup drawn in the last frame ended where it takes the pointer: a
+    /// popup taking it only over some parts of it (`Ui::floating_parts`, the toasts) doesn't
+    /// count between them (2026-12-07: a press on a page under the Help bubble's area was taken
+    /// as one on a popup, so the floating Tools drawer never closed on it).
+    pub fn on_popup(&self, p: Vec2) -> bool {
+        let hits = if self.memory.in_frame { &self.memory.popup_hits_prev } else { &self.memory.popup_hits };
+        on_popup_in(self.popup_rects(), hits, p)
+    }
+
     /// Whether a widget in popup `area` (None: under every popup) is kept from the pointer at
     /// `p` by a popup over it (drawn later last frame), or because the pointer is on another
     /// popup's own surface.
@@ -505,8 +520,7 @@ impl Context {
                 None => return false,
             },
         };
-        let hits = &self.memory.popup_hits_prev;
-        rects[from..].iter().any(|(id, r)| r.contains(p) && hits.get(id).is_none_or(|parts| parts.iter().any(|h| h.contains(p))))
+        on_popup_in(&rects[from..], &self.memory.popup_hits_prev, p)
     }
 
     /// The whole window as far as it's known: every root UI begun this frame and last (a modal
@@ -741,9 +755,12 @@ impl Context {
         if let Some(wait) = self.fonts.retry_wait() {
             self.request_repaint_after(wait);
         }
-        // A tooltip may be waiting to show (never, with tooltips turned off)
-        if self.memory.hovered.is_some() && self.theme.tooltip_delay.is_finite() {
-            self.output.needs_repaint = true;
+        // A tooltip may be waiting to show (never, with tooltips turned off): a frame then, not
+        // every frame meanwhile (2026-12-07: the pointer resting on any widget drew frames
+        // without end)
+        let waited = input.time - self.memory.hovered_since;
+        if self.memory.hovered.is_some() && self.theme.tooltip_delay.is_finite() && waited < self.theme.tooltip_delay {
+            self.request_repaint_after(self.theme.tooltip_delay - waited);
         }
         // The focused widget's ring, over what it drew (before Tab moves focus on: the widget
         // focused next draws its ring next frame)
@@ -788,6 +805,8 @@ impl Context {
         self.output.wants_keyboard |= self.memory.focus.is_some();
         self.output.wants_pointer |= self.memory.active.is_some();
         self.prev_pointer = input.pointer;
+        // Popups coming move on, and those gone this frame are drawn going (taking nothing)
+        crate::widgets::motion_end_frame(self);
         // Popups behind the open modal dialog (outside it, and not opened from what's in it) are
         // drawn under it, wherever they were drawn in the frame, and hit under it
         let (m, modal) = (&self.memory, self.memory.modal_scope);
@@ -1158,7 +1177,8 @@ mod tests {
         assert!(!away.needs_repaint);
         d.hover(r.rect.center(), |ui| ui.button("Save"));
         let (_, over) = d.frame(Default::default(), |ui| ui.button("Save"));
-        assert!(over.needs_repaint, "a tooltip may be waiting");
+        // (A frame once a tooltip may show, not every frame until then)
+        assert!(!over.needs_repaint && over.repaint_after.is_some_and(|w| w > 0.0 && w <= d.ctx.theme.tooltip_delay), "a tooltip may be waiting");
         assert_eq!(over.cursor, CursorIcon::PointingHand, "a button shows it can be clicked");
         assert!(!over.quads.is_empty() && !over.cmds.is_empty());
     }
@@ -1724,7 +1744,8 @@ mod tests {
             },
             true,
         );
-        h.steps(2);
+        // (Once it has grown in)
+        h.steps((crate::widgets::animate::ENTER * 60.0) as usize + 2);
         assert!(!h.step().needs_repaint, "idle");
         assert!(h.run(UiInput { events: vec![InputEvent::Key(Key::A)], ..Default::default() }).needs_repaint);
     }

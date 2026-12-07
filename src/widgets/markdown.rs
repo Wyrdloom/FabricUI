@@ -9,13 +9,18 @@
 //! - **Inline:** `**bold**` and `__bold__`, `*italic*` and `_italic_`, `~~struck~~`, `` `code` ``,
 //!   `[links](url)` and `<https://autolinks>`, images as their alt text, and `\` escapes.
 //!
-//! HTML is shown as the text it is. What isn't read is shown as written, so nothing is lost.
+//! - **HTML:** comments (`<!-- ... -->`) are left out, and tags show only the text between them
+//!   (`<br>` a line break, `<img>` its `alt` text), as GitHub draws them: never as the tags.
+//! - **Front matter** (`---` lines round `key: value`s at a file's start), when
+//!   `MarkdownOptions::front_matter` says so, is a block of its own, not text.
+//!
+//! What else isn't read is shown as written, so nothing is lost.
 //! Links are clickable only as `MarkdownLinks` allows (web and mail links, by default): others
 //! are shown as their text.
 //!
 //! `markdown_with_options` reads a paragraph's lines as `LineBreaks` says (joined, kept, or each
-//! a paragraph), and `markdown_blocks` reads it into blocks (headings, text, quotes) for an app
-//! that draws each block itself.
+//! a paragraph), and `markdown_blocks` reads it into blocks (headings, paragraphs, quotes, code,
+//! lists, tables, rules), which `Ui::markdown_view` draws as GitHub's rendered markdown reads.
 
 use super::rich_text::{RichSpan, RichText};
 
@@ -171,31 +176,70 @@ pub enum LineBreaks {
     Paragraphs,
 }
 
-/// How markdown is read: which links are clickable, and how a paragraph's lines are read.
+/// How markdown is read: which links are clickable, how a paragraph's lines are read, and
+/// whether a file's front matter (`---` lines round `key: value`s, at its very start) is read as
+/// such, as GitHub reads a file's, rather than as a rule and a heading.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MarkdownOptions<'a> {
     pub links: MarkdownLinks<'a>,
     pub line_breaks: LineBreaks,
+    pub front_matter: bool,
 }
 
 /// `text` as markdown, read into rich text as `options` say.
 pub fn markdown_with_options(text: &str, options: &MarkdownOptions) -> RichText {
-    flatten(markdown_blocks(text, options))
+    flatten(markdown_blocks(text, options), 0)
 }
 
-/// A block of markdown read by `markdown_blocks`, for an app that draws each block itself: quotes
-/// beside a bar, its own space between paragraphs, headings in a style of its own.
+/// A block of markdown read by `markdown_blocks`, for drawing each block as it is
+/// (`Ui::markdown_view`): quotes beside a bar, code in a box, lists with their markers beside
+/// their items, its own space between blocks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MarkdownBlock {
     /// A heading of `level` (1 to 6), its spans marked as that heading.
     Heading { level: u32, text: RichText },
-    /// A paragraph, a list, a code block or a rule.
+    /// A paragraph.
     Text(RichText),
     /// A quote, read as blocks of its own.
     Quote(Vec<MarkdownBlock>),
     /// A table (GitHub's): its header's cells, each column's alignment, and its rows' cells (as
     /// many as each row has, which may be more or fewer than the header's).
     Table { header: Vec<RichText>, align: Vec<ColumnAlign>, rows: Vec<Vec<RichText>> },
+    /// A code block, fenced or indented: the language its fence names (its info string's first
+    /// word, as written; "" for none), and its lines.
+    Code { language: String, code: String },
+    /// A list: numbered from `start`, or bulleted when None; `tight` when no blank line parts
+    /// its items or their blocks (drawn closer together); and its items.
+    List { start: Option<u64>, tight: bool, items: Vec<ListItem> },
+    /// A rule across (`---`).
+    Rule,
+    /// A file's front matter (`MarkdownOptions::front_matter`): its `key: value` lines, each
+    /// value without its quotes.
+    FrontMatter(Vec<(String, String)>),
+}
+
+/// A list's item: whether it's a task and done (`- [x]`), and what it holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListItem {
+    pub task: Option<bool>,
+    pub blocks: Vec<MarkdownBlock>,
+}
+
+impl MarkdownBlock {
+    /// Its text, as read aloud: a heading's or paragraph's, a quote's, a table's cells, a code
+    /// block's lines, a list's items (a front matter's lines; a rule has none).
+    pub fn plain_text(&self) -> String {
+        let all = |blocks: &[MarkdownBlock]| blocks.iter().map(MarkdownBlock::plain_text).collect::<Vec<_>>().join("\n");
+        match self {
+            MarkdownBlock::Heading { text, .. } | MarkdownBlock::Text(text) => text.plain_text(),
+            MarkdownBlock::Quote(inner) => all(inner),
+            MarkdownBlock::Table { header, rows, .. } => std::iter::once(header).chain(rows).map(|row| row.iter().map(RichText::plain_text).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n"),
+            MarkdownBlock::Code { code, .. } => code.clone(),
+            MarkdownBlock::List { items, .. } => items.iter().map(|item| all(&item.blocks)).collect::<Vec<_>>().join("\n"),
+            MarkdownBlock::Rule => String::new(),
+            MarkdownBlock::FrontMatter(fields) => fields.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"),
+        }
+    }
 }
 
 /// How a table's column is aligned, from the line under its header.
@@ -212,45 +256,90 @@ pub enum ColumnAlign {
 /// `text` as markdown, read into blocks as `options` say (`markdown_with_options` is them as one
 /// rich text, quotes slanted).
 pub fn markdown_blocks(text: &str, options: &MarkdownOptions) -> Vec<MarkdownBlock> {
-    let mut blocks = read_at(text, 0, options.line_breaks);
+    let (fields, body) = match options.front_matter.then(|| front_matter(text)).flatten() {
+        Some((fields, body)) => (Some(fields), body),
+        None => (None, text),
+    };
+    let mut blocks = read_at(body, 0, options.line_breaks);
+    if let Some(fields) = fields {
+        blocks.insert(0, MarkdownBlock::FrontMatter(fields));
+    }
     resolve_links(&mut blocks, &options.links);
     blocks
 }
 
+/// Front matter at the very start of `text`: a `---` line, `key: value` lines, and a `---` (or
+/// `...`) line; its fields (values without their quotes) and what follows it. None when it has
+/// none, or it never closes.
+fn front_matter(text: &str) -> Option<(Vec<(String, String)>, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.split_inclusive('\n');
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut at = text.find('\n')? + 1;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        at += line.len();
+        let t = line.trim_end();
+        if t == "---" || t == "..." {
+            return Some((fields, &text[at..]));
+        }
+        if let Some((key, value)) = t.split_once(':').filter(|(k, _)| !k.trim().is_empty() && !k.starts_with([' ', '\t'])) {
+            let value = value.trim();
+            let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(value);
+            fields.push((key.trim().to_string(), value.replace("\\\"", "\"")));
+        } else if let Some((_, last)) = fields.last_mut().filter(|_| line.starts_with([' ', '\t'])) {
+            // (A value run on, or a list's items under its key)
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(t.trim().trim_start_matches("- "));
+        }
+    }
+    None
+}
+
 fn resolve_links(blocks: &mut [MarkdownBlock], links: &MarkdownLinks) {
+    let resolve = |rich: &mut RichText| {
+        for span in &mut rich.spans {
+            span.link = span.link.take().and_then(|url| links.resolve(&url));
+        }
+    };
     for block in blocks {
         match block {
-            MarkdownBlock::Heading { text, .. } | MarkdownBlock::Text(text) => {
-                for span in &mut text.spans {
-                    span.link = span.link.take().and_then(|url| links.resolve(&url));
-                }
-            }
+            MarkdownBlock::Heading { text, .. } | MarkdownBlock::Text(text) => resolve(text),
             MarkdownBlock::Quote(inner) => resolve_links(inner, links),
-            MarkdownBlock::Table { header, rows, .. } => {
-                for cell in header.iter_mut().chain(rows.iter_mut().flatten()) {
-                    for span in &mut cell.spans {
-                        span.link = span.link.take().and_then(|url| links.resolve(&url));
-                    }
+            MarkdownBlock::Table { header, rows, .. } => header.iter_mut().chain(rows.iter_mut().flatten()).for_each(resolve),
+            MarkdownBlock::List { items, .. } => {
+                for item in items {
+                    resolve_links(&mut item.blocks, links);
                 }
             }
+            MarkdownBlock::Code { .. } | MarkdownBlock::Rule | MarkdownBlock::FrontMatter(_) => {}
         }
     }
 }
 
-/// Blocks as one rich text: a blank line between blocks, a heading on a line of its own, and a
-/// quote's text slanted.
-fn flatten(blocks: Vec<MarkdownBlock>) -> RichText {
+/// Blocks as one rich text, `depth` lists deep: a blank line between blocks (a line between
+/// lists side by side), a heading on a line of its own, a quote's text slanted, a code block's
+/// lines as code, a list's items each on a line with its marker, indented two spaces a level.
+fn flatten(blocks: Vec<MarkdownBlock>, depth: usize) -> RichText {
     let mut rich = RichText::new();
     let mut started = false;
+    let mut after_list = false;
     for block in blocks {
+        let list = matches!(block, MarkdownBlock::List { .. });
         if started {
-            rich = rich.paragraph();
+            rich = if list && after_list { rich.newline() } else { rich.paragraph() };
         }
+        after_list = list;
         match block {
             MarkdownBlock::Heading { level, text } => {
                 rich = rich.heading_spans(text.spans, level);
                 // (heading_spans puts what follows on its next line)
                 started = false;
+                after_list = false;
             }
             MarkdownBlock::Text(text) => {
                 for span in text.spans {
@@ -259,7 +348,7 @@ fn flatten(blocks: Vec<MarkdownBlock>) -> RichText {
                 started = true;
             }
             MarkdownBlock::Quote(inner) => {
-                for mut span in flatten(inner).spans {
+                for mut span in flatten(inner, depth).spans {
                     span.italic |= !span.code;
                     rich = rich.span(span);
                 }
@@ -282,39 +371,69 @@ fn flatten(blocks: Vec<MarkdownBlock>) -> RichText {
                 }
                 started = true;
             }
+            MarkdownBlock::Code { code, .. } => {
+                for (k, line) in code.split('\n').enumerate() {
+                    if k > 0 {
+                        rich = rich.newline();
+                    }
+                    rich = rich.code(if line.is_empty() { " " } else { line });
+                }
+                started = true;
+            }
+            MarkdownBlock::List { start, items, .. } => {
+                for (k, item) in items.into_iter().enumerate() {
+                    if k > 0 {
+                        rich = rich.newline();
+                    }
+                    let marker = match (item.task, start) {
+                        (Some(true), _) => "\u{2611}".to_string(),
+                        (Some(false), _) => "\u{2610}".to_string(),
+                        (None, Some(n)) => format!("{}.", n.saturating_add(k as u64)),
+                        (None, None) => "\u{2022}".to_string(),
+                    };
+                    rich = rich.text(format!("{}{marker} ", "  ".repeat(depth)));
+                    // (Its first paragraph beside the marker, and what follows on lines of their own)
+                    for (b, inner) in item.blocks.into_iter().enumerate() {
+                        let nested = matches!(inner, MarkdownBlock::List { .. });
+                        if b > 0 {
+                            rich = rich.newline();
+                            if !nested {
+                                rich = rich.text("  ".repeat(depth + 1));
+                            }
+                        }
+                        for span in flatten(vec![inner], depth + 1).spans {
+                            rich = rich.span(span);
+                        }
+                    }
+                }
+                started = true;
+            }
+            MarkdownBlock::Rule => {
+                rich = rich.text("\u{2500}".repeat(24));
+                started = true;
+            }
+            MarkdownBlock::FrontMatter(_) => {}
         }
     }
     rich
 }
 
-/// How deep quotes in quotes are read as blocks: deeper, a quote's lines are its text.
+/// How deep quotes and list items in each other are read as blocks: deeper, what they hold is
+/// its text.
 const MOST_QUOTED: usize = 32;
 
-/// `text` read into blocks, `depth` quotes deep.
+/// `text` read into blocks, `depth` quotes or list items deep.
 fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
-    let mut out = Blocks { blocks: Vec::new(), in_list: false, breaks };
+    let mut out = Blocks { blocks: Vec::new(), breaks };
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     let mut paragraph: Vec<&str> = Vec::new();
-    // The columns list items' text starts at: what's indented that far is the item's, so a
-    // fence or code under it is read from there (2026-12-03: a fence under an item was code)
-    // (Of each list item open, the innermost last: a line less indented than one's text ends
-    // it, and its parent's holds again, 2026-12-03: only the innermost was kept, so a fence
-    // under the parent after a nested item was read from no item, and swallowed the rest)
-    let mut items: Vec<usize> = Vec::new();
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
         // (In columns, a tab to the next multiple of four, as CommonMark counts: 2026-12-03, a
         // tab-indented line counted one and was a paragraph)
-        let mut indent = columns(line);
-        if !trimmed.is_empty() {
-            while items.last().is_some_and(|&t| indent < t) {
-                items.pop();
-            }
-        }
-        let base = items.last().copied().filter(|&t| t <= indent).unwrap_or(0);
-        indent -= base;
+        let indent = columns(line);
         // A paragraph's line underlined: a heading
         if !paragraph.is_empty() && !trimmed.is_empty() && indent < 4 {
             let t = trimmed.trim_end();
@@ -334,32 +453,61 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
         }
         if let Some((mark, len)) = fence_of(trimmed).filter(|_| indent < 4) {
             out.paragraph(&mut paragraph);
+            let language = trimmed[len * mark.len_utf8()..].split_whitespace().next().unwrap_or_default().to_string();
             let mut code = Vec::new();
             i += 1;
-            // (Ended too by a line under a list item that's no longer the item's, which the item
-            // ends with: 2026-12-03, a fence never closed took the next item and all after it)
-            let outside = |l: &str| base > 0 && !l.trim().is_empty() && columns(l) < base;
-            while i < lines.len() && !closes(&strip_columns(lines[i], base), mark, len) && !outside(lines[i]) {
-                code.push(strip_columns(lines[i], base + indent));
+            while i < lines.len() && !closes(lines[i], mark, len) {
+                code.push(strip_columns(lines[i], indent));
                 i += 1;
             }
-            out.code_block(&code.iter().map(String::as_str).collect::<Vec<_>>());
-            if i < lines.len() && !outside(lines[i]) {
-                i += 1;
-            }
+            out.code_block(language, &code);
+            i += 1;
             continue;
         }
-        // (A list item indented under another is the list's, not code)
-        if indent >= 4 && paragraph.is_empty() && !(out.in_list && list_item(trimmed).is_some()) {
+        if indent >= 4 && paragraph.is_empty() {
             let mut code = Vec::new();
-            while i < lines.len() && (lines[i].trim().is_empty() || columns(lines[i]) >= base + 4) {
-                code.push(strip_columns(lines[i], base + 4));
+            while i < lines.len() && (lines[i].trim().is_empty() || columns(lines[i]) >= 4) {
+                code.push(strip_columns(lines[i], 4));
                 i += 1;
             }
             while code.last().is_some_and(|l| l.trim().is_empty()) {
                 code.pop();
             }
-            out.code_block(&code.iter().map(String::as_str).collect::<Vec<_>>());
+            out.code_block(String::new(), &code);
+            continue;
+        }
+        // HTML: a comment is left out, whatever lines it takes (`<!-- segment -->`), and a block of
+        // tags shows only the text between them (an app's own elements, `<app-files>`, show
+        // nothing), never as the tags written (2026-12-07: they were shown as written)
+        if let Some(comment) = trimmed.strip_prefix("<!--") {
+            out.paragraph(&mut paragraph);
+            let mut rest = comment;
+            loop {
+                if let Some(end) = rest.find("-->") {
+                    let after = rest[end + 3..].trim();
+                    i += 1;
+                    if !after.is_empty() {
+                        paragraph.push(after);
+                    }
+                    break;
+                }
+                i += 1;
+                match lines.get(i) {
+                    Some(next) => rest = next,
+                    None => break,
+                }
+            }
+            continue;
+        }
+        if html_block_start(trimmed) {
+            out.paragraph(&mut paragraph);
+            let mut html = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                html.push(lines[i].trim());
+                i += 1;
+            }
+            // (Its lines joined whatever `breaks` says: a tag may take several)
+            out.html(&html.join(" "));
             continue;
         }
         if let Some(level) = heading_level(trimmed) {
@@ -375,8 +523,7 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
         }
         if is_rule(trimmed) {
             out.paragraph(&mut paragraph);
-            out.block();
-            out.add(|r| r.text("\u{2500}".repeat(24)));
+            out.blocks.push(MarkdownBlock::Rule);
             i += 1;
             continue;
         }
@@ -393,27 +540,13 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
             // example's link became one). Only so deep in other quotes
             let inner = if depth < MOST_QUOTED { read_at(&quoted.join("\n"), depth + 1, breaks) } else { vec![MarkdownBlock::Text(RichText::new().text(quoted.join("\n")))] };
             out.blocks.push(MarkdownBlock::Quote(inner));
-            out.in_list = false;
             continue;
         }
-        if let Some((marker, rest)) = list_item(trimmed) {
+        if list_item(trimmed).is_some() {
             out.paragraph(&mut paragraph);
-            out.list_line();
-            let depth = (base + indent) / 2;
-            // (Its text starts after the marker and its space)
-            items.push(base + indent + (trimmed.len() - rest.len()));
-            out.add(|r| r.text("  ".repeat(depth)));
-            let (marker, rest) = match task_of(rest) {
-                Some((done, rest)) => (if done { "\u{2611}".to_string() } else { "\u{2610}".to_string() }, rest),
-                None => (marker, rest),
-            };
-            out.add(|r| r.text(format!("{marker} ")));
-            out.inline(rest, Style::default());
-            i += 1;
+            i = out.list(&lines, i, depth);
             continue;
         }
-        // A table: a header row of `|` cells, the line under it, then its rows (a line starting
-        // with `|` without the line under it is text)
         // A table: a header row, the rule under it with as many cells, and rows, their outer
         // pipes optional as GitHub reads them (2026-12-03: one without them was a paragraph)
         // (Straight after a paragraph's line too, as GitHub reads it, 2026-12-03)
@@ -430,7 +563,6 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
                 i += 1;
             }
             out.blocks.push(MarkdownBlock::Table { header, align, rows });
-            out.in_list = false;
             continue;
         }
         paragraph.push(trimmed.trim_end());
@@ -440,46 +572,17 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
     out.blocks
 }
 
-/// The blocks being read, whether the last was a list item or table row (so the next of those
-/// goes on its next line), and how a paragraph's lines are read.
+/// The blocks being read, and how a paragraph's lines are read.
 struct Blocks {
     blocks: Vec<MarkdownBlock>,
-    in_list: bool,
     breaks: LineBreaks,
 }
 
 impl Blocks {
-    /// Starts a text block.
-    fn block(&mut self) {
-        self.blocks.push(MarkdownBlock::Text(RichText::new()));
-        self.in_list = false;
-    }
-
-    /// Adds to the text block last started.
-    fn add(&mut self, f: impl FnOnce(RichText) -> RichText) {
-        if !matches!(self.blocks.last(), Some(MarkdownBlock::Text(_))) {
-            self.block();
-        }
-        if let Some(MarkdownBlock::Text(rich)) = self.blocks.last_mut() {
-            *rich = f(std::mem::take(rich));
-        }
-    }
-
-    /// Starts a list item: on the next line after another, otherwise as a block.
-    fn list_line(&mut self) {
-        if self.in_list {
-            self.add(RichText::newline);
-        } else {
-            self.block();
-        }
-        self.in_list = true;
-    }
-
     fn heading(&mut self, title: &str, level: u32) {
         // (Its inline marks kept: links, code and emphasis, 2026-12-03: it was its plain text)
         let text = RichText::new().heading_spans(inline_spans(title, Style::default()), level);
         self.blocks.push(MarkdownBlock::Heading { level: level.max(1), text });
-        self.in_list = false;
     }
 
     /// A paragraph of `lines`, read as `breaks` says.
@@ -488,52 +591,150 @@ impl Blocks {
             return;
         }
         match self.breaks {
-            LineBreaks::Joined => {
-                let text = lines.join(" ");
-                self.block();
-                self.inline(&text, Style::default());
-            }
+            LineBreaks::Joined => self.text(&lines.join(" ")),
             LineBreaks::Kept => {
-                self.block();
+                let mut rich = RichText::new();
                 for (k, line) in lines.iter().enumerate() {
                     if k > 0 {
-                        self.add(RichText::newline);
+                        rich = rich.newline();
                     }
-                    self.inline(line, Style::default());
+                    rich = inline_spans(line, Style::default()).into_iter().fold(rich, RichText::span);
                 }
+                self.push_text(rich);
             }
             LineBreaks::Paragraphs => {
                 for line in lines.iter() {
-                    self.block();
-                    self.inline(line, Style::default());
+                    self.text(line);
                 }
             }
         }
         lines.clear();
     }
 
-    fn code_block(&mut self, lines: &[&str]) {
-        self.block();
-        for (k, line) in lines.iter().enumerate() {
-            if k > 0 {
-                self.add(RichText::newline);
-            }
-            self.add(|r| r.code(if line.is_empty() { " " } else { line }));
+    /// A paragraph of `text`, read inline.
+    fn text(&mut self, text: &str) {
+        let rich = inline_spans(text, Style::default()).into_iter().fold(RichText::new(), RichText::span);
+        self.push_text(rich);
+    }
+
+    /// A paragraph, unless it shows nothing (tags alone).
+    fn push_text(&mut self, mut rich: RichText) {
+        // (Spaces round it, as a tag's line leaves, aren't shown)
+        if let Some(first) = rich.spans.first_mut().filter(|s| !s.code) {
+            first.text = first.text.trim_start().to_string();
+        }
+        if let Some(last) = rich.spans.last_mut().filter(|s| !s.code) {
+            last.text = last.text.trim_end().to_string();
+        }
+        rich.spans.retain(|s| !s.text.is_empty());
+        if rich.spans.iter().any(|s| s.code || !s.text.trim().is_empty()) {
+            self.blocks.push(MarkdownBlock::Text(rich));
         }
     }
 
-    /// Inline text: emphasis, code, links and escapes.
-    fn inline(&mut self, text: &str, style: Style) {
-        let spans = inline_spans(text, style);
-        self.add(|mut r| {
-            for span in spans {
-                r = r.span(span);
+    /// A block of HTML: the text between its tags, as one paragraph (none when it has none).
+    fn html(&mut self, html: &str) {
+        self.text(html);
+    }
+
+    fn code_block(&mut self, language: String, lines: &[String]) {
+        self.blocks.push(MarkdownBlock::Code { language, code: lines.join("\n") });
+    }
+
+    /// The list whose first item is `lines[from]`: its items, each what's indented past its
+    /// marker under it (and a paragraph's lines that run on lazily), read as blocks of their own
+    /// (so a list in it is a list, and a fence code), and the items after it of the same kind
+    /// (numbered or not). Where it ends.
+    fn list(&mut self, lines: &[&str], from: usize, depth: usize) -> usize {
+        let first = lines[from].trim_start();
+        let numbered = |line: &str| line.starts_with(|c: char| c.is_ascii_digit());
+        let ordered = numbered(first);
+        let start = ordered.then(|| first.bytes().take_while(u8::is_ascii_digit).fold(0u64, |n, d| n.saturating_mul(10).saturating_add(u64::from(d - b'0'))));
+        let mut items = Vec::new();
+        let mut tight = true;
+        let mut i = from;
+        loop {
+            let line = lines[i];
+            let trimmed = line.trim_start();
+            let Some((_, rest)) = list_item(trimmed) else { break };
+            // (Its text starts after the marker and up to four spaces; more, and it's one space
+            // then indented code)
+            let spaces = columns(rest);
+            let rest_cols = if rest.trim().is_empty() || spaces >= 4 { 0 } else { spaces };
+            let content = columns(line) + (trimmed.len() - rest.len()) + rest_cols;
+            let (task, rest) = match task_of(rest.trim_start()) {
+                Some((done, rest)) => (Some(done), rest),
+                None => (None, rest.trim_start()),
+            };
+            let mut held: Vec<String> = vec![rest.to_string()];
+            let mut fence: Option<(char, usize)> = fence_of(rest.trim_start());
+            let mut blanks = 0;
+            i += 1;
+            while i < lines.len() {
+                let l = lines[i];
+                if l.trim().is_empty() {
+                    blanks += 1;
+                    i += 1;
+                    continue;
+                }
+                let inside = columns(l) >= content;
+                // (A paragraph's line run on, less indented: still the item's, unless it starts
+                // a block, or a fence in the item is open, 2026-12-03: one left open ends with
+                // the item)
+                let lazy = !inside && blanks == 0 && fence.is_none() && !starts_block(l.trim_start()) && !html_block_start(l.trim_start()) && held.last().is_some_and(|h| !h.trim().is_empty());
+                if !inside && !lazy {
+                    break;
+                }
+                // (Blank lines between its blocks, not in its code, make the list loose)
+                if blanks > 0 && fence.is_none() {
+                    tight = false;
+                }
+                held.extend(std::iter::repeat_n(String::new(), blanks));
+                blanks = 0;
+                let stripped = if inside { strip_columns(l, content) } else { l.trim_start().to_string() };
+                let t = stripped.trim_start();
+                match fence {
+                    Some((mark, len)) if closes(&stripped, mark, len) => fence = None,
+                    None => fence = fence_of(t).filter(|_| columns(&stripped) < 4),
+                    _ => {}
+                }
+                held.push(stripped);
+                i += 1;
             }
-            r
-        });
+            let text = held.join("\n");
+            let blocks = if depth < MOST_QUOTED { read_at(&text, depth + 1, self.breaks) } else { vec![MarkdownBlock::Text(RichText::new().text(text))] };
+            items.push(ListItem { task, blocks });
+            // The next item of the same kind, after blank lines, goes on the list
+            let next = lines.get(i).map(|l| l.trim_start());
+            if i < lines.len() && columns(lines[i]) < 4 && next.is_some_and(|n| list_item(n).is_some() && numbered(n) == ordered) {
+                if blanks > 0 {
+                    tight = false;
+                }
+                continue;
+            }
+            break;
+        }
+        self.blocks.push(MarkdownBlock::List { start, tight, items });
+        i
     }
 }
 
+/// Whether `line` starts a block of HTML: a tag opening or closing (`<div`, `</p>`, `<br/>`),
+/// its name followed by a space, `>`, `/>` or the line's end.
+fn html_block_start(line: &str) -> bool {
+    tag_name(line).is_some_and(|(_, after)| after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == '>') || after.starts_with("/>"))
+}
+
+/// The name of the tag `text` starts with (`<div ...` or `</div>`), and what follows the name.
+fn tag_name(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('<')?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let n = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-').count();
+    Some((&rest[..n], &rest[n..]))
+}
 /// A fence opening a code block: its mark and how many of it.
 fn fence_of(line: &str) -> Option<(char, usize)> {
     let mark = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
@@ -713,6 +914,37 @@ fn window_end(text: &str, from: usize) -> usize {
 /// The marks emphasis opens and closes with, the longest first.
 const MARKS: [&str; 5] = ["**", "__", "~~", "*", "_"];
 
+/// What an HTML tag in text shows: nothing, a line break (`<br>`), or an image's `alt` text.
+#[derive(Clone, Debug)]
+enum Tag {
+    Hidden,
+    Break,
+    Image(String),
+}
+
+/// The value of attribute `name` in the tag `tag` (`alt="Logo"`, in either quotes).
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(name) {
+        let at = from + found;
+        from = at + name.len();
+        let before_ok = lower[..at].ends_with(|c: char| c.is_whitespace());
+        let rest = lower[from..].trim_start();
+        if !before_ok || !rest.starts_with('=') {
+            continue;
+        }
+        let value = tag[tag.len() - rest.len() + 1..].trim_start();
+        let quote = value.chars().next()?;
+        return if quote == '"' || quote == '\'' {
+            value[1..].find(quote).map(|end| value[1..1 + end].to_string())
+        } else {
+            Some(value.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or_default().to_string())
+        };
+    }
+    None
+}
+
 /// A run of inline text read once (2026-12-03: an opener that never closed looked through the
 /// next `MOST_INLINE` bytes for its closer, so a line of them took seconds a megabyte; and an
 /// emphasis closer inside a code span or a link was taken, breaking them up): which backtick
@@ -727,6 +959,8 @@ struct Inline {
     links: std::collections::HashMap<usize, (usize, usize, String, usize)>,
     /// For a `<` starting an autolink, where its `>` is.
     autolinks: std::collections::HashMap<usize, usize>,
+    /// For a `<` starting an HTML tag or comment, where it ends (past its `>`) and what it shows.
+    tags: std::collections::HashMap<usize, (usize, Tag)>,
     /// For each of `MARKS`, the places it may close emphasis, in order.
     closers: [Vec<usize>; 5],
 }
@@ -784,6 +1018,7 @@ impl Inline {
         // the first `>`, space or `<`, which ends a candidate that isn't one, so each byte is
         // read once along a line of them (2026-12-03: each looked through the rest of the line)
         let mut autolinks = std::collections::HashMap::new();
+        let mut tags = std::collections::HashMap::new();
         let mut i = 0;
         while i < b.len() {
             if let Some(&(end, n)) = ticks.get(&i) {
@@ -792,6 +1027,18 @@ impl Inline {
             }
             match b[i] {
                 b'\\' => i += 2,
+                // A comment, to its `-->` within the window, is left out
+                b'<' if text[i..].starts_with("<!--") => match text[i + 4..window_end(text, i + 4)].find("-->") {
+                    Some(e) => {
+                        let end = i + 4 + e + 3;
+                        #[cfg(test)]
+                        SCANNED.with(|s| s.set(s.get() + end - i));
+                        tags.insert(i, (end, Tag::Hidden));
+                        taken.push((i, end));
+                        i = end;
+                    }
+                    None => i += 4,
+                },
                 b'<' => {
                     let ends = text[i + 1..].find(|c: char| c == '>' || c == '<' || c.is_whitespace()).map(|e| e + 1);
                     #[cfg(test)]
@@ -802,6 +1049,28 @@ impl Inline {
                         autolinks.insert(i, i + e);
                         taken.push((i, i + e + 1));
                         i += e + 1;
+                    } else if let Some((name, after)) = tag_name(&text[i..]).filter(|(_, after)| after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')) {
+                        // An HTML tag, to its `>` (none of its own `<` before it, so each byte is
+                        // read once along a line of them): it shows nothing, but a line break as
+                        // one, and an image its `alt` text
+                        let from = text.len() - after.len();
+                        let close = text[from..].find(['>', '<']).map(|c| c + from);
+                        #[cfg(test)]
+                        SCANNED.with(|s| s.set(s.get() + close.unwrap_or(b.len()) - from));
+                        match close.filter(|&c| b[c] == b'>') {
+                            Some(c) => {
+                                let tag = &text[i..=c];
+                                let shown = match name.to_ascii_lowercase().as_str() {
+                                    "br" if !tag.starts_with("</") => Tag::Break,
+                                    "img" => attribute(tag, "alt").filter(|a| !a.trim().is_empty()).map_or(Tag::Hidden, Tag::Image),
+                                    _ => Tag::Hidden,
+                                };
+                                tags.insert(i, (c + 1, shown));
+                                taken.push((i, c + 1));
+                                i = c + 1;
+                            }
+                            None => i = close.unwrap_or(b.len()),
+                        }
                     } else {
                         i += e;
                     }
@@ -825,6 +1094,10 @@ impl Inline {
             }
             if let Some(&end) = autolinks.get(&i) {
                 i = end + 1;
+                continue;
+            }
+            if let Some(&(end, _)) = tags.get(&i) {
+                i = end;
                 continue;
             }
             match b[i] {
@@ -875,7 +1148,7 @@ impl Inline {
             }
             out
         });
-        Inline { ticks, links, autolinks, closers }
+        Inline { ticks, links, autolinks, tags, closers }
     }
 
     /// Where emphasis opened with mark `k` of `MARKS`, its text starting at byte `from`,
@@ -1096,6 +1369,17 @@ fn inline_at(text: &str, style: Style, depth: usize, links_here: bool) -> Vec<Ri
             i = end + 1;
             continue;
         }
+        // An HTML tag or comment: what it shows, if anything
+        if let Some((end, tag)) = index.tags.get(&i) {
+            flush(&mut plain, &mut spans);
+            match tag {
+                Tag::Hidden => {}
+                Tag::Break => spans.push(style.span("\n")),
+                Tag::Image(alt) => spans.push(Style { italic: true, ..style }.span(alt.clone())),
+            }
+            i = *end;
+            continue;
+        }
         // Emphasis: the longest mark first
         let mark = MARKS.iter().position(|m| rest.starts_with(m));
         if let Some(k) = mark {
@@ -1178,7 +1462,7 @@ mod tests {
         assert_eq!(texts("```\na\n``` not closed\n```"), "a\n``` not closed");
         let s = spans("- parent\n    - child");
         assert!(s.iter().all(|s| !s.code));
-        assert_eq!(texts("- parent\n    - child"), "\u{2022} parent\n    \u{2022} child");
+        assert_eq!(texts("- parent\n    - child"), "\u{2022} parent\n  \u{2022} child");
     }
 
     /// A line of `[`s with no link (2026-12-03) looked through the rest of the line for each, and
@@ -1213,7 +1497,8 @@ mod tests {
         assert_eq!(texts("a * b and snake_case_name and \\*not\\*"), "a * b and snake_case_name and *not*");
         assert_eq!(texts("**open only"), "**open only");
         assert_eq!(texts("[not a link] and `unclosed"), "[not a link] and `unclosed");
-        assert_eq!(texts("<div>html</div>"), "<div>html</div>");
+        // (HTML's tags show nothing, only the text between them, as GitHub draws it)
+        assert_eq!(texts("<div>html</div>"), "html");
     }
 
     /// Deeply nested links and emphasis neither crash nor take long: a link's label is read
@@ -1650,5 +1935,62 @@ mod tests {
         assert_eq!(rows[1].len(), 2, "a row keeps the cells it has");
         assert!(matches!(&blocks[2], MarkdownBlock::Text(t) if t.plain_text() == "After"));
         assert_eq!(texts("| a | b |\n|---|---|\n| 1 | 2 |"), "a \u{2502} b\n1 \u{2502} 2", "as one rich text, a row to a line");
+    }
+
+    /// A fenced block is one code block of all its lines with its language, not a line of inline
+    /// code each (2026-12-07: a README's blocks showed as strips of inline code); lists are lists
+    /// of items holding blocks of their own (nested lists, tasks, a paragraph run on lazily, and
+    /// a numbered one's start); a rule is a rule.
+    #[test]
+    fn code_lists_and_rules_are_read_as_blocks_of_their_own() {
+        let blocks = markdown_blocks("Intro\n\n```rust\nfn a() {}\n\nlet b = 1;\n```\n\n---\n\n3. three\n   run on\nlazily\n4. four\n   - [x] done\n   - [ ] todo\n\nAfter\n\n    indented", &MarkdownOptions::default());
+        assert!(matches!(&blocks[0], MarkdownBlock::Text(t) if t.plain_text() == "Intro"), "{blocks:?}");
+        assert_eq!(blocks[1], MarkdownBlock::Code { language: "rust".into(), code: "fn a() {}\n\nlet b = 1;".into() });
+        assert_eq!(blocks[2], MarkdownBlock::Rule);
+        let MarkdownBlock::List { start, tight, items } = &blocks[3] else { panic!("{blocks:?}") };
+        assert_eq!((*start, *tight, items.len()), (Some(3), true, 2));
+        assert!(matches!(&items[0].blocks[..], [MarkdownBlock::Text(t)] if t.plain_text() == "three run on lazily"), "{items:?}");
+        let MarkdownBlock::List { start: None, items: tasks, .. } = &items[1].blocks[1] else { panic!("{items:?}") };
+        assert_eq!(tasks.iter().map(|t| t.task).collect::<Vec<_>>(), [Some(true), Some(false)]);
+        assert_eq!(tasks[1].blocks[0].plain_text(), "todo");
+        assert_eq!(blocks[5], MarkdownBlock::Code { language: String::new(), code: "indented".into() });
+        // A blank line between items makes the list loose
+        assert!(matches!(&markdown_blocks("- a\n\n- b", &MarkdownOptions::default())[0], MarkdownBlock::List { tight: false, items, .. } if items.len() == 2));
+        // A fence in an item is the item's code, its lines from the item's indent
+        let blocks = markdown_blocks("1. Step\n\n   ```sh\n   cmd --flag\n     more\n   ```\n2. Next", &MarkdownOptions::default());
+        let MarkdownBlock::List { items, .. } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(items[0].blocks[1], MarkdownBlock::Code { language: "sh".into(), code: "cmd --flag\n  more".into() });
+        assert_eq!(items.len(), 2);
+    }
+
+    /// HTML in markdown shows only its text, as GitHub draws it: comments (a page's
+    /// `<!-- segment -->`) and an app's own elements show nothing, an image its `alt` text and
+    /// `<br>` a line break; in code they're the code's (2026-12-07: they were shown as written).
+    #[test]
+    fn html_comments_and_tags_show_only_the_text_between_them() {
+        let read = |md: &str| markdown_blocks(md, &MarkdownOptions::default());
+        assert_eq!(read("<!-- segment -->"), []);
+        assert_eq!(read("<!--\nmany\nlines\n-->\nAfter")[0].plain_text(), "After");
+        assert_eq!(read("<app-files data-path=\"a\"\n  data-x=\"b\"></app-files>"), []);
+        assert_eq!(read("<webui-dropdown label=\"x\"></webui-dropdown>\n\nText").len(), 1);
+        assert_eq!(read("<p align=\"center\">\n  <img src=\"logo.png\" alt=\"The Logo\">\n</p>")[0].plain_text(), "The Logo");
+        assert_eq!(texts("One<br>two <!-- note --> three"), "One\ntwo  three");
+        assert_eq!(texts("Keep `<b>` and `<!-- this -->` in code"), "Keep <b> and <!-- this --> in code");
+        assert_eq!(texts("a < b and c > d"), "a < b and c > d", "not tags");
+        assert_eq!(texts("Mail <me@example.com> or <https://x.dev>"), "Mail <me@example.com> or https://x.dev");
+    }
+
+    /// A file's front matter, when asked for, is a block of its own of its fields (quotes taken
+    /// off), not a rule and a heading of its lines (2026-12-07: a page's `title: "" subtitle: ""`
+    /// was a heading); without it, or never closed, the lines are what they are.
+    #[test]
+    fn front_matter_is_read_only_when_asked_for() {
+        let md = "---\ntitle: \"Dev\"\nsubtitle: ''\ntags:\n  - a\n  - b\n---\n\n# Body";
+        let blocks = markdown_blocks(md, &MarkdownOptions { front_matter: true, ..Default::default() });
+        assert_eq!(blocks[0], MarkdownBlock::FrontMatter(vec![("title".into(), "Dev".into()), ("subtitle".into(), String::new()), ("tags".into(), "a b".into())]));
+        assert!(matches!(&blocks[1], MarkdownBlock::Heading { level: 1, .. }), "{blocks:?}");
+        assert!(matches!(markdown_blocks(md, &MarkdownOptions::default())[0], MarkdownBlock::Rule));
+        let open = markdown_blocks("---\ntitle: x\n", &MarkdownOptions { front_matter: true, ..Default::default() });
+        assert!(!open.iter().any(|b| matches!(b, MarkdownBlock::FrontMatter(_))), "{open:?}");
     }
 }

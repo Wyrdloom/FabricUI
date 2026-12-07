@@ -1,0 +1,605 @@
+//! Markdown drawn as it reads on GitHub or in VS Code's preview, in the theme: `Ui::markdown_view`
+//! draws the blocks `markdown_blocks` reads. Headings sized by level with room above them (a
+//! line under the larger ones), paragraphs a gap apart, code blocks as one box of all their lines
+//! in the code font (scrolled sideways when wider, with a Copy button), lists with their markers
+//! beside their items' blocks (nested lists indented, tasks as boxes, ticked when done), quotes
+//! beside a bar, tables with a header row and their columns sized to fit, rules across, and a
+//! file's front matter as a small table of its fields (or not at all).
+//!
+//! `MarkdownStyle` sets the sizes and colours (GitHub's by default); an app draws code blocks
+//! its own way (highlighted, with its own buttons) through `MarkdownHooks`. Long documents draw
+//! only the blocks near sight, each kept at its height as last drawn (a screen reader still
+//! hears their text), so a long file costs what's in view.
+
+use super::markdown::{ColumnAlign, ListItem, MarkdownBlock};
+use super::rich_text::RichText;
+use crate::access::Role;
+use crate::context::Id;
+use crate::geom::{Color, Rect, vec2};
+use crate::text::FontId;
+use crate::ui::{Direction, Ui};
+
+/// How markdown is drawn: sizes are in ems of the theme's text size.
+#[derive(Clone, Debug)]
+pub struct MarkdownStyle {
+    /// Each heading level's size, h1 to h6.
+    pub heading_ems: [f32; 6],
+    /// Headings to this level are in the theme's heading font (and capitals, when it has them).
+    pub display_headings: u32,
+    /// Headings in the text's colour, rather than the theme's strong text colour.
+    pub headings_in_text_color: bool,
+    /// Headings to this level have a line under them (GitHub's h1 and h2).
+    pub heading_rules: u32,
+    /// The space between blocks.
+    pub block_gap: f32,
+    /// More space above a heading than between other blocks.
+    pub heading_gap: f32,
+    /// The space between a tight list's items (a loose one's are `block_gap` apart).
+    pub item_gap: f32,
+    /// Links in the text's colour (always underlined), rather than the theme's link colour.
+    pub links_in_text_color: bool,
+    /// A quote's bar (the theme's separator colour when None), its background (none when None),
+    /// and whether its text is the theme's weak text, as GitHub's is.
+    pub quote_bar: Option<Color>,
+    pub quote_bg: Option<Color>,
+    pub quote_weak: bool,
+    /// Inline code's background and text colours in a quote and in a table (the theme's code
+    /// colours when None).
+    pub quote_code: Option<(Color, Color)>,
+    pub table_code: Option<(Color, Color)>,
+    /// A table's header row's background and text colours (a shade of the text and the strong
+    /// text colour when None).
+    pub table_head: Option<(Color, Color)>,
+    /// Front matter shown as a small table of its fields that have values (or left out).
+    pub front_matter: bool,
+    /// Each paragraph selected on its own with the keyboard too (`RichText::selectable`); without
+    /// it, text is selected with the mouse across blocks, as a browser's page is.
+    pub selectable: bool,
+}
+
+impl Default for MarkdownStyle {
+    /// GitHub's rendered markdown.
+    fn default() -> Self {
+        MarkdownStyle {
+            heading_ems: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
+            display_headings: 0,
+            headings_in_text_color: false,
+            heading_rules: 2,
+            block_gap: 1.0,
+            heading_gap: 0.5,
+            item_gap: 0.25,
+            links_in_text_color: false,
+            quote_bar: None,
+            quote_bg: None,
+            quote_weak: true,
+            quote_code: None,
+            table_code: None,
+            table_head: None,
+            front_matter: true,
+            selectable: false,
+        }
+    }
+}
+
+/// What an app draws in markdown its own way.
+pub trait MarkdownHooks {
+    /// Draws a code block (`language` as its fence names it, "" for none) and says true, or
+    /// says false to have it drawn as `markdown_view` draws one.
+    fn code_block(&mut self, _ui: &mut Ui, _language: &str, _code: &str) -> bool {
+        false
+    }
+}
+
+/// Every block drawn as `markdown_view` draws it.
+impl MarkdownHooks for () {}
+
+/// How far out of sight (points above and below) a document's blocks are still drawn.
+const SIGHT_MARGIN: f32 = 600.0;
+
+/// How many blocks not drawn yet are drawn out of sight each frame, to learn their heights.
+const MEASURED_A_FRAME: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// How many top-level blocks were drawn on this thread, for tests that check those out of
+    /// sight aren't.
+    pub(crate) static BLOCKS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The heights a document's top-level blocks took when last drawn, by the blocks (where they
+/// are and how many) and the width they were drawn in.
+#[derive(Default)]
+struct Heights {
+    key: (usize, usize),
+    width: f32,
+    heights: Vec<Option<f32>>,
+}
+
+impl Ui<'_> {
+    /// Draws markdown's `blocks` (from `markdown_blocks`) as `style` says, code blocks drawn by
+    /// `hooks` when it draws them. A link clicked in it, as written. Blocks far out of sight are
+    /// passed over at their height as last drawn, so keep `blocks` where they are (read once,
+    /// not every frame) for that to hold.
+    pub fn markdown_view(&mut self, blocks: &[MarkdownBlock], style: &MarkdownStyle, hooks: &mut dyn MarkdownHooks) -> Option<String> {
+        let mut draw = Draw { style, hooks, clicked: None, lists: 0, quoted: false, code_id: 0 };
+        let id = self.next_id();
+        draw.top(self, id, blocks);
+        draw.clicked
+    }
+
+    /// Puts `text` on the clipboard, as copying selected text does (`FrameOutput::copied_text`).
+    pub fn copy_text(&mut self, text: impl Into<String>) {
+        self.ctx.output.copied_text = Some(text.into());
+    }
+}
+
+/// Drawing a document: its style and hooks, the link clicked, and where in it the drawing is.
+struct Draw<'a> {
+    style: &'a MarkdownStyle,
+    hooks: &'a mut dyn MarkdownHooks,
+    clicked: Option<String>,
+    /// How many lists deep.
+    lists: usize,
+    quoted: bool,
+    /// Code blocks drawn so far, for their ids.
+    code_id: usize,
+}
+
+impl Draw<'_> {
+    /// The document's blocks, those far out of sight passed over at their height as last drawn
+    /// (or as estimated, for a few a frame), with a group naming their text in their place.
+    fn top(&mut self, ui: &mut Ui, id: Id, blocks: &[MarkdownBlock]) {
+        let mut seen: Heights = ui.ctx.take_state(id);
+        let key = (blocks.as_ptr() as usize, blocks.len());
+        let width = ui.available_width();
+        if seen.key != key || (seen.width - width).abs() > 0.5 {
+            seen = Heights { key, width, heights: vec![None; blocks.len()] };
+        }
+        let clip = ui.clip_rect();
+        let spacing = ui.theme().item_spacing.y;
+        let text_size = ui.theme().text_size;
+        let mut measured = 0;
+        for (k, block) in blocks.iter().enumerate() {
+            if k > 0 {
+                self.gap(ui, block, self.style.block_gap);
+            }
+            let start = ui.cursor();
+            let known = seen.heights[k];
+            let height = known.unwrap_or_else(|| estimate(block, text_size, width));
+            let away = start.y > clip.max.y + SIGHT_MARGIN || start.y + height < clip.min.y - SIGHT_MARGIN;
+            if away && (known.is_some() || measured >= MEASURED_A_FRAME) {
+                let rect = Rect::from_min_size(start, vec2(width, (height - spacing).max(0.0)));
+                ui.reserve(rect);
+                ui.access_node(id.with(("block", k)), rect, Role::Group, &block.plain_text());
+                continue;
+            }
+            if away {
+                measured += 1;
+            }
+            #[cfg(test)]
+            BLOCKS_DRAWN.with(|n| n.set(n.get() + 1));
+            ui.push_id(("block", k), |ui| self.block(ui, block));
+            seen.heights[k] = Some(ui.cursor().y - start.y);
+        }
+        *ui.ctx.state::<Heights>(id) = seen;
+    }
+
+    /// The space before `block`: `gap` ems, and more before a heading.
+    fn gap(&self, ui: &mut Ui, block: &MarkdownBlock, gap: f32) {
+        let theme = ui.theme();
+        let extra = if matches!(block, MarkdownBlock::Heading { .. }) { self.style.heading_gap } else { 0.0 };
+        let space = (theme.text_size * (gap + extra) - theme.item_spacing.y).max(0.0);
+        ui.add_space(space);
+    }
+
+    /// `blocks`, `gap` ems apart.
+    fn blocks(&mut self, ui: &mut Ui, blocks: &[MarkdownBlock], gap: f32) {
+        for (k, block) in blocks.iter().enumerate() {
+            if k > 0 {
+                self.gap(ui, block, gap);
+            }
+            ui.push_id(("inner", k), |ui| self.block(ui, block));
+        }
+    }
+
+    fn block(&mut self, ui: &mut Ui, block: &MarkdownBlock) {
+        match block {
+            MarkdownBlock::Heading { level, text } => self.heading(ui, *level, text),
+            MarkdownBlock::Text(text) => {
+                let code = if self.quoted { self.style.quote_code } else { None };
+                self.text(ui, text, code);
+            }
+            MarkdownBlock::Quote(inner) => self.quote(ui, inner),
+            MarkdownBlock::Table { header, align, rows } => self.table(ui, header, align, rows),
+            MarkdownBlock::Code { language, code } => {
+                self.code_id += 1;
+                ui.push_id(("code", self.code_id), |ui| {
+                    if !self.hooks.code_block(ui, language, code) {
+                        code_box(ui, code);
+                    }
+                });
+            }
+            MarkdownBlock::List { start, tight, items } => self.list(ui, *start, *tight, items),
+            MarkdownBlock::Rule => {
+                let w = ui.available_width();
+                let rect = ui.allocate(vec2(w, 2.0));
+                let color = ui.theme().separator;
+                ui.paint_rect(rect, color, 1.0);
+            }
+            MarkdownBlock::FrontMatter(fields) => {
+                if self.style.front_matter {
+                    front_matter(ui, fields);
+                }
+            }
+        }
+    }
+
+    /// `rich` with its links in the text's colour (as the style says), its code on `code`'s
+    /// colours, and selectable as the style says.
+    fn styled(&self, ui: &Ui, rich: &RichText, code: Option<(Color, Color)>) -> RichText {
+        let theme = ui.theme();
+        let mut rich = rich.clone();
+        rich.selectable = self.style.selectable;
+        for span in &mut rich.spans {
+            if span.code {
+                if let Some((bg, ink)) = code {
+                    span.background = span.background.or(Some(bg));
+                    span.color = span.color.or(Some(ink));
+                }
+            } else if span.link.is_some() {
+                span.underline = true;
+                if self.style.links_in_text_color {
+                    span.color = span.color.or(Some(theme.text));
+                }
+            } else if self.quoted && self.style.quote_weak {
+                span.color = span.color.or(Some(theme.weak_text));
+            }
+        }
+        rich
+    }
+
+    fn text(&mut self, ui: &mut Ui, rich: &RichText, code: Option<(Color, Color)>) {
+        let rich = self.styled(ui, rich, code);
+        if let Some(url) = ui.rich_label(&rich).clicked_link {
+            self.clicked = Some(url);
+        }
+    }
+
+    /// A heading: bold, its level's size, in the heading font to `display_headings`, and a line
+    /// under it to `heading_rules`.
+    fn heading(&mut self, ui: &mut Ui, level: u32, text: &RichText) {
+        let theme = ui.theme().clone();
+        let level = level.clamp(1, 6);
+        let size = theme.text_size * self.style.heading_ems[(level - 1) as usize];
+        let display = level <= self.style.display_headings;
+        let mut rich = self.styled(ui, text, None);
+        for span in &mut rich.spans {
+            span.size = Some(span.size.unwrap_or(size));
+            span.weight = Some(span.weight.unwrap_or(700));
+            if display && !span.code {
+                span.font = span.font.or(theme.heading_font);
+                if theme.heading_caps {
+                    span.text = span.text.to_uppercase();
+                }
+            }
+            if self.style.headings_in_text_color && span.link.is_none() {
+                span.color = span.color.or(Some(theme.text));
+            }
+        }
+        if let Some(url) = ui.rich_label(&rich).clicked_link {
+            self.clicked = Some(url);
+        }
+        if level <= self.style.heading_rules {
+            ui.add_space((theme.text_size * 0.3 - theme.item_spacing.y).max(0.0));
+            let w = ui.available_width();
+            let rect = ui.allocate(vec2(w, 1.0));
+            ui.paint_rect(rect, theme.separator, 0.0);
+        }
+    }
+
+    /// A quote: a bar down its left, its blocks beside it.
+    fn quote(&mut self, ui: &mut Ui, inner: &[MarkdownBlock]) {
+        let theme = ui.theme().clone();
+        let bar = self.style.quote_bar.unwrap_or(theme.separator);
+        let bg = self.style.quote_bg.unwrap_or(Color::TRANSPARENT);
+        let pad = theme.text_size * 0.5;
+        let bar_w = (theme.text_size * 0.25).round().max(3.0);
+        let was = std::mem::replace(&mut self.quoted, true);
+        let (_, frame) = ui.frame(bg, pad, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(bar_w + pad * 0.5);
+                let w = ui.available_width();
+                ui.vertical_sized(w, |ui| self.blocks(ui, inner, self.style.block_gap));
+            });
+        });
+        self.quoted = was;
+        ui.paint_rect(Rect::from_min_size(frame.min, vec2(bar_w, frame.height())), bar, 0.0);
+    }
+
+    /// A list: each item's marker (a bullet by its depth, a number, or a task's box) in a column
+    /// beside its blocks.
+    fn list(&mut self, ui: &mut Ui, start: Option<u64>, tight: bool, items: &[ListItem]) {
+        let theme = ui.theme().clone();
+        let ts = theme.text_size;
+        let markers: Vec<String> = (0..items.len()).map(|k| match start {
+            Some(n) => format!("{}.", n.saturating_add(k as u64)),
+            None => ["\u{2022}", "\u{25e6}", "\u{25aa}"][self.lists % 3].to_string(),
+        }).collect();
+        let galleys: Vec<_> = markers.iter().map(|m| ui.layout_text(m, ts, None)).collect();
+        let widest = galleys.iter().map(|g| g.size.x).fold(0.0, f32::max);
+        let gutter = (widest + ts * 0.6).max(ts * 1.5);
+        let gap = if tight { self.style.item_gap } else { self.style.block_gap };
+        self.lists += 1;
+        for (k, item) in items.iter().enumerate() {
+            if k > 0 {
+                ui.add_space((ts * gap - theme.item_spacing.y).max(0.0));
+            }
+            ui.push_id(("item", k), |ui| {
+                let top = ui.cursor();
+                ui.horizontal(|ui| {
+                    ui.add_space(gutter);
+                    let w = ui.available_width();
+                    ui.vertical_sized(w, |ui| self.blocks(ui, &item.blocks, gap));
+                });
+                let line = galleys[k].size.y;
+                match item.task {
+                    // A task's box, ticked when it's done, named for a screen reader as a box
+                    // ticked or not
+                    Some(done) => {
+                        let side = (ts * 0.95).round();
+                        let rect = Rect::from_min_size(vec2(top.x + gutter - side - ts * 0.45, top.y + (line - side) / 2.0), vec2(side, side));
+                        if done {
+                            ui.paint_rect(rect, theme.accent, theme.radius.min(side * 0.25));
+                            super::tile_select::paint_check(ui, rect, Color::WHITE);
+                        } else {
+                            ui.paint_stroke(rect, theme.weak_text, theme.radius.min(side * 0.25), 1.5);
+                        }
+                        let label = item.blocks.first().map(MarkdownBlock::plain_text).unwrap_or_default();
+                        let node = ui.access_node(ui.make_id(("task", k)), rect, Role::CheckBox, &label);
+                        node.toggled = Some(done.into());
+                        node.read_only = true;
+                    }
+                    None => {
+                        let g = &galleys[k];
+                        let color = if start.is_some() { theme.text } else { theme.weak_text };
+                        ui.paint_galley(vec2(top.x + gutter - g.size.x - ts * 0.45, top.y), g, color);
+                    }
+                }
+            });
+        }
+        self.lists -= 1;
+    }
+
+    /// A table: its header row in its colours, bold; every row padded with a line under it,
+    /// every other one faintly shaded; each column as wide as its widest cell (narrowed in
+    /// proportion, its text wrapping, when the table is wider than the room), its cells aligned
+    /// as the line under the header says.
+    fn table(&mut self, ui: &mut Ui, header: &[RichText], align: &[ColumnAlign], rows: &[Vec<RichText>]) {
+        let theme = ui.theme().clone();
+        let (pad_x, pad_y) = (theme.text_size * 0.75, theme.text_size * 0.4);
+        let cols = header.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
+        let spacing = theme.item_spacing.x;
+        let natural: Vec<f32> = (0..cols)
+            .map(|c| std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).filter_map(|row| row.get(c)).map(|cell| cell_width(ui, cell)).fold(0.0, f32::max))
+            .collect();
+        let room = (ui.available_width() - spacing * (cols - 1) as f32 - pad_x * 2.0 * cols as f32).max(cols as f32 * 24.0);
+        let total: f32 = natural.iter().sum();
+        let scale = if total > room { room / total } else { 1.0 };
+        let widths: Vec<f32> = natural.iter().map(|w| (w * scale).max(24.0) + pad_x * 2.0).collect();
+        let table_w: f32 = widths.iter().sum::<f32>() + spacing * (cols - 1) as f32;
+        let (head_bg, head_ink) = self.style.table_head.unwrap_or((theme.text.alpha(0.08), theme.strong_text));
+        let code = self.style.table_code;
+        let item_y = theme.item_spacing.y;
+        for (r, row) in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).enumerate() {
+            let bg = match r {
+                0 => head_bg,
+                r if r % 2 == 0 => theme.text.alpha(0.04),
+                _ => Color::TRANSPARENT,
+            };
+            let (_, rect) = ui.push_id(("row", r), |ui| {
+                ui.vertical_sized(table_w, |ui| {
+                    ui.frame(bg, 0.0, |ui| {
+                        ui.horizontal(|ui| {
+                            for (c, width) in widths.iter().enumerate() {
+                                ui.vertical_sized(*width, |ui| {
+                                    // (The column's whole width, whatever its cell holds)
+                                    ui.allocate(vec2(*width, 0.0));
+                                    ui.add_space(pad_y - item_y);
+                                    let Some(cell) = row.get(c) else { return };
+                                    let mut rich = self.styled(ui, cell, code);
+                                    if r == 0 {
+                                        for span in rich.spans.iter_mut().filter(|s| !s.code) {
+                                            span.color = Some(head_ink);
+                                            span.weight = Some(span.weight.unwrap_or(700));
+                                        }
+                                    }
+                                    let inner = width - pad_x * 2.0;
+                                    let shown = cell_width(ui, cell).min(inner);
+                                    let lead = match align.get(c).copied().unwrap_or_default() {
+                                        ColumnAlign::Center => ((inner - shown) / 2.0).max(0.0),
+                                        ColumnAlign::Right => (inner - shown).max(0.0),
+                                        _ => 0.0,
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(pad_x + lead);
+                                        ui.vertical_sized(inner - lead, |ui| {
+                                            if let Some(url) = ui.rich_label(&rich).clicked_link {
+                                                self.clicked = Some(url);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(pad_y - item_y);
+                                });
+                            }
+                        });
+                    })
+                })
+            });
+            // (A line under each row)
+            ui.paint_rect(Rect::from_min_size(vec2(rect.min.x, rect.max.y - 1.0), vec2(rect.width(), 1.0)), theme.separator, 0.0);
+            ui.add_space(-item_y);
+        }
+        ui.add_space(item_y);
+    }
+}
+
+/// About how wide `cell` is on one line: each span in its font (code in the code font), a
+/// little more for bold text and code's boxes.
+fn cell_width(ui: &mut Ui, cell: &RichText) -> f32 {
+    let (size, code) = (ui.theme().text_size, ui.theme().code_font);
+    cell.spans.iter().map(|s| ui.layout_text_in(&s.text, if s.code { code } else { s.font.unwrap_or(FontId::DEFAULT) }, s.size.unwrap_or(size), None).size.x + if s.code { size * 0.5 } else { 0.0 }).sum::<f32>() * 1.08
+}
+
+/// About how tall `block` draws `width` wide, before it has been.
+fn estimate(block: &MarkdownBlock, text_size: f32, width: f32) -> f32 {
+    let text = block.plain_text();
+    let per_line = (width / (text_size * 0.5)).max(10.0);
+    let lines: f32 = text.split('\n').map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum();
+    let size = match block {
+        MarkdownBlock::Heading { level, .. } => text_size * (2.2 - *level as f32 * 0.2).max(1.0),
+        _ => text_size,
+    };
+    lines * size * 1.45 + if matches!(block, MarkdownBlock::Code { .. } | MarkdownBlock::Table { .. } | MarkdownBlock::Quote(_)) { text_size * 2.0 } else { 0.0 }
+}
+
+/// A code block as `markdown_view` draws one: a rounded box on the theme's code background, all
+/// its lines one text in the code font (selected and read as one), scrolled sideways when wider
+/// than the box, and a Copy button at its top right.
+pub(crate) fn code_box(ui: &mut Ui, code: &str) {
+    let theme = ui.theme().clone();
+    let pad = theme.text_size * 0.75;
+    let font = theme.code_font;
+    let text = if code.is_empty() { " " } else { code };
+    let rich = RichText::new().text(text).font(font).color(theme.code.text).no_wrap();
+    // (Its width from its longest line in the monospaced font, not laid out each frame)
+    let advance = ui.layout_text_in("M", font, theme.text_size, None).size.x;
+    let longest = code.split('\n').map(|l| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0);
+    let content_w = (longest + 1) as f32 * advance;
+    let (_, frame) = ui.frame(theme.code.bg, pad, |ui| {
+        ui.side_scroll_area("code", content_w, |ui| {
+            ui.rich_label(&rich);
+        });
+    });
+    // Copy, over its top right corner
+    let label = "Copy";
+    let g = ui.layout_text(label, theme.small_text_size, None);
+    let size = vec2(g.size.x + theme.button_padding.x * 2.0, g.size.y + theme.button_padding.y);
+    let at = Rect::from_min_size(vec2(frame.max.x - size.x - pad * 0.5, frame.min.y + pad * 0.5), size);
+    let mut corner = ui.child_ui(at, Direction::Horizontal { wrap: false });
+    if corner.small_button(label).clicked() {
+        drop(corner);
+        ui.copy_text(code);
+    }
+}
+
+/// Front matter as a small table: each field with a value, its name in the weak text colour.
+fn front_matter(ui: &mut Ui, fields: &[(String, String)]) {
+    let shown: Vec<&(String, String)> = fields.iter().filter(|(_, v)| !v.trim().is_empty()).collect();
+    if shown.is_empty() {
+        return;
+    }
+    let theme = ui.theme().clone();
+    let key_w = shown.iter().map(|(k, _)| ui.layout_text(k, theme.small_text_size, None).size.x).fold(0.0, f32::max) + theme.text_size;
+    ui.frame(theme.text.alpha(0.04), theme.text_size * 0.5, |ui| {
+        for (k, (key, value)) in shown.iter().enumerate() {
+            ui.push_id(("field", k), |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical_sized(key_w, |ui| {
+                        ui.rich_label(&RichText::new().text(key.as_str()).size(theme.small_text_size).color(theme.weak_text));
+                    });
+                    let w = ui.available_width();
+                    ui.vertical_sized(w, |ui| {
+                        ui.rich_label(&RichText::new().text(value.as_str()).size(theme.small_text_size));
+                    });
+                });
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::Harness;
+    use crate::widgets::{LineBreaks, MarkdownOptions, markdown_blocks};
+
+    fn read(md: &str) -> Vec<MarkdownBlock> {
+        markdown_blocks(md, &MarkdownOptions { front_matter: true, line_breaks: LineBreaks::Joined, ..Default::default() })
+    }
+
+    /// A code block is one box holding all its lines as one text (not a strip of inline code a
+    /// line), with Copy putting them on the clipboard; front matter with values shows as a
+    /// table, empty fields and comments not at all; a task is a box ticked or not; headings
+    /// are headings (2026-12-07: a README's code was a strip of inline code a line, and a page's
+    /// front matter a heading).
+    #[test]
+    fn code_is_one_block_tasks_are_boxes_and_front_matter_is_a_table() {
+        let blocks = read("---\ntitle: \"Guide\"\nsubtitle: \"\"\n---\n\n# Setup\n\n<!-- segment -->\n\n```rust\nfn main() {}\n\nlet x = 1;\n```\n\n- [x] Built\n- [ ] Shipped\n  - nested\n");
+        let mut h = Harness::new(move |ui| {
+            ui.markdown_view(&blocks, &MarkdownStyle::default(), &mut ());
+        });
+        h.step();
+        let tree = h.tree().dump();
+        assert!(h.query(Role::Paragraph, "fn main() {}\n\nlet x = 1;").is_some(), "{tree}");
+        assert!(!tree.contains("segment"), "{tree}");
+        assert!(tree.contains("Guide") && !tree.contains("subtitle"), "{tree}");
+        assert!(h.query(Role::Heading, "Setup").is_some(), "{tree}");
+        let built = h.query(Role::CheckBox, "Built").expect("a task's box");
+        assert_eq!(built.toggled, Some(true.into()));
+        assert_eq!(h.query(Role::CheckBox, "Shipped").unwrap().toggled, Some(false.into()));
+        assert!(h.query(Role::Paragraph, "nested").is_some(), "{tree}");
+        h.click(Role::Button, "Copy").step();
+        assert_eq!(h.take_copied().as_deref(), Some("fn main() {}\n\nlet x = 1;"));
+    }
+
+    /// A code block's hook draws it in the app's way, and a link clicked in a list item, a quote
+    /// or a table is given back.
+    #[test]
+    fn hooks_draw_code_and_links_are_given_back_from_inside_blocks() {
+        struct Mine(usize);
+        impl MarkdownHooks for Mine {
+            fn code_block(&mut self, ui: &mut Ui, language: &str, code: &str) -> bool {
+                self.0 += 1;
+                ui.label(&format!("{language}: {code}"));
+                true
+            }
+        }
+        let blocks = read("```sh\nls\n```\n\n> quoted [a](https://a.dev)\n\n| x |\n|---|\n| [b](https://b.dev) |\n\n1. [c](https://c.dev)");
+        let mut h = Harness::new_state(
+            move |ui, state: &mut (Vec<String>, usize)| {
+                let mut hooks = Mine(0);
+                if let Some(url) = ui.markdown_view(&blocks, &MarkdownStyle::default(), &mut hooks) {
+                    state.0.push(url);
+                }
+                state.1 = hooks.0;
+            },
+            (Vec::new(), 0),
+        );
+        h.step();
+        assert!(h.query(Role::Label, "sh: ls").is_some());
+        assert_eq!(h.state().1, 1);
+        for name in ["a", "b", "c"] {
+            h.click(Role::Link, name).step();
+        }
+        assert_eq!(h.state().0, ["https://a.dev", "https://b.dev", "https://c.dev"]);
+    }
+
+    /// A long document draws only the blocks near sight: the rest are passed over at their
+    /// height, a few measured a frame, their text still there for a screen reader.
+    #[test]
+    fn a_long_document_draws_only_what_is_near_sight() {
+        let md: String = (0..400).map(|k| format!("Paragraph number {k} of many.\n\n")).collect();
+        let blocks = read(&md);
+        let mut h = Harness::new(move |ui| {
+            ui.scroll_area("doc", 400.0, |ui| {
+                ui.markdown_view(&blocks, &MarkdownStyle::default(), &mut ());
+            });
+        });
+        h.step();
+        BLOCKS_DRAWN.with(|n| n.set(0));
+        h.step();
+        let drawn = BLOCKS_DRAWN.with(|n| n.get());
+        assert!(drawn < 120, "{drawn} of 400 drawn");
+        assert!(h.tree().dump().contains("Paragraph number 399 of many."), "out of sight, still read");
+    }
+}

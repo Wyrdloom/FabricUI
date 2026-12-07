@@ -129,6 +129,68 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
+    /// What's been drawn since `mark`, each quad with its clip rect, onto `out`: only the font
+    /// texture's quads (an image's texture may be gone by the time they're drawn again).
+    fn drawn_from(&self, mark: usize, out: &mut Vec<(Rect, Quad)>) {
+        for c in self.cmds.iter().filter(|c| c.texture == TextureId::FONT && c.quads.end as usize > mark) {
+            let from = (c.quads.start as usize).max(mark);
+            out.extend(self.quads[from..c.quads.end as usize].iter().map(|q| (c.clip, *q)));
+        }
+    }
+
+    /// Fades what's been drawn since `mark` to `opacity` (0 to 1), and scales it by `scale`
+    /// about `centre` then moves it by `shift`, clip rects included, as a web page's `opacity`
+    /// and `transform` do.
+    fn transform(&mut self, mark: usize, centre: Vec2, opacity: f32, scale: f32, shift: Vec2) {
+        if mark >= self.quads.len() {
+            return;
+        }
+        let opacity = if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) };
+        let scale = if scale.is_finite() { scale } else { 1.0 };
+        let shift = if shift.x.is_finite() && shift.y.is_finite() { shift } else { Vec2::ZERO };
+        let m = mark as u32;
+        let moves = scale != 1.0 || shift != Vec2::ZERO;
+        if moves {
+            // (A run crossing the mark becomes two, so only the part after it changes)
+            if let Some(i) = self.cmds.iter().position(|c| c.quads.start < m && m < c.quads.end) {
+                let after = DrawCmd { clip: self.cmds[i].clip, texture: self.cmds[i].texture, quads: m..self.cmds[i].quads.end };
+                self.cmds[i].quads.end = m;
+                self.cmds.insert(i + 1, after);
+            }
+        }
+        let at = |x: f32, c: f32, d: f32| c + (x - c) * scale + d;
+        let point = |r: [f32; 4]| [at(r[0], centre.x, shift.x), at(r[1], centre.y, shift.y), at(r[2], centre.x, shift.x), at(r[3], centre.y, shift.y)];
+        if moves {
+            for c in self.cmds.iter_mut().filter(|c| c.quads.start >= m) {
+                // (Clip rects as wide as everything stay so)
+                if c.clip == Rect::EVERYTHING {
+                    continue;
+                }
+                let [x0, y0, x1, y1] = point([c.clip.min.x, c.clip.min.y, c.clip.max.x, c.clip.max.y]);
+                c.clip = Rect::from_min_max(vec2(x0, y0), vec2(x1, y1));
+            }
+        }
+        for q in &mut self.quads[mark..] {
+            if moves {
+                q.rect = point(q.rect);
+                match q.kind {
+                    kind::CORNERS => q.uv = point(q.uv),
+                    kind::BOX | kind::DASHED_BOX => q.uv = q.uv.map(|r| r * scale),
+                    _ => {}
+                }
+                // (A glyph's radius is how far it's turned, not a size)
+                if q.kind != kind::GLYPH && q.kind != kind::COLOR_GLYPH {
+                    q.radius *= scale;
+                    q.border *= scale;
+                }
+            }
+            // (The colour pickers' quads carry a hue in their colour and draw opaque)
+            if q.kind != kind::SV_SQUARE && q.kind != kind::HUE_BAR {
+                q.color[3] *= opacity;
+            }
+        }
+    }
+
     fn push(&mut self, clip: Rect, texture: TextureId, q: Quad) {
         // Quads wholly outside the clip are dropped; partly visible ones are scissored
         let r = if (q.kind == kind::GLYPH || q.kind == kind::COLOR_GLYPH) && q.radius != 0.0 {
@@ -246,6 +308,12 @@ impl Painter {
                 q.color[3] *= opacity;
             }
         }
+    }
+
+    /// Draws what's been drawn in `layer` since `mark` (where it goes now: see `target`) at
+    /// `opacity`, scaled by `scale` about `centre` and moved by `shift` (`Layer::transform`).
+    pub(crate) fn transform_target_since(&mut self, layer: LayerId, mark: usize, centre: Vec2, opacity: f32, scale: f32, shift: Vec2) {
+        self.target(layer).transform(mark, centre, opacity, scale, shift);
     }
 
     pub fn quad(&mut self, layer: LayerId, clip: Rect, texture: TextureId, q: Quad) {
@@ -565,12 +633,8 @@ impl Painter {
     /// again later with `redraw`. Only the font texture's quads (text, shapes, patterns): an image's
     /// texture may be gone by then.
     pub(crate) fn drawn_since(&self, mark: usize) -> Vec<(Rect, Quad)> {
-        let l = &self.layers[0];
         let mut out = Vec::new();
-        for c in l.cmds.iter().filter(|c| c.texture == TextureId::FONT && c.quads.end as usize > mark) {
-            let from = (c.quads.start as usize).max(mark);
-            out.extend(l.quads[from..c.quads.end as usize].iter().map(|q| (c.clip, *q)));
-        }
+        self.layers[0].drawn_from(mark, &mut out);
         out
     }
 
@@ -596,39 +660,47 @@ impl Painter {
     /// scales it by `scale` about `centre`, clip rects included (a page fading in or out as it
     /// changes, as a web page's `opacity` and `transform: scale()` do).
     pub(crate) fn fade_since(&mut self, mark: usize, centre: Vec2, opacity: f32, scale: f32) {
-        let l = &mut self.layers[0];
-        if mark >= l.quads.len() {
-            return;
+        self.layers[0].transform(mark, centre, opacity, scale, Vec2::ZERO);
+    }
+
+    /// Popup area `index`'s id, where it was placed, whether it's a tooltip's, whether it's on
+    /// top (`set_area_top`), and the focus scope it was opened from.
+    pub(crate) fn area_info(&self, index: usize) -> Option<(Id, Rect, bool, bool, Option<Id>)> {
+        self.areas.get(index).map(|a| (a.id, a.rect, a.tooltip, a.top, a.scope))
+    }
+
+    /// How many quads popup area `index` holds.
+    pub(crate) fn area_len(&self, index: usize) -> usize {
+        self.areas.get(index).map_or(0, |a| a.layer.quads.len())
+    }
+
+    /// What popup area `index` has drawn, each quad with its clip rect, into `out` (emptied
+    /// first): drawn again later with `redraw_area`. Only the font texture's quads, as
+    /// `drawn_since`.
+    pub(crate) fn area_drawn(&self, index: usize, out: &mut Vec<(Rect, Quad)>) {
+        out.clear();
+        if let Some(a) = self.areas.get(index) {
+            a.layer.drawn_from(0, out);
         }
-        let m = mark as u32;
-        // (A run crossing the mark becomes two, so only the part after it changes)
-        if let Some(i) = l.cmds.iter().position(|c| c.quads.start < m && m < c.quads.end) {
-            let after = DrawCmd { clip: l.cmds[i].clip, texture: l.cmds[i].texture, quads: m..l.cmds[i].quads.end };
-            l.cmds[i].quads.end = m;
-            l.cmds.insert(i + 1, after);
+    }
+
+    /// Draws what `area_drawn` gave in popup area `index` again.
+    pub(crate) fn redraw_area(&mut self, index: usize, drawn: &[(Rect, Quad)]) {
+        if let Some(a) = self.areas.get_mut(index) {
+            for (clip, q) in drawn {
+                a.layer.push(*clip, TextureId::FONT, *q);
+            }
         }
-        let at = |x: f32, c: f32| c + (x - c) * scale;
-        let point = |r: [f32; 4]| [at(r[0], centre.x), at(r[1], centre.y), at(r[2], centre.x), at(r[3], centre.y)];
-        for c in l.cmds.iter_mut().filter(|c| c.quads.start >= m) {
-            let [x0, y0, x1, y1] = point([c.clip.min.x, c.clip.min.y, c.clip.max.x, c.clip.max.y]);
-            c.clip = Rect::from_min_max(vec2(x0, y0), vec2(x1, y1));
-        }
-        for q in &mut l.quads[mark..] {
-            q.rect = point(q.rect);
-            match q.kind {
-                kind::CORNERS => q.uv = point(q.uv),
-                kind::BOX | kind::DASHED_BOX => q.uv = q.uv.map(|r| r * scale),
-                _ => {}
-            }
-            // (A glyph's radius is how far it's turned, not a size)
-            if q.kind != kind::GLYPH && q.kind != kind::COLOR_GLYPH {
-                q.radius *= scale;
-                q.border *= scale;
-            }
-            // (The colour pickers' quads carry a hue in their colour and draw opaque)
-            if q.kind != kind::SV_SQUARE && q.kind != kind::HUE_BAR {
-                q.color[3] *= opacity.clamp(0.0, 1.0);
-            }
+    }
+
+    /// Popup area `index` drawn moving (`crate::widgets::Motion`): all of it at `opacity`, and
+    /// what it drew from its `from`th quad on scaled by `scale` about `centre`, then moved by
+    /// `shift`, clip rects included (a modal dialog's box growing over a backdrop that only
+    /// fades).
+    pub(crate) fn transform_area(&mut self, index: usize, from: usize, centre: Vec2, opacity: f32, scale: f32, shift: Vec2) {
+        if let Some(a) = self.areas.get_mut(index) {
+            a.layer.transform(from, centre, 1.0, scale, shift);
+            a.layer.transform(0, centre, opacity, 1.0, Vec2::ZERO);
         }
     }
 

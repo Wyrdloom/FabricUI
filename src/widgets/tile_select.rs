@@ -377,6 +377,9 @@ impl Ui<'_> {
                     }
                 };
                 super::dialog::scroll_capped(&mut child, panel_id.with("scroll"), grid_view, scrolls, fresh, draw);
+                drop(child);
+                // (Growing from its field as it opens, and back into it as it closes)
+                ui.area_motion(super::Motion::grow(super::motion::origin_in(panel, field.center())));
                 ((), panel)
             });
             panel
@@ -433,7 +436,7 @@ fn bold(size: f32) -> SpanStyle {
 }
 
 /// A check mark in `r`, as Web UI's (`M6.5 12.5l3.5 3.5 7.5-8` in a 24 box), in strokes `color`.
-fn paint_check(ui: &mut Ui, r: Rect, color: Color) {
+pub(crate) fn paint_check(ui: &mut Ui, r: Rect, color: Color) {
     let at = |x: f32, y: f32| r.min + vec2(x / 24.0 * r.width(), y / 24.0 * r.height());
     let w = r.width() * 2.6 / 24.0 / 2.0;
     for (a, b) in [(at(6.5, 12.5), at(10.0, 16.0)), (at(10.0, 16.0), at(17.5, 8.0))] {

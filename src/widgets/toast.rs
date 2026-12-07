@@ -13,7 +13,9 @@ use crate::ui::{Sense, Ui};
 /// Where the toasts are kept, in the context's memory.
 const TOASTS: Id = Id(0x00fa_b51c_7057_0001);
 /// Seconds a toast slides in over.
-const SLIDE: f64 = 0.2;
+const SLIDE: f64 = super::animate::ENTER;
+/// How far a toast slides, coming and going.
+const SLIDE_BY: f32 = 40.0;
 
 /// A message to show for a while (`Context::toast`).
 #[derive(Clone, Debug, PartialEq)]
@@ -60,10 +62,20 @@ struct Shown {
     rect: Rect,
 }
 
+/// A toast gone (its time up, closed, or taken away), sliding and fading out where it was, taking
+/// nothing.
+struct Going {
+    toast: Toast,
+    rect: Rect,
+    /// When it started to go (its first frame drawn going).
+    since: Option<f64>,
+}
+
 /// The toasts being shown, oldest first.
 #[derive(Default)]
 pub struct Toasts {
     shown: Vec<Shown>,
+    going: Vec<Going>,
     next: u64,
     /// The last frame's time (time passes between frames), and its number.
     last_time: Option<f64>,
@@ -123,6 +135,14 @@ pub(crate) fn menu_closed(ctx: &mut Context, gone: impl FnOnce(&Context, Id) -> 
 }
 
 impl Toasts {
+    /// Toasts `gone` (drawn, unless motion is reduced: `still`) slide and fade out where they were.
+    fn go(&mut self, gone: Vec<Shown>, still: bool) {
+        if still {
+            return;
+        }
+        self.going.extend(gone.into_iter().filter(|s| s.rect != Rect::NOTHING).map(|s| Going { toast: s.toast, rect: s.rect, since: None }));
+    }
+
     /// How many are showing.
     pub fn len(&self) -> usize {
         self.shown.len()
@@ -147,7 +167,11 @@ impl Context {
 
     /// Takes toast `id` away.
     pub fn dismiss_toast(&mut self, id: u64) {
-        self.state::<Toasts>(TOASTS).shown.retain(|s| s.id != id);
+        let still = self.theme.reduce_motion;
+        let t = self.state::<Toasts>(TOASTS);
+        let (gone, kept): (Vec<Shown>, Vec<Shown>) = std::mem::take(&mut t.shown).into_iter().partition(|s| s.id == id);
+        t.shown = kept;
+        t.go(gone, still);
     }
 
     /// The toasts showing.
@@ -199,13 +223,25 @@ impl Ui<'_> {
                 s.left -= dt;
             }
         }
-        t.shown.retain(|s| s.left > 0.0);
+        let (gone, kept): (Vec<Shown>, Vec<Shown>) = std::mem::take(&mut t.shown).into_iter().partition(|s| s.left <= 0.0);
+        t.shown = kept;
+        t.go(gone, theme.reduce_motion);
+        self.toasts_going(&theme, now);
+        let t = self.ctx.state::<Toasts>(TOASTS);
         if t.shown.is_empty() {
             refocus(self.ctx, &drawn, on, &[]);
             return;
         }
         let list: Vec<(u64, Toast, f64)> = t.shown.iter().map(|s| (s.id, s.toast.clone(), s.born.unwrap_or(now))).collect();
-        self.ctx.output.needs_repaint = true;
+        // A frame while one slides in, else when the next one's time is up: none meanwhile (2026-12-07: frames were
+        // drawn without end while a toast showed)
+        let sliding = !theme.reduce_motion && list.iter().any(|(_, _, born)| now - born < SLIDE);
+        let next = t.shown.iter().map(|s| s.left).fold(f64::INFINITY, f64::min);
+        if sliding {
+            self.ctx.output.needs_repaint = true;
+        } else if next.is_finite() {
+            self.ctx.request_repaint_after(next.max(0.0));
+        }
         let screen = self.ctx.window_rect().unwrap_or(self.max_rect());
         let margin = 16.0;
         let pad = theme.group_padding;
@@ -227,7 +263,7 @@ impl Ui<'_> {
             }
             // Sliding in from the right as it comes (not when motion is reduced)
             let p = ((now - list[i].2) / SLIDE).clamp(0.0, 1.0) as f32;
-            let slide = if theme.reduce_motion { 0.0 } else { (1.0 - p) * (1.0 - p) * 40.0 };
+            let slide = if theme.reduce_motion { 0.0 } else { (1.0 - super::animate::ease_out(p)) * SLIDE_BY };
             rects[i] = Rect::from_min_size(vec2(screen.max.x - margin - w + slide, y - h), vec2(w, h));
             y -= h + 8.0;
         }
@@ -269,10 +305,47 @@ impl Ui<'_> {
         for (s, r) in t.shown.iter_mut().zip(rects) {
             s.rect = r;
         }
-        t.shown.retain(|s| !closed.contains(&s.id));
+        let (gone, kept): (Vec<Shown>, Vec<Shown>) = std::mem::take(&mut t.shown).into_iter().partition(|s| closed.contains(&s.id));
+        t.shown = kept;
+        t.go(gone, theme.reduce_motion);
         t.drawn = t.shown.iter().filter(|s| s.rect != Rect::NOTHING).map(|s| s.id).collect();
         let now = t.drawn.clone();
         refocus(self.ctx, &drawn, on, &now);
+    }
+}
+
+impl Ui<'_> {
+    /// Draws the toasts going, each sliding and fading out where it was (`EXIT`), over everything
+    /// and taking nothing; asks for frames until they've gone.
+    fn toasts_going(&mut self, theme: &crate::theme::Theme, now: f64) {
+        let t = self.ctx.state::<Toasts>(TOASTS);
+        for g in &mut t.going {
+            g.since.get_or_insert(now);
+        }
+        // (A clock gone back keeps them where they are)
+        let left = |g: &Going| 1.0 - ((now - g.since.unwrap_or(now)).max(0.0) / super::animate::EXIT) as f32;
+        t.going.retain(|g| left(g) > 0.0);
+        if t.going.is_empty() {
+            return;
+        }
+        let going: Vec<(Toast, Rect, f32)> = t.going.iter().map(|g| (g.toast.clone(), g.rect, super::animate::ease_out(left(g)))).collect();
+        self.ctx.output.needs_repaint = true;
+        let pad = theme.group_padding;
+        let close_w = theme.row_height;
+        let all = going.iter().fold(Rect::NOTHING, |a, (_, r, _)| a.union(r));
+        self.popup_area_at(TOASTS.with("going"), all, false, true, |ui| {
+            for (toast, r, shown) in &going {
+                let r = r.translate(vec2((1.0 - shown) * SLIDE_BY, 0.0));
+                let v = theme.variant(toast.variant);
+                let g = fit_lines(ui, &toast.text, theme.text_size, r.width() - pad * 2.0 - close_w - 4.0, r.height());
+                ui.with_opacity(*shown, |ui| {
+                    ui.ctx.painter.rect(LayerId::Popup, Rect::EVERYTHING, r, v.bg, theme.radius);
+                    ui.ctx.painter.rect(LayerId::Popup, Rect::EVERYTHING, Rect::from_min_size(r.min, vec2(4.0, r.height())), v.border, theme.radius);
+                    ui.ctx.painter.text(LayerId::Popup, Rect::EVERYTHING, r.min + vec2(pad + 2.0, pad), &g, v.text);
+                });
+            }
+            ((), all)
+        });
     }
 }
 
@@ -315,6 +388,43 @@ mod tests {
             ui.ctx().toast(Toast::error("Couldn't save"));
         }
         ui.show_toasts();
+    }
+
+    /// Once in, a toast asks for no frames until its time is up; closed, it slides out taking no
+    /// clicks (what's under it takes them at once), asking for frames only until it's gone.
+    #[test]
+    fn a_toast_asks_for_frames_only_while_it_moves() {
+        let mut h = Harness::new_state(
+            |ui, n: &mut u32| {
+                let behind = Rect::from_min_max(vec2(400.0, 300.0), vec2(800.0, 600.0));
+                let r = ui.interact(behind, ui.make_id("behind"), Sense::CLICK);
+                ui.access(&r, Role::Button, "Behind");
+                if r.clicked {
+                    *n += 1;
+                }
+                ui.show_toasts();
+            },
+            0,
+        );
+        h.ctx().toast(Toast::new("Saved").duration(30.0));
+        h.step();
+        assert!(h.output().needs_repaint, "sliding in");
+        h.steps((SLIDE * 60.0) as usize + 2);
+        assert!(!h.output().needs_repaint, "in, and still");
+        let wait = h.output().repaint_after.expect("a frame when its time is up");
+        assert!(wait > 25.0 && wait <= 30.0, "{wait}");
+        let toast = h.get(Role::Status, "Saved").rect;
+        h.ctx().dismiss_toast(1);
+        h.step();
+        assert!(h.query(Role::Status, "Saved").is_none(), "gone for a screen reader at once");
+        assert!(h.output().needs_repaint, "sliding out");
+        h.click_at(toast.center());
+        assert_eq!(*h.state(), 1, "what's under it took the click");
+        // (The pointer off what it clicked, where no tooltip waits)
+        h.hover_at(vec2(10.0, 10.0));
+        h.steps((super::super::animate::EXIT * 60.0) as usize + 2);
+        assert!(!h.output().needs_repaint, "gone");
+        assert!(h.output().repaint_after.is_none());
     }
 
     #[test]

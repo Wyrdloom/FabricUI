@@ -94,7 +94,7 @@ impl Ui<'_> {
         let stops = self.ctx.memory.focus_order.len();
         // (Its parts keep their ids whether it scrolls or not, so focus on one stays)
         let opened = r.clicked;
-        let ((_, measured), frame) = self.with_access_parent(id, |ui| ui.popup_ui(popup_id, rect, |ui| super::dialog::scroll_capped(ui, popup_id.with("scroll"), height, scrolls, opened, |ui| {
+        let ((_, measured), frame) = self.with_access_parent(id, |ui| ui.popup_ui_from(popup_id, rect, field.center(), |ui| super::dialog::scroll_capped(ui, popup_id.with("scroll"), height, scrolls, opened, |ui| {
             let full = ui.available_width();
             let sv_rect = ui.allocate(vec2(full - 28.0, 120.0));
             let hue_rect = Rect::from_min_size(vec2(sv_rect.max.x + 8.0, sv_rect.min.y), vec2(20.0, 120.0));

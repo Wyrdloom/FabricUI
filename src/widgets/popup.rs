@@ -75,6 +75,12 @@ impl Ui<'_> {
     /// as dropdowns and menus are, as tall as what `f` places. The area is recorded so widgets
     /// under it ignore the pointer next frame.
     pub(crate) fn popup_ui<R>(&mut self, id: Id, rect: Rect, f: impl FnOnce(&mut Ui) -> R) -> (R, Rect) {
+        self.popup_ui_from(id, rect, rect.min, f)
+    }
+
+    /// `popup_ui`, opened from `from` (its field's middle, the pointer it opened at): it grows
+    /// from there as it opens, and shrinks back there as it closes (`Motion::grow`).
+    pub(crate) fn popup_ui_from<R>(&mut self, id: Id, rect: Rect, from: crate::geom::Vec2, f: impl FnOnce(&mut Ui) -> R) -> (R, Rect) {
         let theme = self.theme().clone();
         let area = self.ctx.painter.begin_area(id, false);
         self.ctx.painter.set_area_scope(area, self.focus_scope);
@@ -98,6 +104,7 @@ impl Ui<'_> {
         let frame = Rect::from_min_max(rect.min, vec2(rect.max.x, used.max.y.max(rect.min.y) + pad));
         self.ctx.painter.fill_placeholder(LayerId::Popup, bg, frame, theme.popup_bg, theme.radius);
         self.ctx.painter.rect_stroke(LayerId::Popup, Rect::EVERYTHING, frame, theme.separator, theme.radius, 1.0);
+        super::motion::ask(self.ctx, area, super::Motion::grow(super::motion::origin_in(frame, from)), 0);
         self.ctx.painter.end_area(area, frame);
         self.ctx.memory.popup_rects.push((id, frame));
         (r, frame)
@@ -334,7 +341,7 @@ impl Ui<'_> {
             // (Its options keep their ids whether it scrolls or not, so focus on one stays as the
             // window's size changes; 2026-12-03: it was lost, and the list scrolled again from
             // where the wheel had left it)
-            let (_, frame) = self.with_access_parent(list, |ui| ui.popup_ui(list, rect, |ui| super::dialog::scroll_capped(ui, list.with("scroll"), height, scrolls, r.clicked, rows)));
+            let (_, frame) = self.with_access_parent(list, |ui| ui.popup_ui_from(list, rect, field.center(), |ui| super::dialog::scroll_capped(ui, list.with("scroll"), height, scrolls, r.clicked, rows)));
             // (A screen reader is told where it is, as it's placed with no height)
             self.set_access_rect(list, frame);
             if let Some(i) = picked {
@@ -460,7 +467,7 @@ impl Ui<'_> {
             }
         };
         let scrolls = content > height;
-        let (_, frame) = self.with_access_parent(list, |ui| ui.popup_ui(list, rect, |ui| super::dialog::scroll_capped(ui, list.with("scroll"), height, scrolls, fresh, rows)));
+        let (_, frame) = self.with_access_parent(list, |ui| ui.popup_ui_from(list, rect, anchor.center(), |ui| super::dialog::scroll_capped(ui, list.with("scroll"), height, scrolls, fresh, rows)));
         self.set_access_rect(list, frame);
         state.filter = filter;
         state.items = self.ctx.memory.focus_order.get(stops..).unwrap_or_default().iter().map(|(id, _)| *id).collect();
@@ -555,6 +562,8 @@ impl Ui<'_> {
         self.ctx.painter.rect(LayerId::Tooltip, Rect::EVERYTHING, r, theme.tooltip_bg, theme.radius);
         self.ctx.painter.rect_stroke(LayerId::Tooltip, Rect::EVERYTHING, r, theme.separator, theme.radius, 1.0);
         self.ctx.painter.text(LayerId::Tooltip, Rect::EVERYTHING, r.min + vec2(pad, pad), &g, theme.text);
+        // (Growing a little from the pointer, and fading)
+        super::motion::ask(self.ctx, area, super::Motion::grow(super::motion::origin_in(r, p)).from_scale(0.96), 0);
         self.ctx.painter.end_area(area, r);
     }
 }
@@ -946,7 +955,9 @@ mod tests {
         // A click on its surface, in its own coordinates, picks the option there
         h.click_popup_at(list.id, high.center() - popup.rect.min);
         assert_eq!(h.state().0, 2);
-        assert!(h.output().popups.is_empty(), "picking closes it");
+        // (Drawn going for a moment, taking nothing)
+        assert!(h.ctx().popup_rects().is_empty(), "picking closes it");
+        assert!(h.query(Role::ListBox, "Quality").is_none());
         // A context menu comes out the same way
         h.right_click(Role::Button, "Document");
         let menu = h.get(Role::Menu, "");
@@ -1258,6 +1269,10 @@ mod tests {
         assert_eq!(h.state().2, 1, "the page's, elsewhere in the area");
         h.click_at(vec2(320.0, 220.0)).steps(2);
         assert_eq!(h.state().0, 1, "what's under it keeps the pointer beside the bubble");
+        // (And it's on a popup only on the bubble, for an app asking: Task Proxy's floating drawers close on a press
+        // anywhere else, 2026-12-07)
+        assert!(h.ctx().on_popup(vec2(540.0, 360.0)), "on the bubble");
+        assert!(!h.ctx().on_popup(vec2(320.0, 220.0)), "beside it");
     }
 
     #[test]

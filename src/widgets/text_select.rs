@@ -255,7 +255,9 @@ pub(crate) fn end_frame(ctx: &mut Context) {
 fn press(ctx: &mut Context, entries: &[Entry], pointer: Option<Vec2>) {
     let Some(p) = pointer else { return };
     let mem = &ctx.memory;
-    let on_popup = mem.popup_rects.iter().any(|(_, r)| r.contains(p));
+    // (Only where a popup takes the pointer: a floating bubble's area or the gaps between toasts
+    // are the page's)
+    let on_popup = crate::context::on_popup_in(&mem.popup_rects, &mem.popup_hits, p);
     let taken = mem.active.is_some_and(|a| !ctx.text_select.through.contains(&a));
     let (number, now, shift) = (mem.presses, ctx.input.click_time(), ctx.input.modifiers.shift);
     let s = &mut ctx.text_select;
@@ -502,6 +504,25 @@ mod tests {
         assert_eq!(h.get(Role::Label, "Some text here").text_selection, None);
         h.drag_at(at(r, 1.0), vec2(r.max.x - 1.0, r.center().y), 4);
         h.press(Key::Escape);
+        assert_eq!(copy(&mut h), None);
+    }
+
+    /// A popup over the page that takes the pointer only on parts of it (a floating bubble): a press beside them is
+    /// the page's, and clears the selection (2026-12-07: it was taken as a press on a popup, which keeps it).
+    #[test]
+    fn a_click_beside_a_floating_bubble_clears_the_selection() {
+        let mut h = Harness::new(|ui| {
+            ui.label("Some text here");
+            ui.add_space(40.0);
+            ui.label("End");
+            let whole = ui.max_rect();
+            let bubble = Rect::from_min_size(whole.max - vec2(60.0, 30.0), vec2(50.0, 20.0));
+            ui.floating_parts("bubble", whole, |_| ((), vec![bubble]));
+        });
+        let r = h.get(Role::Label, "Some text here").rect;
+        h.drag_at(at(r, 1.0), vec2(r.max.x - 1.0, r.center().y), 4);
+        assert_eq!(copy(&mut h).as_deref(), Some("Some text here"));
+        h.click_at(vec2(r.min.x + 2.0, r.max.y + 20.0));
         assert_eq!(copy(&mut h), None);
     }
 

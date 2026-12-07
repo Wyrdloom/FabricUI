@@ -7,6 +7,14 @@ use crate::ui::Ui;
 /// Web UI's transitions' length (its `0.25s`–`0.3s`), in seconds: a sensible `animate_bool` time.
 pub const TRANSITION: f64 = 0.28;
 
+/// How long something floating takes to come (a menu, a dialog, a drawer), in seconds: quick, as
+/// a desktop's windows open. Eased out: fast at first, settling as it arrives.
+pub const ENTER: f64 = 0.2;
+
+/// How long something floating takes to go, in seconds: a little quicker than it came, eased in
+/// (slow to leave, then gone).
+pub const EXIT: f64 = 0.15;
+
 /// Where an `animate_bool` is: how far toward on (0 to 1, at a steady pace), and when it was
 /// last drawn.
 #[derive(Default)]
@@ -28,9 +36,17 @@ impl Ui<'_> {
     /// it's asked it's where `on` is, with nothing to animate. While it's between, the next frame
     /// is asked for; with reduced motion (`Theme::reduce_motion`) it's where `on` is at once.
     pub fn animate_bool(&mut self, id_source: impl std::hash::Hash, on: bool, seconds: f64) -> f32 {
+        self.animate_bool_timed(id_source, on, seconds, seconds)
+    }
+
+    /// `animate_bool`, taking `enter` seconds to go on and `exit` to go off (`ENTER` and `EXIT`
+    /// for something floating coming and going). Eased out going on and in going off: what comes
+    /// arrives softly, and what goes leaves slowly then quickly.
+    pub fn animate_bool_timed(&mut self, id_source: impl std::hash::Hash, on: bool, enter: f64, exit: f64) -> f32 {
         let id = self.make_id(id_source);
         let now = self.ctx.input().time;
         let target = if on { 1.0 } else { 0.0 };
+        let seconds = if on { enter } else { exit };
         let still = self.theme().reduce_motion || !seconds.is_finite() || seconds <= 0.0;
         let st = self.ctx.state::<Animation>(id);
         if !st.started || still {
@@ -44,6 +60,7 @@ impl Ui<'_> {
         if at != target {
             self.ctx.output.needs_repaint = true;
         }
+        // (`ease_out` of how far on it is: going back off, that's slow to leave then quick)
         ease_out(at as f32)
     }
 

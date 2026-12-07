@@ -349,6 +349,8 @@ impl<'a> Dialog<'a> {
             if self.modal {
                 ui.ctx.painter.rect(LayerId::Popup, Rect::EVERYTHING, screen, theme.modal_backdrop, 0.0);
             }
+            // (What's drawn from here on is its box, which grows as it opens; the backdrop only fades)
+            let boxed = ui.ctx.painter.target_len(LayerId::Popup);
             let bg = ui.ctx.painter.placeholder(LayerId::Popup, Rect::EVERYTHING);
             let role = if self.alert { Role::AlertDialog } else { Role::Dialog };
             let node = ui.access_node(id, Rect::from_min_size(pos, vec2(w, st.size.y)), role, self.title);
@@ -396,6 +398,8 @@ impl<'a> Dialog<'a> {
             ui.ctx.painter.fill_placeholder(LayerId::Popup, bg, frame, theme.popup_bg, theme.radius);
             ui.ctx.painter.rect_stroke(LayerId::Popup, Rect::EVERYTHING, frame, theme.separator, theme.radius, 1.0);
             ui.set_access_rect(id, frame);
+            // It grows from the window's middle as it opens, and shrinks back there as it closes
+            ui.area_motion_from(super::Motion::grow(frame.center()), boxed);
             ((r, frame), if self.modal { screen } else { frame })
         });
         let stack = ui.ctx.state::<DialogStack>(DIALOGS);

@@ -526,7 +526,7 @@ impl Ui<'_> {
         let rect = Rect::from_min_size(pos, vec2(w, 0.0));
         self.access_node(level, rect, Role::Menu, label);
         rt(self.ctx).stack.push(LevelFrame { root: root_id, level, depth, hi, items: Vec::new(), width: 0.0, reveal: focus_hi || reveal, held_choice });
-        let ((r, content), frame) = self.with_access_parent(level, |ui| ui.popup_ui(level, rect, |ui| super::dialog::scroll_capped(ui, level.with("scroll"), max_h, scrolls, fresh, f)));
+        let ((r, content), frame) = self.with_access_parent(level, |ui| ui.popup_ui_from(level, rect, at, |ui| super::dialog::scroll_capped(ui, level.with("scroll"), max_h, scrolls, fresh, f)));
         let lf = rt(self.ctx).stack.pop().expect("the level pushed above");
         self.set_access_rect(level, frame);
         let count = lf.items.len() as u32;

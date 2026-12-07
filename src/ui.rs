@@ -2185,7 +2185,8 @@ mod tests {
         frame(&mut ctx, UiInput::default(), &mut open, &mut rgba);
         let out = frame(&mut ctx, UiInput::default(), &mut open, &mut rgba);
         let dialog = out.access.find(Role::Dialog, "Modal").unwrap().id;
-        assert_eq!(out.popups.len(), 1, "the dialog only");
+        // (The picker drawn going, under the dialog, taking nothing)
+        assert_eq!(ctx.popup_rects().len(), 1, "the dialog only");
         assert_eq!(out.popups.last().unwrap().id, dialog);
         assert_eq!(out.access.find(Role::ColorWell, "Colour").unwrap().expanded, Some(false), "the picker closed");
         assert_eq!(ctx.popup_rects().last().unwrap().0, dialog, "and the dialog is hit");

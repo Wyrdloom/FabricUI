@@ -807,7 +807,7 @@ version = "0.1.56"
 
 [[package]]
 name = "fabric_gtk"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "fabric_ui",
  "gtk",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.73"
+version = "0.1.74"
 dependencies = [
  "accesskit",
  "accesskit_winit",

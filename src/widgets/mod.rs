@@ -3,7 +3,8 @@
 //! - text: `label`, `heading`, `small`, `weak`, `colored_label`, `wrapped_label`
 //! - rich text: `rich_label` (spans of their own weight, slant, size and colour, inline code,
 //!   links, headings), `selectable_label` (text to select and copy with the keyboard too),
-//!   `markdown` (markdown read into rich text, or into blocks with `markdown_blocks`)
+//!   `markdown` (markdown read into rich text, or into blocks with `markdown_blocks`),
+//!   `markdown_view` (those blocks drawn as GitHub's rendered markdown reads, `MarkdownStyle`)
 //! - selecting text: every label, heading and rich text is selected with the mouse and copied
 //!   as a browser's page text is, across the text widgets of a region (`text_region`,
 //!   `unselectable_text`; see `text_select`)
@@ -22,7 +23,8 @@
 //!   `menu_check`, `menu_separator`
 //! - dialogs: `dialog`, `Dialog`, `confirm_dialog`
 //! - animation: `animate_bool` (a value easing between two states on the frames' clock),
-//!   `with_opacity` (what a closure draws, faded)
+//!   `with_opacity` (what a closure draws, faded); popups, dialogs, tooltips and floating areas
+//!   come and go as a desktop's windows do (`motion`: `Motion`, `area_motion`, `transformed`)
 //! - messages: `Toasts` (`show_toasts`), `action_row`, `action_note`, `clear_action_note`
 //! - drag and drop: `drag_source`, `drop_target`
 //! - `badge`, `icon`, `icon_button` (`Icon`, from SVG path data or Web UI's icons)
@@ -40,12 +42,14 @@ pub(crate) mod dnd;
 mod icon;
 mod icon_style;
 mod menu;
+pub mod motion;
 mod note;
 mod number_field;
 mod pagination;
 mod picture_switch;
 mod popup;
 mod markdown;
+mod markdown_view;
 mod rich_text;
 mod split;
 mod tab_bar;
@@ -139,6 +143,7 @@ pub(crate) fn forget_within(v: &mut dyn std::any::Any, now: u64, after: u64) {
 }
 
 pub(crate) use menu::end_frame as menu_end_frame;
+pub(crate) use motion::end_frame as motion_end_frame;
 
 pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, CodeTheme, Completion, CompletionRequest, Diagnostic, EditorEvent, FoldRange, Severity, Signature, TokenUnits, code_class};
 pub use containers::CollapsingResponse;
@@ -149,10 +154,12 @@ pub use split::{CollapsingSplitResponse, SplitDirection, SplitOptions, SplitPane
 pub use tab_bar::{TabBarOptions, TabBarResponse};
 pub use table::{Column, RowDetail, TableCell, TableResponse, TableSort};
 pub use tree::TreeResponse;
-pub use markdown::{ColumnAlign, LineBreaks, MarkdownBlock, MarkdownLinks, MarkdownOptions, markdown, markdown_blocks, markdown_with, markdown_with_options};
+pub use markdown::{ColumnAlign, LineBreaks, ListItem, MarkdownBlock, MarkdownLinks, MarkdownOptions, markdown, markdown_blocks, markdown_with, markdown_with_options};
+pub use markdown_view::{MarkdownHooks, MarkdownStyle};
 pub use rich_text::{RichResponse, RichSpan, RichText};
 pub use terminal::{Cell, CellFlags, CursorShape, GridPoint, TermColor, TerminalCursor, TerminalGrid, TerminalInput, TerminalResponse, TerminalTheme, TerminalViewState, is_wide};
 pub use dialog::Dialog;
+pub use motion::Motion;
 pub use icon::{Icon, IconError, Shade};
 pub(crate) use icon::{svg_color, tag_end};
 pub use icon_style::{IconColors, IconFlip, IconLayer, IconShape, IconSpec, IconStyle, ShadeMix, mix};
