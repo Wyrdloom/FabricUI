@@ -3,6 +3,16 @@
 
 pub use fabric_text::{Atlas, AtlasHeld, AtlasUpdate, DEFAULT_FONT, Decoration, DecorationKind, FontId, Fonts, Galley, PlacedGlyph, Row, SharedGalley, SpanStyle, cluster_starts};
 
+/// Fonts for unit tests: never the system's (`set_system_fonts(false)`), so a test needs no
+/// fonts installed and draws the same on every machine, whatever features are on. A context
+/// made in a unit test (`Context::new`) starts with these.
+#[cfg(test)]
+pub(crate) fn test_fonts() -> Fonts {
+    let mut fonts = Fonts::new();
+    fonts.set_system_fonts(false);
+    fonts
+}
+
 #[cfg(test)]
 mod tests {
     use crate::context::Context;
@@ -12,7 +22,7 @@ mod tests {
     #[test]
     fn text_left_out_for_want_of_room_asks_for_a_frame_later_and_is_drawn_then() {
         let mut ctx = Context::new();
-        let mut fonts = super::Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         fonts.set_system_fonts(false);
         ctx.fonts = fonts;
         let all: String = ('!'..='~').collect();

@@ -7,10 +7,8 @@
 #[test]
 fn every_example_draws_again_while_input_waits() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        // (Not in the crate's package)
-        return;
-    };
+    // (In the crate's package too: its exclude leaves the examples in)
+    let entries = std::fs::read_dir(&dir).expect("the examples' folder");
     let mut loops = 0;
     let mut wrong = Vec::new();
     for entry in entries {

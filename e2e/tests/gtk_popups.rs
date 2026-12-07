@@ -1,16 +1,17 @@
+#![cfg(target_os = "linux")]
 //! An area that is one narrow part of a window shows its popups over the rest of the window
 //! (`FabricArea::show_popups_over`), each whole in a widget of its own where the frame placed it,
 //! not cut off at the area's edges: clicks and typing there reach the popup's widgets, and a
 //! press elsewhere in the window closes it.
 //!
-//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU:
-//! without either it says so and checks nothing, as the offscreen renderer's tests do.
+//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU, and
+//! fails without either.
 
-use fabric_gtk::FabricArea;
+use fabric_gtk::{FabricArea, gtk};
 use fabric_ui::{FrameOutput, Rect, Role, Vec2, vec2};
-use gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
-use gtk::prelude::*;
-use gtk::{cairo, gdk};
+use fabric_gtk::gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
+use fabric_gtk::gtk::prelude::*;
+use fabric_gtk::gtk::{cairo, gdk};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -84,10 +85,7 @@ struct App {
 
 #[test]
 fn a_popup_from_a_narrow_area_is_shown_whole_over_the_window_and_takes_clicks_and_keys() {
-    if let Err(e) = gtk::init() {
-        println!("skipped: GTK couldn't start: {e}");
-        return;
-    }
+    gtk::init().expect("GTK starts (a display)");
     let names: Vec<String> = (0..30).map(|i| format!("Option {i}")).collect();
     let app: Rc<RefCell<App>> = Rc::default();
     // A strip 40 points tall across the top of a window 300 tall, as a header is
@@ -108,13 +106,7 @@ fn a_popup_from_a_narrow_area_is_shown_whole_over_the_window_and_takes_clicks_an
             });
         })
     };
-    let strip = match strip {
-        Ok(f) => f,
-        Err(e) => {
-            println!("skipped: {e}");
-            return;
-        }
-    };
+    let strip = strip.expect("a GPU");
     let last: Rc<RefCell<FrameOutput>> = Rc::default();
     strip.on_output({
         let last = last.clone();

@@ -405,7 +405,11 @@ impl Context {
     pub fn new() -> Context {
         Context {
             theme: Theme::default(),
+            // (Never the system's fonts in this crate's unit tests, which need nothing installed)
+            #[cfg(not(test))]
             fonts: Fonts::new(),
+            #[cfg(test)]
+            fonts: crate::text::test_fonts(),
             input: UiInput::default(),
             memory: Memory::default(),
             painter: Painter::default(),
@@ -1610,7 +1614,7 @@ mod tests {
         kept.set_pixels_per_point(2.0);
         let mut swapped = Context::new();
         swapped.set_pixels_per_point(2.0);
-        swapped.fonts = Fonts::new();
+        swapped.fonts = crate::text::test_fonts();
         assert_eq!(glyph_area(&mut swapped), glyph_area(&mut kept), "drawn at 2 pixels per point, as the context says");
     }
 
@@ -1878,7 +1882,7 @@ mod tests {
         assert_eq!(h.ctx().theme.heading_font, Some(cjk));
         // Other fonts, changed as often (the harness turns the system's off too), whose second
         // font is another family: the heading font isn't among them
-        let mut other = crate::text::Fonts::new();
+        let mut other = crate::text::test_fonts();
         other.set_system_fonts(false);
         other.set_system_fonts(false);
         assert_eq!(other.add_font(crate::text::DEFAULT_FONT).unwrap(), cjk, "the same FontId, another family");

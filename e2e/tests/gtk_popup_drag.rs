@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! A popup shown in a widget of its own (`FabricArea::show_popups_over`) that's dragged by a part
 //! of itself (a panel moved by its header) stays under the pointer at the place it was taken by,
 //! however the pointer moves: GTK gives the pointer in the popup widget's points, from where that
@@ -6,14 +7,14 @@
 //! pointer: each frame drawn before the next motion moved it on by as much again, and it jumped
 //! about the window while dragged.)
 //!
-//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU:
-//! without either it says so and checks nothing, as the offscreen renderer's tests do.
+//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU, and
+//! fails without either.
 
-use fabric_gtk::FabricArea;
+use fabric_gtk::{FabricArea, gtk};
 use fabric_ui::{Rect, Role, Sense, Vec2, vec2};
-use gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
-use gtk::prelude::*;
-use gtk::{cairo, gdk};
+use fabric_gtk::gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
+use fabric_gtk::gtk::prelude::*;
+use fabric_gtk::gtk::{cairo, gdk};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -53,10 +54,7 @@ struct Panel {
 
 #[test]
 fn a_popup_dragged_by_its_header_stays_under_the_pointer() {
-    if let Err(e) = gtk::init() {
-        println!("skipped: GTK couldn't start: {e}");
-        return;
-    }
+    gtk::init().expect("GTK starts (a display)");
     let panel = Rc::new(Panel { at: Cell::new(vec2(40.0, 40.0)), grab: Cell::new(None) });
     let area = {
         let panel = panel.clone();
@@ -82,13 +80,7 @@ fn a_popup_dragged_by_its_header_stays_under_the_pointer() {
             });
         })
     };
-    let area = match area {
-        Ok(a) => a,
-        Err(e) => {
-            println!("skipped: {e}");
-            return;
-        }
-    };
+    let area = area.expect("a GPU");
     let overlay = gtk::Overlay::new();
     overlay.add(area.widget());
     let window = gtk::OffscreenWindow::new();

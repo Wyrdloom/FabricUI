@@ -28,23 +28,37 @@
 //! in a layer of a window-wide `gtk::Overlay`, rather than cut off at its own edges.
 //!
 //! GTK is only on Linux, so on other systems the crate has only [`convert`] and [`GtkInput`]
-//! (plain functions over GDK's numbers). Apps add it as a Linux dependency of their own.
+//! (plain functions over GDK's numbers). Apps add it as a Linux dependency of their own. The
+//! `gtk` feature (on by default) is the area itself; without it the crate builds with no GTK
+//! installed, which is how its unit tests run (`cargo test -p fabric_gtk --no-default-features`).
+//! What the area decides is in GTK-free modules those tests check, and the checks in real GTK
+//! windows are Fabric UI's end-to-end tests (the `fabric_ui_e2e` crate).
 
 pub mod convert;
+mod frames;
 mod input;
-#[cfg(target_os = "linux")]
+mod waiting;
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 mod area;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 mod gpu;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 mod present;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 mod wayland;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 pub use area::{FabricArea, WeakFabricArea};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 pub use gpu::Gpu;
 pub use input::{GtkInput, KeyMark};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 pub use gtk;
+
+/// Checks of the area's insides in real GTK windows, for Fabric UI's end-to-end tests (the
+/// `fabric_ui_e2e` crate, with the `e2e` feature). Not part of the API.
+#[cfg(all(target_os = "linux", feature = "e2e"))]
+#[doc(hidden)]
+pub mod e2e {
+    pub use crate::area::e2e::*;
+}

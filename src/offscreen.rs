@@ -7,6 +7,9 @@
 //! let out = ctx.run(input, screen, |ui| { ui.button("Save"); });
 //! let pixels = image.render(&mut ctx.fonts, &out, ctx.pixels_per_point(), Color::BLACK)?;
 //! ```
+//!
+//! `FrameRenderer` is what both this and the CPU's `software::SoftwareRenderer` do: tests draw
+//! with the software one, which needs no GPU, and an app takes either.
 
 use crate::context::FrameOutput;
 use crate::geom::Color;
@@ -83,6 +86,29 @@ pub struct Layer<'a> {
 impl<'a> Layer<'a> {
     pub fn new(fonts: &'a mut Fonts, output: &'a FrameOutput) -> Layer<'a> {
         Layer { fonts, output }
+    }
+}
+
+/// What draws frames into an image in memory: the GPU (`OffscreenRenderer`) or the CPU
+/// (`software::SoftwareRenderer`, which tests use, needing no GPU). Both give the same image
+/// (`ImageFormat`) for the same frames, though not to the exact pixel.
+pub trait FrameRenderer {
+    fn format(&self) -> ImageFormat;
+    /// The image's size in pixels.
+    fn size(&self) -> [u32; 2];
+    /// Sets the image's size in pixels (each at least 1).
+    fn set_size(&mut self, size_px: [u32; 2]);
+    /// The largest side of an image, or of a texture drawn into it, in pixels (the device's).
+    fn max_side(&self) -> u32;
+    /// Draws several frames one over the other in order over `clear` (see
+    /// `OffscreenRenderer::render_layers`).
+    fn render_layers(&mut self, layers: &mut [Layer<'_>], ppp: f32, clear: Color) -> Result<&[u8], OffscreenError>;
+    /// Draws a frame laid out elsewhere, its glyph atlas as `updates` (see
+    /// `OffscreenRenderer::render_with_updates`).
+    fn render_with_updates(&mut self, updates: &[crate::text::AtlasUpdate], output: &FrameOutput, ppp: f32, clear: Color) -> Result<&[u8], OffscreenError>;
+    /// Draws a frame laid out at `ppp` pixels per point over `clear`, and returns the image.
+    fn render(&mut self, fonts: &mut Fonts, output: &FrameOutput, ppp: f32, clear: Color) -> Result<&[u8], OffscreenError> {
+        self.render_layers(&mut [Layer::new(fonts, output)], ppp, clear)
     }
 }
 
@@ -174,7 +200,7 @@ impl OffscreenRenderer {
         for (layer, renderer) in layers.iter_mut().zip(self.renderers.iter_mut()) {
             renderer.prepare(&self.device, &self.queue, layer.fonts, layer.output, size, ppp);
         }
-        self.paint(layers.len(), clear)
+        self.paint_prepared(layers.len(), clear)
     }
 
     /// Like `render`, for a frame laid out elsewhere (a remote frame, `remote::FrameDecoder`): the
@@ -185,11 +211,13 @@ impl OffscreenRenderer {
         target_layout(size, limits.max_texture_dimension_2d, limits.max_buffer_size)?;
         self.renderer(0);
         self.renderers[0].prepare_with_updates(&self.device, &self.queue, updates, output, size, ppp);
-        self.paint(1, clear)
+        self.paint_prepared(1, clear)
     }
 
-    /// Draws the first `count` renderers' prepared frames over `clear`, and returns the image.
-    fn paint(&mut self, count: usize, clear: Color) -> Result<&[u8], OffscreenError> {
+    /// Draws the first `count` renderers' frames as they were last prepared (each `renderer(i)`'s
+    /// `prepare` or `prepare_with_updates`, for renderers given the atlas as updates) over
+    /// `clear`, and returns the image.
+    pub fn paint_prepared(&mut self, count: usize, clear: Color) -> Result<&[u8], OffscreenError> {
         let size = self.size;
         let limits = self.device.limits();
         let (stride, buffer_size) = target_layout(size, limits.max_texture_dimension_2d, limits.max_buffer_size)?;
@@ -206,7 +234,7 @@ impl OffscreenRenderer {
                 })],
                 ..Default::default()
             });
-            for renderer in &self.renderers[..count] {
+            for renderer in self.renderers.iter().take(count) {
                 renderer.paint(&mut pass, size);
             }
         }
@@ -235,6 +263,32 @@ impl OffscreenRenderer {
         }
         target.buffer.unmap();
         Ok(&self.pixels)
+    }
+}
+
+impl FrameRenderer for OffscreenRenderer {
+    fn format(&self) -> ImageFormat {
+        self.format
+    }
+
+    fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    fn set_size(&mut self, size_px: [u32; 2]) {
+        OffscreenRenderer::set_size(self, size_px);
+    }
+
+    fn max_side(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    fn render_layers(&mut self, layers: &mut [Layer<'_>], ppp: f32, clear: Color) -> Result<&[u8], OffscreenError> {
+        OffscreenRenderer::render_layers(self, layers, ppp, clear)
+    }
+
+    fn render_with_updates(&mut self, updates: &[crate::text::AtlasUpdate], output: &FrameOutput, ppp: f32, clear: Color) -> Result<&[u8], OffscreenError> {
+        OffscreenRenderer::render_with_updates(self, updates, output, ppp, clear)
     }
 }
 
@@ -270,7 +324,7 @@ fn padded_stride(width: u32) -> Option<u32> {
 /// The readback buffer's stride and size for an image `size` pixels in size, or `TooLarge` when
 /// a side is past `max_side` (the device's largest 2D texture) or the buffer past `max_buffer`
 /// bytes, before anything is made: wgpu stops the program for a texture or buffer too large.
-fn target_layout(size: [u32; 2], max_side: u32, max_buffer: u64) -> Result<(u32, u64), OffscreenError> {
+pub(crate) fn target_layout(size: [u32; 2], max_side: u32, max_buffer: u64) -> Result<(u32, u64), OffscreenError> {
     let too_large = OffscreenError::TooLarge { size, max_side, max_buffer };
     if size[0] > max_side || size[1] > max_side {
         return Err(too_large);
@@ -347,9 +401,10 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::Context;
+    use crate::context::{Context, ImageData};
     use crate::geom::{Rect, vec2};
     use crate::input::UiInput;
+    use crate::software::SoftwareRenderer;
 
     #[test]
     fn rows_are_padded_to_what_wgpu_copies_and_unpadded_after() {
@@ -389,10 +444,13 @@ mod tests {
         assert_eq!(target_layout([u32::MAX, u32::MAX], u32::MAX, u64::MAX), Err(any));
     }
 
+    // The tests below draw with the software renderer, which draws as the GPU's pipeline does
+    // and needs no GPU; the end-to-end tests (e2e/tests/offscreen.rs) check the same on wgpu.
+
     #[test]
     fn rendering_larger_than_the_device_allows_is_an_error() {
-        let Some(mut image) = renderer([40, 40], ImageFormat::Rgba8) else { return };
-        let side = image.device().limits().max_texture_dimension_2d;
+        let mut image = renderer([40, 40], ImageFormat::Rgba8);
+        let side = image.max_side();
         let mut ctx = Context::new();
         let out = frame(&mut ctx, [40.0, 40.0]);
         image.set_size([side + 1, 1]);
@@ -418,7 +476,7 @@ mod tests {
     /// (the shader turns each glyph as the painter placed it).
     #[test]
     fn turned_text_is_drawn_turned() {
-        let Some(mut image) = renderer([120, 120], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([120, 120], ImageFormat::Rgba8);
         let mut ctx = Context::new();
         let mut draw = |angle: f32| {
             let out = ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(120.0, 120.0)), |ui| {
@@ -441,7 +499,7 @@ mod tests {
     /// A frame sent as remote frame bytes draws as the frame itself does.
     #[test]
     fn a_remote_frame_draws_as_it_was_drawn() {
-        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([80, 40], ImageFormat::Rgba8);
         let mut ctx = Context::new();
         let out = ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0)), |ui| {
             let g = ui.layout_text("MMM", 16.0, None);
@@ -451,7 +509,7 @@ mod tests {
         let bytes = crate::remote::FrameEncoder::new().encode(&out, &mut ctx.fonts, [80.0, 40.0], 1.0).expect("a frame");
         let mut decoder = crate::remote::FrameDecoder::new();
         let decoded = decoder.decode(&bytes).expect("read back");
-        let mut elsewhere = renderer([80, 40], ImageFormat::Rgba8).expect("a second renderer");
+        let mut elsewhere = renderer([80, 40], ImageFormat::Rgba8);
         let there = elsewhere.render_with_updates(&decoded.atlas_updates, decoded.output, 1.0, Color::BLACK).expect("drawn");
         assert_eq!(drawn_bounds(there, 80), drawn_bounds(&here, 80));
         assert!(drawn_bounds(there, 80).0 < 80, "the text is drawn");
@@ -460,6 +518,7 @@ mod tests {
     #[test]
     fn sizes_are_at_least_a_pixel() {
         assert_eq!(clamp_size([0, 30]), [1, 30]);
+        assert_eq!(renderer([0, 30], ImageFormat::Rgba8).size(), [1, 30]);
     }
 
     #[test]
@@ -478,15 +537,14 @@ mod tests {
         assert_eq!(v, 7);
     }
 
-    /// A headless renderer, or None (with a note) on a machine with no GPU adapter.
-    fn renderer(size: [u32; 2], format: ImageFormat) -> Option<OffscreenRenderer> {
-        match OffscreenRenderer::headless(size, format) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                println!("skipped: {e}");
-                None
-            }
-        }
+    /// A renderer drawing on the CPU, as the GPU's does.
+    fn renderer(size: [u32; 2], format: ImageFormat) -> SoftwareRenderer {
+        SoftwareRenderer::new(size, format)
+    }
+
+    /// One blue pixel, an image of the app's own.
+    fn blue() -> ImageData {
+        ImageData { width: 1, height: 1, rgba: vec![0, 0, 255, 255] }
     }
 
     fn frame(ctx: &mut Context, size: [f32; 2]) -> FrameOutput {
@@ -497,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_frame_is_drawn_into_an_image_of_its_size() {
-        let Some(mut image) = renderer([120, 60], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([120, 60], ImageFormat::Rgba8);
         let mut ctx = Context::new();
         let out = frame(&mut ctx, [120.0, 60.0]);
         let clear = [0u8, 0, 0, 255];
@@ -509,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_new_size_gives_an_image_of_that_size() {
-        let Some(mut image) = renderer([40, 40], ImageFormat::Bgra8) else { return };
+        let mut image = renderer([40, 40], ImageFormat::Bgra8);
         let mut ctx = Context::new();
         ctx.set_pixels_per_point(2.0);
         let out = frame(&mut ctx, [50.0, 30.0]);
@@ -524,7 +582,7 @@ mod tests {
 
     #[test]
     fn layers_are_drawn_one_over_the_other() {
-        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([80, 40], ImageFormat::Rgba8);
         let (mut under, mut over) = (Context::new(), Context::new());
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
         // The first fills the image; the second covers its left half with something else
@@ -539,7 +597,7 @@ mod tests {
 
     #[test]
     fn a_layer_drawn_with_other_fonts_than_before_uses_their_glyphs() {
-        let Some(mut image) = renderer([120, 40], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([120, 40], ImageFormat::Rgba8);
         let (mut a, mut b) = (Context::new(), Context::new());
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(120.0, 40.0));
         let first = a.run(UiInput::default(), screen, |ui| { ui.label("Save"); });
@@ -549,14 +607,13 @@ mod tests {
         assert_eq!((a.fonts.atlas().size(), a.fonts.atlas().generation()), (b.fonts.atlas().size(), b.fonts.atlas().generation()));
         // Now b is layer 0, whose renderer holds a's atlas of the same size and generation
         let reused = image.render(&mut b.fonts, &second, 1.0, Color::BLACK).unwrap().to_vec();
-        let Some(mut fresh) = renderer([120, 40], ImageFormat::Rgba8) else { return };
-        let alone = fresh.render(&mut b.fonts, &second, 1.0, Color::BLACK).unwrap().to_vec();
+        let alone = renderer([120, 40], ImageFormat::Rgba8).render(&mut b.fonts, &second, 1.0, Color::BLACK).unwrap().to_vec();
         assert!(reused == alone, "b's text is drawn from b's glyphs, not a's");
     }
 
     #[test]
     fn two_renderers_of_one_fonts_each_get_the_glyphs_added_since_they_last_drew() {
-        let (Some(mut a), Some(mut b)) = (renderer([200, 60], ImageFormat::Rgba8), renderer([200, 60], ImageFormat::Rgba8)) else { return };
+        let (mut a, mut b) = (renderer([200, 60], ImageFormat::Rgba8), renderer([200, 60], ImageFormat::Rgba8));
         let mut ctx = Context::new();
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(200.0, 60.0));
         // Both draw a frame, so both hold the atlas as it was then
@@ -573,17 +630,18 @@ mod tests {
 
     /// Draws `out` with layer 0's renderer prepared as on another thread: given the atlas
     /// changes it holds none of yet (`Atlas::update_since`), not the fonts.
-    fn render_threaded(image: &mut OffscreenRenderer, fonts: &mut Fonts, out: &FrameOutput) -> Vec<u8> {
-        let (device, queue, size) = (image.device.clone(), image.queue.clone(), image.size);
-        let renderer = image.renderer(0);
-        let updates: Vec<_> = fonts.atlas_mut().update_since(renderer.atlas_held()).into_iter().collect();
-        renderer.prepare_with_updates(&device, &queue, &updates, out, size, 1.0);
-        image.paint(1, Color::BLACK).unwrap().to_vec()
+    fn render_threaded(image: &mut SoftwareRenderer, fonts: &mut Fonts, out: &FrameOutput) -> Vec<u8> {
+        let size = image.size();
+        let layer = image.layer(0);
+        let updates: Vec<_> = fonts.atlas_mut().update_since(layer.atlas_held()).into_iter().collect();
+        // (Prepared on a thread of its own, as an app's drawing thread does)
+        std::thread::scope(|s| s.spawn(|| layer.prepare_with_updates(&updates, out, size, 1.0)).join().expect("prepared"));
+        image.paint_prepared(1, Color::BLACK).unwrap().to_vec()
     }
 
     /// The image a renderer given the fonts themselves draws of `out`.
-    fn render_fresh(fonts: &mut Fonts, out: &FrameOutput, size: [u32; 2]) -> Option<Vec<u8>> {
-        Some(renderer(size, ImageFormat::Rgba8)?.render(fonts, out, 1.0, Color::BLACK).unwrap().to_vec())
+    fn render_fresh(fonts: &mut Fonts, out: &FrameOutput, size: [u32; 2]) -> Vec<u8> {
+        renderer(size, ImageFormat::Rgba8).render(fonts, out, 1.0, Color::BLACK).unwrap().to_vec()
     }
 
     fn button(ctx: &mut Context, text: &str) -> FrameOutput {
@@ -596,65 +654,66 @@ mod tests {
     /// applied later too, without being given any itself.
     #[test]
     fn a_renderer_sharing_an_atlas_draws_its_glyphs() {
-        let Some(mut image) = renderer([128, 64], ImageFormat::Rgba8) else { return };
-        let (device, queue, size) = (image.device.clone(), image.queue.clone(), image.size);
+        let mut image = renderer([128, 64], ImageFormat::Rgba8);
+        let size = image.size();
         let mut ctx = Context::new();
-        let mut holder = UiRenderer::new(&device, image.format.texture_format());
-        image.renderer(0).share_atlas(&holder);
-        assert!(image.renderer(0).shares_atlas_with(&holder));
+        let mut holder = renderer([128, 64], ImageFormat::Rgba8);
+        let holder = holder.layer(0);
+        image.layer(0).share_atlas(holder);
+        assert!(image.layer(0).shares_atlas_with(holder));
         for text in ["Save", "Save Q"] {
             let out = button(&mut ctx, text);
             let updates: Vec<_> = ctx.fonts.atlas_mut().update_since(holder.atlas_held()).into_iter().collect();
-            holder.apply_atlas_updates(&device, &queue, &updates);
-            image.renderer(0).prepare_with_updates(&device, &queue, &[], &out, size, 1.0);
-            let shared = image.paint(1, Color::BLACK).unwrap().to_vec();
-            let Some(fresh) = render_fresh(&mut ctx.fonts, &out, [128, 64]) else { return };
+            holder.apply_atlas_updates(&updates);
+            image.layer(0).prepare_with_updates(&[], &out, size, 1.0);
+            let shared = image.paint_prepared(1, Color::BLACK).unwrap().to_vec();
+            let fresh = render_fresh(&mut ctx.fonts, &out, [128, 64]);
             assert!(shared == fresh, "{text}: drawn as a renderer given the fonts draws it");
         }
     }
 
     #[test]
     fn a_renderer_on_another_thread_made_again_gets_the_whole_atlas() {
-        let Some(mut image) = renderer([128, 64], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([128, 64], ImageFormat::Rgba8);
         let mut ctx = Context::new();
         let out = button(&mut ctx, "Save");
         let first = render_threaded(&mut image, &mut ctx.fonts, &out);
         assert!(first.chunks(4).any(|p| p[0] > 100), "the button's text was drawn");
         // The renderer is made again (device lost, window made again), the fonts kept
-        image.renderers[0] = UiRenderer::new(&image.device, image.format.texture_format());
+        image.replace_layer(0);
         let out = button(&mut ctx, "Save");
         assert!(render_threaded(&mut image, &mut ctx.fonts, &out) == first, "the same frame draws the same");
         // A new glyph: it gets that, and still has the others
         let out = button(&mut ctx, "Save Q");
         let threaded = render_threaded(&mut image, &mut ctx.fonts, &out);
-        let Some(fresh) = render_fresh(&mut ctx.fonts, &out, [128, 64]) else { return };
+        let fresh = render_fresh(&mut ctx.fonts, &out, [128, 64]);
         assert!(threaded == fresh, "drawn as a renderer given the fonts draws it");
     }
 
     #[test]
     fn a_renderer_on_another_thread_given_other_fonts_and_back_gets_the_whole_atlas() {
-        let Some(mut image) = renderer([128, 64], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([128, 64], ImageFormat::Rgba8);
         let mut ctx = Context::new();
         let out = button(&mut ctx, "Save");
         render_threaded(&mut image, &mut ctx.fonts, &out);
-        let first = std::mem::replace(&mut ctx.fonts, Fonts::new());
+        let first = std::mem::replace(&mut ctx.fonts, crate::text::test_fonts());
         let out = button(&mut ctx, "Open");
         render_threaded(&mut image, &mut ctx.fonts, &out);
         ctx.fonts = first;
         let out = button(&mut ctx, "Save Q");
         let threaded = render_threaded(&mut image, &mut ctx.fonts, &out);
-        let Some(fresh) = render_fresh(&mut ctx.fonts, &out, [128, 64]) else { return };
+        let fresh = render_fresh(&mut ctx.fonts, &out, [128, 64]);
         assert!(threaded == fresh, "drawn from the first fonts' glyphs, all of them");
     }
 
     #[test]
     fn an_image_the_context_loaded_is_drawn_until_it_is_freed() {
-        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([80, 40], ImageFormat::Rgba8);
         let mut ctx = Context::new();
         let id = ctx.load_image(1, 1, vec![0, 0, 255, 255]).unwrap();
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
         let frame = |ctx: &mut Context| ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
-        let blue_at = |image: &mut OffscreenRenderer, ctx: &mut Context| {
+        let blue_at = |image: &mut SoftwareRenderer, ctx: &mut Context| {
             let out = frame(ctx);
             let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
             let at = &pixels[(20 * 80 + 70) * 4..(20 * 80 + 70) * 4 + 4];
@@ -670,10 +729,10 @@ mod tests {
     /// second's, too large to upload, left the first's drawn in its place.
     #[test]
     fn an_image_too_large_to_upload_draws_nothing_not_the_one_before_it() {
-        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
-        let too_wide = image.device.limits().max_texture_dimension_2d + 1;
+        let mut image = renderer([80, 40], ImageFormat::Rgba8);
+        let too_wide = image.max_side() + 1;
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
-        let blue_at = |image: &mut OffscreenRenderer, ctx: &mut Context, id: crate::paint::TextureId| {
+        let blue_at = |image: &mut SoftwareRenderer, ctx: &mut Context, id: crate::paint::TextureId| {
             let out = ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
             let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).unwrap();
             pixels[(20 * 80 + 70) * 4 + 2] > 200
@@ -693,7 +752,7 @@ mod tests {
     #[test]
     fn faint_white_over_black_blends_as_a_browser_does() {
         for format in [ImageFormat::Rgba8, ImageFormat::Bgra8] {
-            let Some(mut image) = renderer([20, 20], format) else { return };
+            let mut image = renderer([20, 20], format);
             let mut ctx = Context::new();
             let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(20.0, 20.0));
             let out = ctx.run(UiInput::default(), screen, |ui| ui.paint_rect(screen, Color::WHITE.alpha(0.063), 0.0));
@@ -709,7 +768,7 @@ mod tests {
     #[test]
     fn an_images_midtones_are_drawn_as_they_are() {
         for format in [ImageFormat::Rgba8, ImageFormat::Bgra8] {
-            let Some(mut image) = renderer([40, 40], format) else { return };
+            let mut image = renderer([40, 40], format);
             let mut ctx = Context::new();
             let id = ctx.load_image(1, 1, vec![128, 64, 192, 255]).unwrap();
             let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(40.0, 40.0));
@@ -728,12 +787,11 @@ mod tests {
     /// was there before, and nothing panics (2026-12-03: it went to wgpu as it was).
     #[test]
     fn image_data_that_cant_be_its_size_draws_nothing() {
-        use crate::context::ImageData;
-        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let mut image = renderer([80, 40], ImageFormat::Rgba8);
         let mut ctx = Context::new();
         let id = ctx.load_image(1, 1, vec![0, 0, 255, 255]).unwrap();
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
-        let frame = |image: &mut OffscreenRenderer, ctx: &mut Context, data: Option<ImageData>| {
+        let frame = |image: &mut SoftwareRenderer, ctx: &mut Context, data: Option<ImageData>| {
             let mut out = ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
             if let Some(d) = data {
                 let mut images = (*out.images).clone();
@@ -755,25 +813,12 @@ mod tests {
     /// they're gone (2026-12-03: one made by hand under such an id did both).
     #[test]
     fn frame_images_never_replace_or_drop_the_apps_own_textures() {
-        use crate::context::ImageData;
-        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
-        let (device, queue) = (image.device.clone(), image.queue.clone());
-        let blue = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(blue.as_image_copy(), &[0, 0, 255, 255], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
-        let id = image.renderer(0).register_texture(&device, &blue.create_view(&Default::default()));
+        let mut image = renderer([80, 40], ImageFormat::Rgba8);
+        let id = image.layer(0).register_texture(blue());
         assert!(id.0 < crate::context::LOADED_IMAGE_IDS);
         let mut ctx = Context::new();
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
-        let mut frame = |image: &mut OffscreenRenderer, red_over_it: bool| {
+        let mut frame = |image: &mut SoftwareRenderer, red_over_it: bool| {
             let mut out = ctx.run(UiInput::default(), screen, |ui| ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE));
             if red_over_it {
                 let mut images = (*out.images).clone();
@@ -790,21 +835,9 @@ mod tests {
 
     #[test]
     fn a_renderer_with_no_atlas_yet_still_draws_shapes_and_images() {
-        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
-        let (device, queue) = (image.device.clone(), image.queue.clone());
+        let mut image = renderer([80, 40], ImageFormat::Rgba8);
         // A blue image of the app's own, drawn over the right half
-        let blue = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(blue.as_image_copy(), &[0, 0, 255, 255], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
-        let id = image.renderer(0).register_texture(&device, &blue.create_view(&Default::default()));
+        let id = image.layer(0).register_texture(blue());
         let mut ctx = Context::new();
         let screen = Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0));
         let out = ctx.run(UiInput::default(), screen, |ui| {
@@ -812,8 +845,8 @@ mod tests {
             ui.paint_image(id, Rect::from_min_size(vec2(40.0, 0.0), vec2(40.0, 40.0)), Color::WHITE);
         });
         // No atlas changes given (they went to another renderer)
-        image.renderer(0).prepare_with_updates(&device, &queue, &[], &out, [80, 40], 1.0);
-        let pixels = image.paint(1, Color::BLACK).unwrap();
+        image.layer(0).prepare_with_updates(&[], &out, [80, 40], 1.0);
+        let pixels = image.paint_prepared(1, Color::BLACK).unwrap();
         let at = |x: usize| &pixels[(20 * 80 + x) * 4..(20 * 80 + x) * 4 + 4];
         assert!(at(10)[0] > 200 && at(10)[2] < 50, "the rectangle was drawn");
         assert!(at(70)[2] > 200 && at(70)[0] < 50, "the image was drawn");

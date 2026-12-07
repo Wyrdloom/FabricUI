@@ -1290,7 +1290,7 @@ bi|20|M0 22Q0 28 -1 33Q-4 42 -18 54Q-34 66 -34 70Q-34 66 -18 54Q-4 42 0 22z
         // same start
         for round in 0..2 {
             // (Without the system's, as the harness's: the same fonts as the run compared with)
-            let mut fonts = crate::text::Fonts::new();
+            let mut fonts = crate::text::test_fonts();
             fonts.set_system_fonts(false);
             h.ctx().fonts = fonts;
             h.steps(3);

@@ -1,15 +1,16 @@
+#![cfg(target_os = "linux")]
 //! A widget GTK places elsewhere in its window (as a drawer sized by its own edge grows from the
 //! side it's dragged by) has the pointer, which stayed, where it is in the window: the frames
 //! drawn before the next motion event don't have it at its old place in the widget.
 //!
-//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU:
-//! without either it says so and checks nothing, as the offscreen renderer's tests do.
+//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU, and
+//! fails without either.
 
-use fabric_gtk::FabricArea;
+use fabric_gtk::{FabricArea, gtk};
 use fabric_ui::{Vec2, vec2};
-use gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
-use gtk::prelude::*;
-use gtk::{cairo, gdk};
+use fabric_gtk::gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
+use fabric_gtk::gtk::prelude::*;
+use fabric_gtk::gtk::{cairo, gdk};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -32,22 +33,13 @@ fn motion(widget: &gtk::DrawingArea, x: f64, y: f64) -> gdk::Event {
 
 #[test]
 fn the_pointer_stays_where_it_is_in_the_window_when_the_widget_is_placed_elsewhere() {
-    if let Err(e) = gtk::init() {
-        println!("skipped: GTK couldn't start: {e}");
-        return;
-    }
+    gtk::init().expect("GTK starts (a display)");
     let seen: Rc<Cell<Option<Vec2>>> = Rc::default();
     let fabric = {
         let seen = seen.clone();
         FabricArea::new(move |ui| seen.set(ui.pointer()))
     };
-    let fabric = match fabric {
-        Ok(f) => f,
-        Err(e) => {
-            println!("skipped: {e}");
-            return;
-        }
-    };
+    let fabric = fabric.expect("a GPU");
     // The area beside a spacer, which pushes it along as it's sized
     let spacer = gtk::DrawingArea::new();
     spacer.set_size_request(100, 60);

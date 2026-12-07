@@ -35,6 +35,8 @@ mod atlas;
 mod system;
 
 pub use atlas::{Atlas, AtlasHeld, AtlasUpdate};
+#[cfg(feature = "system-fonts")]
+pub use system::{DiskFontFiles, FontFile, FontFiles, MemoryFontFiles, SystemFontSource};
 use fabric_font::Font;
 use fabric_unicode::LineBreak;
 use std::collections::{HashMap, HashSet};
@@ -889,6 +891,10 @@ pub struct Fonts {
     system_on: bool,
     #[cfg(feature = "system-fonts")]
     system: Option<system::SystemFonts>,
+    /// Where the system's fonts are read from (`set_system_font_source`); None for this
+    /// computer's.
+    #[cfg(feature = "system-fonts")]
+    system_source: Option<SystemFontSource>,
     /// Changes whenever a layout given out before may no longer be what laying out its text
     /// again gives (see `layout_generation`).
     layout_gen: u64,
@@ -1135,6 +1141,8 @@ impl Fonts {
             system_on: cfg!(feature = "system-fonts"),
             #[cfg(feature = "system-fonts")]
             system: None,
+            #[cfg(feature = "system-fonts")]
+            system_source: None,
             layout_gen: stamp(),
             kept_gen: stamp(),
             dropped: false,
@@ -1165,6 +1173,18 @@ impl Fonts {
         self.fallback.clear();
         self.system_styles.clear();
         self.forget_layouts();
+    }
+
+    /// Where the system's fonts are read from, in place of this computer's installed fonts
+    /// (`SystemFontSource::installed`, the default): such as fonts held in memory, so tests
+    /// draw the same everywhere. Those read before are dropped, and read again from `source`
+    /// when next needed.
+    #[cfg(feature = "system-fonts")]
+    pub fn set_system_font_source(&mut self, source: SystemFontSource) {
+        self.system_source = Some(source);
+        self.system = None;
+        let on = self.system_on;
+        self.set_system_fonts(on);
     }
 
     /// Loads a TTF or OTF font (the first of a collection) as a font of its own. It's also used
@@ -1265,7 +1285,7 @@ impl Fonts {
         }
         #[cfg(feature = "system-fonts")]
         if self.system_on {
-            let system = self.system.get_or_insert_with(system::SystemFonts::load);
+            let system = system::loaded(&mut self.system, &self.system_source);
             if let Some(font) = system.family(name) {
                 // A face loaded already for fallback is given an id, not loaded twice
                 let face = match self.faces.iter().position(|f| Arc::ptr_eq(&f.font, &font)) {
@@ -1328,7 +1348,7 @@ impl Fonts {
                 Some(&f) => f,
                 None => {
                     let name = self.families[fam].name.clone();
-                    let system = self.system.get_or_insert_with(system::SystemFonts::load);
+                    let system = system::loaded(&mut self.system, &self.system_source);
                     let f = system.family_face(&name, weight, italic).map(|font| {
                         let existing = self.faces.iter().position(|f| Arc::ptr_eq(&f.font, &font));
                         existing.unwrap_or_else(|| {
@@ -1410,7 +1430,7 @@ impl Fonts {
         // A colour face is only looked for when colour can be drawn
         #[cfg(feature = "system-fonts")]
         let put_off = if (found.is_none() || (cfg!(feature = "color") && emoji && found.is_some_and(|f| !colour(&self.faces[f])))) && self.system_on {
-            let system = self.system.get_or_insert_with(system::SystemFonts::load);
+            let system = system::loaded(&mut self.system, &self.system_source);
             let color = cfg!(feature = "color");
             // A character not looked for yet is searched for while this frame has searches left
             let font = match system.known(base, emoji, color) {

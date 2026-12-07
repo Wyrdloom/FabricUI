@@ -22,7 +22,8 @@
 //!   scroll offsets, open sections).
 //! - [`Ui`] places widgets (vertical, horizontal, wrapped, columns) and hit-tests them.
 //! - [`UiRenderer`] draws a frame's [`FrameOutput`] in one render pass; [`OffscreenRenderer`]
-//!   draws it into an image in memory, without a window.
+//!   draws it into an image in memory, without a window; [`SoftwareRenderer`] does the same on
+//!   the CPU, with no GPU (for tests), and [`FrameRenderer`] is either.
 //! - Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default. Text is
 //!   shaped, and characters Noto Sans lacks come from other fonts (see [`Fonts`], and the
 //!   features for right-to-left text, Arabic, colour emoji and the system's fonts).
@@ -41,6 +42,7 @@ mod paint;
 mod path;
 mod render;
 pub mod remote;
+pub mod software;
 pub mod svg;
 #[cfg(test)]
 mod testing;
@@ -58,7 +60,8 @@ pub use context::{Context, CursorIcon, FrameOutput, Id, ImageData, ImeOutput, Lo
 pub use harness::Harness;
 pub use geom::{Color, Rect, Vec2, hsv_to_rgb, rgb_to_hsv, vec2};
 pub use input::{AltTap, ButtonState, Ime, ImeChange, ImeFocus, ImeGuard, InputEvent, InputQueue, Key, MAX_ACCESS_REQUESTS, MAX_HELD_FRAMES, MAX_HELD_KEYS, Modifiers, PasteId, UiInput, is_paste_shortcut};
-pub use offscreen::{ImageFormat, OffscreenError, OffscreenRenderer};
+pub use offscreen::{FrameRenderer, ImageFormat, OffscreenError, OffscreenRenderer};
+pub use software::SoftwareRenderer;
 pub use paint::{DrawCmd, LayerId, Painter, PopupOutput, Quad, SpanColors, TextureId};
 pub use path::PathError;
 pub use render::UiRenderer;

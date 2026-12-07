@@ -1,6 +1,6 @@
 [package]
 name = "fabric_gtk"
-version = "0.1.61"
+version = "0.1.62"
 license.workspace = true
 edition = "2024"
 description = "Fabric UI in a GTK 3 window on Linux: frames drawn with wgpu into a drawing area, and GTK's input (IME too) turned into Fabric UI's."
@@ -12,17 +12,32 @@ categories = ["gui"]
 name = "fabric_gtk"
 path = "src/lib.rs"
 
+[features]
+default = ["gtk"]
+# The GTK area itself (`FabricArea`, `Gpu`, the `gtk` re-export), on Linux. Without it the crate has
+# only what needs no GTK (its conversions, `GtkInput`, and the decisions the area makes), so its
+# unit tests build and run with no GTK installed: `cargo test -p fabric_gtk --no-default-features`.
+gtk = ["dep:gtk"]
+# For Fabric UI's end-to-end tests only (the fabric_ui_e2e crate): runs the area's checks that need
+# its insides in real GTK windows (`fabric_gtk::e2e`). Not part of the API.
+e2e = ["gtk"]
+
 [dependencies]
 # Fabric UI without winit: GTK has the window.
 fabric_ui.workspace = true
 
 # GTK is only on Linux. On other systems this crate has only its conversions, so a workspace build
-# there still works; apps add the crate on Linux alone.
+# there still works; apps add the crate on Linux alone. (wgpu loads the GPU's drivers only when an
+# area asks for a device, and links nothing, so it's here without the `gtk` feature too.)
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
+gtk = { version = "0.18", optional = true }
 wgpu = "29.0"
 
 [dev-dependencies]
 # The window example fills in what the bundled font lacks (Chinese, Japanese) from the system's
 # fonts, so text composed with an input method shows.
 fabric_ui = { workspace = true, features = ["system-fonts"] }
+
+[[example]]
+name = "window"
+required-features = ["gtk"]

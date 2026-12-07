@@ -40,6 +40,8 @@ renderer.paint(&mut render_pass, target_size_px);
 - The `winit` feature (on by default) fills `UiInput` from winit window events.
 - Every widget is in an accessibility tree (for screen readers, with the `accesskit` features)
   that `Harness` also finds widgets in, to test a UI headless as a user would use it.
+- `OffscreenRenderer` draws frames into an image with wgpu, and `SoftwareRenderer` draws the same
+  image on the CPU, for tests that have no GPU (both are `FrameRenderer`s).
 
 ## Features
 
@@ -52,7 +54,7 @@ adds itself.
 | `bidi` | Right-to-left and mixed text (Hebrew, Arabic), in visual order |
 | `arabic` | Arabic letters in their joined forms |
 | `color-emoji` | Emoji in colour (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji) |
-| `system-fonts` | The system's fonts fill in characters the loaded fonts lack (CJK, symbols, emoji), read the first time one is needed; `Fonts::set_system_fonts(false)` turns them off |
+| `system-fonts` | The system's fonts fill in characters the loaded fonts lack (CJK, symbols, emoji), read the first time one is needed; `Fonts::set_system_fonts(false)` turns them off, and `Fonts::set_system_font_source` reads them from elsewhere (fonts held in memory, `MemoryFontFiles`, for tests) |
 | `intl` | All four above |
 | `png`, `jpeg`, `gif`, `webp` | Decoding that image format (`fabric_ui::images`), each by a crate of our own; `images` is all four |
 | `themes` | Task Proxy's 48 themes (`Theme::named`, `themes::ALL`) |

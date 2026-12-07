@@ -5,6 +5,7 @@
 //! the subsurface shows through there. No frame is read back or painted by cairo, and GTK doesn't
 //! composite the window for one.
 
+use crate::frames::{alpha_modes, clear_color, present_mode};
 use crate::gpu::Gpu;
 use crate::wayland::{Subsurface, Wayland};
 use fabric_ui::{Color, FrameOutput, OffscreenRenderer};
@@ -161,45 +162,5 @@ impl Presenter {
         texture.present();
         self.presented = Some((pixels, scale));
         Ok(())
-    }
-}
-
-/// Mailbox where the driver has it (never waits: frames are paced by the compositor's frame
-/// callbacks), else Fifo, which every driver has.
-fn present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
-    if modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::Fifo }
-}
-
-/// The alpha modes for opaque frames, and for see-through ones where there's one (premultiplied,
-/// as frames are drawn).
-fn alpha_modes(modes: &[wgpu::CompositeAlphaMode]) -> (wgpu::CompositeAlphaMode, Option<wgpu::CompositeAlphaMode>) {
-    use wgpu::CompositeAlphaMode as A;
-    let opaque = if modes.contains(&A::Opaque) { A::Opaque } else { modes.first().copied().unwrap_or(A::Auto) };
-    (opaque, modes.contains(&A::PreMultiplied).then_some(A::PreMultiplied))
-}
-
-/// The clear colour premultiplied, as the offscreen renderer clears.
-fn clear_color(c: Color) -> wgpu::Color {
-    let [r, g, b, a] = c.0;
-    let a = a.clamp(0.0, 1.0) as f64;
-    wgpu::Color { r: r as f64 * a, g: g as f64 * a, b: b as f64 * a, a }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mailbox_is_chosen_where_the_driver_has_it_and_fifo_otherwise() {
-        assert_eq!(present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]), wgpu::PresentMode::Mailbox);
-        assert_eq!(present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate]), wgpu::PresentMode::Fifo);
-    }
-
-    #[test]
-    fn see_through_frames_are_shown_premultiplied_where_the_driver_has_it() {
-        use wgpu::CompositeAlphaMode as A;
-        assert_eq!(alpha_modes(&[A::Opaque, A::PreMultiplied]), (A::Opaque, Some(A::PreMultiplied)));
-        assert_eq!(alpha_modes(&[A::Opaque]), (A::Opaque, None));
-        assert_eq!(alpha_modes(&[A::Inherit]), (A::Inherit, None));
     }
 }

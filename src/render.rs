@@ -30,14 +30,14 @@ struct AtlasTexture {
 /// Which atlas a texture holds: its id, size and generation. Two atlases (of two `Fonts`) can
 /// have the same size and generation, so the id tells them apart.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct AtlasKey {
-    id: u64,
-    size: u32,
-    generation: u32,
+pub(crate) struct AtlasKey {
+    pub(crate) id: u64,
+    pub(crate) size: u32,
+    pub(crate) generation: u32,
 }
 
 impl AtlasKey {
-    fn of(atlas: &crate::text::Atlas) -> AtlasKey {
+    pub(crate) fn of(atlas: &crate::text::Atlas) -> AtlasKey {
         AtlasKey { id: atlas.id(), size: atlas.size(), generation: atlas.generation() }
     }
 }
@@ -271,9 +271,7 @@ impl UiRenderer {
             // 2026-12-03)
             // (Counted only once the sides are known to fit, and checked: sides past u32's reach
             // overflowed counting their bytes, 2026-12-03)
-            let fits = image.width <= most && image.height <= most && image.width > 0 && image.height > 0;
-            let need = u64::from(image.width).checked_mul(u64::from(image.height)).and_then(|n| n.checked_mul(4));
-            if !fits || need.is_none_or(|need| (image.rgba.len() as u64) < need) {
+            if !image_fits(image, most) {
                 self.textures.remove(&id);
                 self.loaded.insert(id, image.clone());
                 continue;
@@ -469,7 +467,7 @@ impl UiRenderer {
 /// everything up to) uploads of `atlas`, whose key is `key`: the change number it then has, and
 /// the area to upload. Another atlas than the one uploaded (grown, emptied, or another `Fonts`'s)
 /// goes up whole; the same one, whatever changed since this texture last took it.
-fn to_upload(had: Option<(AtlasKey, u64)>, key: AtlasKey, atlas: &mut crate::text::Atlas) -> (u64, Option<[u32; 4]>) {
+pub(crate) fn to_upload(had: Option<(AtlasKey, u64)>, key: AtlasKey, atlas: &mut crate::text::Atlas) -> (u64, Option<[u32; 4]>) {
     match had {
         Some((of, seen)) if of == key => atlas.changed_since(seen),
         _ => {
@@ -482,14 +480,14 @@ fn to_upload(had: Option<(AtlasKey, u64)>, key: AtlasKey, atlas: &mut crate::tex
 /// What a renderer does with update `u` when its texture holds `had` (the atlas it was made for,
 /// and the change number it has everything up to).
 #[derive(Debug, PartialEq, Eq)]
-enum Apply {
+pub(crate) enum Apply {
     /// Writes the update's area, into a new texture when `create`, and then has `seen`.
     Write { create: bool, seen: u64 },
     /// Drops the texture: the update is of another atlas and not whole.
     Drop,
 }
 
-fn apply_update(had: Option<(AtlasKey, u64)>, u: &crate::text::AtlasUpdate) -> Apply {
+pub(crate) fn apply_update(had: Option<(AtlasKey, u64)>, u: &crate::text::AtlasUpdate) -> Apply {
     let key = AtlasKey { id: u.atlas, size: u.size, generation: u.generation };
     match had {
         // Of the same atlas: it has what it had and this area. Only one that starts where the
@@ -498,6 +496,16 @@ fn apply_update(had: Option<(AtlasKey, u64)>, u: &crate::text::AtlasUpdate) -> A
         _ if u.is_whole() => Apply::Write { create: true, seen: u.seen },
         _ => Apply::Drop,
     }
+}
+
+/// Whether a loaded image can be drawn on a device whose textures go up to `most` pixels a
+/// side: it has a width and height, both fit, and it has the bytes its size needs (image data
+/// made by hand can have fewer). Sides past u32's reach are counted with checks, since their
+/// bytes overflowed counting them (2026-12-03).
+pub(crate) fn image_fits(image: &ImageData, most: u32) -> bool {
+    let fits = image.width <= most && image.height <= most && image.width > 0 && image.height > 0;
+    let need = u64::from(image.width).checked_mul(u64::from(image.height)).and_then(|n| n.checked_mul(4));
+    fits && need.is_some_and(|need| (image.rgba.len() as u64) >= need)
 }
 
 /// How many quads the buffer holds for a frame of `needed`, from `current`: room for them all
@@ -512,14 +520,14 @@ fn quad_capacity(current: u64, needed: u64, max_bytes: u64) -> u64 {
 }
 
 /// The part of a command's `quads` that's in the buffer, which holds `count`.
-fn drawn(quads: &std::ops::Range<u32>, count: u32) -> Option<std::ops::Range<u32>> {
+pub(crate) fn drawn(quads: &std::ops::Range<u32>, count: u32) -> Option<std::ops::Range<u32>> {
     let r = quads.start.min(count)..quads.end.min(count);
     (!r.is_empty()).then_some(r)
 }
 
 /// The scissor rect (x, y, width, height in pixels) for a clip rect in UI points, kept inside a
 /// target `bounds` pixels in size; None when nothing of it is inside.
-fn scissor(clip: Rect, ppp: f32, bounds: [u32; 2]) -> Option<[u32; 4]> {
+pub(crate) fn scissor(clip: Rect, ppp: f32, bounds: [u32; 2]) -> Option<[u32; 4]> {
     let [bw, bh] = [bounds[0] as f32, bounds[1] as f32];
     let x0 = (clip.min.x * ppp).floor().clamp(0.0, bw) as u32;
     let y0 = (clip.min.y * ppp).floor().clamp(0.0, bh) as u32;
@@ -561,7 +569,7 @@ mod tests {
 
     #[test]
     fn renderers_sharing_one_fonts_each_upload_what_changed_since_their_own_last_upload() {
-        let mut fonts = Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         let key = AtlasKey::of(fonts.atlas());
         let size = key.size;
         // Two new textures take the atlas whole
@@ -577,7 +585,7 @@ mod tests {
         assert_eq!(area, Some(icon), "the first renderer's upload doesn't take it from the second");
         assert_eq!(to_upload(Some((key, a_seen)), key, fonts.atlas_mut()).1, None);
         // A texture of another atlas (another `Fonts`'s) takes this one whole
-        let other = AtlasKey::of(Fonts::new().atlas());
+        let other = AtlasKey::of(crate::text::test_fonts().atlas());
         assert_eq!(to_upload(Some((other, a_seen)), key, fonts.atlas_mut()).1, Some([0, 0, size, size]));
     }
 
@@ -591,7 +599,7 @@ mod tests {
 
     #[test]
     fn an_update_for_another_atlas_is_applied_only_whole() {
-        let mut fonts = Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         let whole = fonts.atlas_mut().update_since(None).unwrap();
         let key = AtlasKey { id: whole.atlas, size: whole.size, generation: whole.generation };
         // A new texture takes the atlas whole, and nothing less
@@ -604,7 +612,7 @@ mod tests {
         // A texture behind what the update starts from writes it, but is still behind
         assert_eq!(apply_update(Some((key, 0)), &glyph), Apply::Write { create: false, seen: 0 });
         // A texture of another `Fonts`'s atlas: dropped, not drawn from with these places
-        let other = Fonts::new().atlas_mut().update_since(None).unwrap();
+        let other = crate::text::test_fonts().atlas_mut().update_since(None).unwrap();
         let theirs = AtlasKey { id: other.atlas, size: other.size, generation: other.generation };
         assert_eq!(apply_update(Some((theirs, other.seen)), &glyph), Apply::Drop);
         assert_eq!(apply_update(Some((theirs, other.seen)), &whole), Apply::Write { create: true, seen: whole.seen });

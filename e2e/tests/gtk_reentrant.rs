@@ -1,15 +1,16 @@
+#![cfg(target_os = "linux")]
 //! GTK signals that come while the UI's frame runs (the app moving GTK's focus, sending an event,
 //! drawing, or calling the area's own methods from inside it) never find the area's state held
 //! (a panic inside a GTK handler aborts the app): they wait for the frame to end, and then go
 //! on in the order they came.
 //!
-//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU:
-//! without either it says so and checks nothing, as the offscreen renderer's tests do.
+//! Real GTK in an offscreen window, so nothing shows on screen. It needs a display and a GPU, and
+//! fails without either.
 
-use fabric_gtk::FabricArea;
-use gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
-use gtk::prelude::*;
-use gtk::{cairo, gdk};
+use fabric_gtk::{FabricArea, gtk};
+use fabric_gtk::gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
+use fabric_gtk::gtk::prelude::*;
+use fabric_gtk::gtk::{cairo, gdk};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -50,10 +51,7 @@ fn key_a(widget: &gtk::DrawingArea) -> gdk::Event {
 
 #[test]
 fn signals_that_come_while_a_frame_runs_wait_for_it_and_go_on_in_order() {
-    if let Err(e) = gtk::init() {
-        println!("skipped: GTK couldn't start: {e}");
-        return;
-    }
+    gtk::init().expect("GTK starts (a display)");
     let area: Rc<RefCell<Option<(gtk::DrawingArea, FabricArea)>>> = Rc::default();
     let text = Rc::new(RefCell::new(String::new()));
     let frames = Rc::new(Cell::new(0));
@@ -81,13 +79,7 @@ fn signals_that_come_while_a_frame_runs_wait_for_it_and_go_on_in_order() {
             let _ = fabric.last_error();
         })
     };
-    let fabric = match fabric {
-        Ok(f) => f,
-        Err(e) => {
-            println!("skipped: {e}");
-            return;
-        }
-    };
+    let fabric = fabric.expect("a GPU");
     let window = gtk::OffscreenWindow::new();
     window.set_default_size(200, 60);
     window.add(fabric.widget());

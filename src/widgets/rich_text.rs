@@ -1466,7 +1466,7 @@ mod tests {
     #[test]
     fn keys_move_the_selection_by_rows_and_leave_others_alone() {
         let text = "one two\nthree four";
-        let mut fonts = crate::text::Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         fonts.set_system_fonts(false);
         let g = fonts.layout(text, FontId::DEFAULT, 14.0, None);
         let plain = Plain::new(text.to_string());
@@ -1526,7 +1526,7 @@ mod tests {
     fn home_and_end_never_put_an_end_between_a_line_break_and_a_mark_joined_to_it() {
         // The second row starts with an accent, which goes with the line break before it
         let text = "a\n\u{301}b";
-        let mut fonts = crate::text::Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         fonts.set_system_fonts(false);
         let g = fonts.layout(text, FontId::DEFAULT, 14.0, None);
         let plain = Plain::new(text.to_string());

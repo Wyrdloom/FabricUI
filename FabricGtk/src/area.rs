@@ -4,16 +4,18 @@
 //! next frame's `UiInput`.
 
 use crate::convert::{self, Scroll};
+use crate::frames::{PopupDrawn, PopupShown, copy_rows, drawn_bounds, had_input, paints_last_frame, paste_for, plan_popups, press_on_popup, tries_surface};
 use crate::gpu::Gpu;
 use crate::input::{GtkInput, Held, HeldEvents, focus_entered};
 use crate::present::{Missed, Presenter};
+use crate::waiting::{Offer, Waiting};
 use crate::wayland::{self, CallbackListener, Subsurface, Wayland};
 use fabric_ui::{Color, Context, CursorIcon, FrameOutput, Id, ImageFormat, ImeChange, ImeFocus, OffscreenError, OffscreenRenderer, PasteId, PopupOutput, Rect, TabOut, Ui, Vec2, vec2};
 use gtk::prelude::*;
 use gtk::glib::translate::ToGlibPtr;
 use gtk::{cairo, gdk, glib};
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
@@ -69,14 +71,21 @@ struct Shown {
     widget: gtk::DrawingArea,
     /// What it paints: the popup as the area's last frame drew it.
     image: Rc<RefCell<Option<cairo::ImageSurface>>>,
-    /// Where it's placed in the overlay, and its size, in points.
-    at: gdk::Rectangle,
+    /// Where it's placed in the overlay, and its size, in points: x, y, width, height.
+    at: [i32; 4],
     /// Its top left in the overlay as the last frame drew it, in points (`at`, unrounded): what the
     /// UI takes the pointer on it from (`UiInput::popup_pointer`).
     drawn: Vec2,
     /// Whether it takes input: not while it fades out once closed, when presses go through it
     /// to what's under it (see `set_takes_input`).
     input: Rc<Cell<bool>>,
+}
+
+impl Shown {
+    /// Where it is, as `plan_popups` takes it.
+    fn place(&self) -> PopupShown {
+        PopupShown { id: self.id, at: self.at, drawn: self.drawn, input: self.input.get() }
+    }
 }
 
 /// A popup a frame drew on its own, for its widget (see `sync_popups`).
@@ -181,11 +190,7 @@ struct Shared {
     start: Instant,
     /// Signals that came while the state was held (the app's closure moving GTK's focus,
     /// sending an event, drawing): handled once it's let go, in the order they came.
-    later: RefCell<VecDeque<Later>>,
-    /// `later` is being handled.
-    draining: Cell<bool>,
-    /// An idle callback is asked for to handle `later`.
-    drain_asked: Cell<bool>,
+    later: Waiting<Later>,
     /// The area was asked to draw while the state was held: it's drawn again after.
     missed_draw: Cell<bool>,
     /// Whether the last frame had a widget Tab stops at.
@@ -217,7 +222,7 @@ struct Shared {
     /// for its frame callback.
     in_frame: Cell<bool>,
     /// The frames presented, by which and at what width in pixels, for tests.
-    #[cfg(test)]
+    #[cfg(feature = "e2e")]
     presented: RefCell<Vec<(By, u32)>>,
     /// The frame callback of the last frame presented, until the compositor answers it.
     callback: RefCell<Option<Callback>>,
@@ -377,9 +382,7 @@ impl FabricArea {
             keys_lost: Cell::new(false),
             repaint_timer: RefCell::new(None),
             start,
-            later: RefCell::default(),
-            draining: Cell::new(false),
-            drain_asked: Cell::new(false),
+            later: Waiting::default(),
             missed_draw: Cell::new(false),
             tab_stops: Cell::new(false),
             last_ms: Cell::new(0.0),
@@ -389,13 +392,13 @@ impl FabricArea {
             popups: RefCell::new(None),
             cursor: Cell::new(None),
             widget: area.downgrade(),
-            mode: Cell::new(if gpu.is_some() && std::env::var("FABRIC_GTK_PRESENT").as_deref() != Ok("cairo") { Mode::Untried } else { Mode::Cairo }),
+            mode: Cell::new(if tries_surface(gpu.is_some(), std::env::var("FABRIC_GTK_PRESENT").ok().as_deref()) { Mode::Untried } else { Mode::Cairo }),
             gpu,
             presenter: RefCell::new(None),
             wanted: Cell::new(false),
             idle_asked: Cell::new(false),
             in_frame: Cell::new(false),
-            #[cfg(test)]
+            #[cfg(feature = "e2e")]
             presented: RefCell::new(Vec::new()),
             callback: RefCell::new(None),
             callback_timer: RefCell::new(None),
@@ -554,8 +557,7 @@ fn pressed_elsewhere(area: &gtk::DrawingArea, shared: &Rc<Shared>, overlay: &gtk
         let inside = {
             let Ok(popups) = shared.popups.try_borrow() else { return };
             let Some(p) = popups.as_ref().filter(|p| !p.shown.is_empty()) else { return };
-            let (px, py) = (x.floor() as i32, y.floor() as i32);
-            p.shown.iter().filter(|s| s.input.get()).any(|s| px >= s.at.x() && py >= s.at.y() && px < s.at.x() + s.at.width() && py < s.at.y() + s.at.height())
+            press_on_popup(&p.shown.iter().map(Shown::place).collect::<Vec<_>>(), x, y)
         };
         if inside {
             return;
@@ -710,64 +712,49 @@ fn set_takes_input(widget: &gtk::DrawingArea, input: bool) {
 fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) {
     let mut popups = shared.popups.borrow_mut();
     let Some(Popups { overlay, layer, shown, .. }) = popups.as_mut() else { return };
-    let Some((ox, oy)) = area.translate_coordinates(overlay, 0, 0) else { return };
-    let before: Vec<Id> = shown.iter().map(|s| s.id).collect();
+    let Some(origin) = area.translate_coordinates(overlay, 0, 0) else { return };
+    let places: Vec<PopupShown> = shown.iter().map(Shown::place).collect();
+    let plan = plan_popups(&places, &drawn.iter().map(|d| PopupDrawn { id: d.id, rect: d.rect, open: d.open }).collect::<Vec<_>>(), origin);
     shown.retain(|s| {
-        let open = drawn.iter().any(|d| d.id == s.id);
+        let open = !plan.removed.contains(&s.id);
         if !open {
             layer.remove(&s.widget);
         }
         open
     });
-    let mut order = Vec::with_capacity(drawn.len());
-    // Popups drawn elsewhere than the frame before drew them, and how far
-    let mut moved = Vec::new();
-    for d in drawn {
-        let min = vec2(ox as f32, oy as f32) + d.rect.min;
-        let at = gdk::Rectangle::new(
-            (ox as f32 + d.rect.min.x).round() as i32,
-            (oy as f32 + d.rect.min.y).round() as i32,
-            d.rect.width().ceil().max(1.0) as i32,
-            d.rect.height().ceil().max(1.0) as i32,
-        );
-        let i = match shown.iter().position(|s| s.id == d.id) {
-            Some(i) => {
-                let s = &mut shown[i];
-                if (s.at.x(), s.at.y()) != (at.x(), at.y()) {
-                    layer.move_(&s.widget, at.x(), at.y());
-                }
-                if (s.at.width(), s.at.height()) != (at.width(), at.height()) {
-                    s.widget.set_size_request(at.width(), at.height());
-                }
-                if min != s.drawn {
-                    moved.push((s.id, min - s.drawn));
-                }
-                s.at = at;
-                s.drawn = min;
-                i
+    for (step, d) in plan.steps.iter().zip(drawn) {
+        let [x, y, w, h] = step.shown.at;
+        let s = if step.new {
+            let image = Rc::new(RefCell::new(None));
+            let input = Rc::new(Cell::new(step.shown.input));
+            let widget = popup_widget(area, shared, d.id, &image, &input);
+            widget.set_size_request(w, h);
+            layer.put(&widget, x, y);
+            widget.show();
+            shown.push(Shown { id: d.id, widget, image, at: step.shown.at, drawn: step.shown.drawn, input });
+            shown.last_mut().expect("just shown")
+        } else {
+            let Some(s) = shown.iter_mut().find(|s| s.id == d.id) else { continue };
+            if step.moved {
+                layer.move_(&s.widget, x, y);
             }
-            None => {
-                let image = Rc::new(RefCell::new(None));
-                let input = Rc::new(Cell::new(d.open));
-                let widget = popup_widget(area, shared, d.id, &image, &input);
-                widget.set_size_request(at.width(), at.height());
-                layer.put(&widget, at.x(), at.y());
-                widget.show();
-                shown.push(Shown { id: d.id, widget, image, at, drawn: min, input });
-                shown.len() - 1
+            if step.resized {
+                s.widget.set_size_request(w, h);
             }
+            s.at = step.shown.at;
+            s.drawn = step.shown.drawn;
+            s
         };
-        if shown[i].input.replace(d.open) != d.open {
-            set_takes_input(&shown[i].widget, d.open);
+        if step.input_changed {
+            s.input.set(step.shown.input);
+            set_takes_input(&s.widget, step.shown.input);
         }
-        shown[i].image.replace(d.image);
-        shown[i].widget.queue_draw();
-        order.push(d.id);
+        s.image.replace(d.image);
+        s.widget.queue_draw();
     }
     // Bottom to top as drawn (a new one is on top already)
-    shown.sort_by_key(|s| order.iter().position(|id| *id == s.id));
-    let kept: Vec<Id> = before.into_iter().filter(|id| order.contains(id)).collect();
-    if !order.starts_with(&kept) {
+    shown.sort_by_key(|s| plan.steps.iter().position(|step| step.shown.id == s.id));
+    if plan.raise {
         for s in shown.iter() {
             if let Some(window) = s.widget.window() {
                 window.raise();
@@ -787,7 +774,7 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
     // The pointer resting on a popup drawn elsewhere is elsewhere on it (see `GtkInput::popup_moved`):
     // what the UI has now changes at once, since the events still to be handled are taken from
     // where it's drawn now (`handle_popup`)
-    for (id, by) in moved {
+    for (id, by) in plan.pointer_moved {
         let (dx, dy) = (f64::from(by.x), f64::from(by.y));
         match shared.state.try_borrow_mut() {
             Ok(mut s) => s.input.popup_moved(id, dx, dy),
@@ -840,10 +827,7 @@ fn connect_draw(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
             // runs, as it always has)
             let (pixels, _) = area_pixels(area);
             let painting = gtk::current_event().is_some_and(|e| e.event_type() == gdk::EventType::Expose);
-            if painting
-                && !shared.wanted.get()
-                && let Some(image) = s.surface.as_ref().filter(|i| [i.width() as u32, i.height() as u32] == pixels)
-            {
+            if let Some(image) = s.surface.as_ref().filter(|i| paints_last_frame(painting, shared.wanted.get(), Some([i.width() as u32, i.height() as u32]), pixels)) {
                 let _ = cr.set_source_surface(image, 0.0, 0.0);
                 let _ = cr.paint();
                 return glib::Propagation::Stop;
@@ -948,7 +932,7 @@ fn run_frame(area: &gtk::DrawingArea, shared: &Rc<Shared>, mut s: RefMut<'_, Sta
         area.queue_draw();
         None
     } else {
-        #[cfg(test)]
+        #[cfg(feature = "e2e")]
         shared.presented.borrow_mut().push((by, pixels[0]));
         present(shared, &out, pixels, scale, clear)
     };
@@ -1371,19 +1355,16 @@ fn repaint_later(area: &gtk::DrawingArea, shared: &Rc<Shared>, delay: Option<std
 /// What waits is handled when the frame ends, or soon after (`drain`).
 fn when_free(area: &gtk::DrawingArea, shared: &Rc<Shared>, f: impl FnOnce(&gtk::DrawingArea, &Rc<Shared>) + 'static) {
     let held = shared.state.try_borrow_mut().is_err();
-    // (While what waited is handled, a signal one of them sets off is part of it: handled now)
-    let behind = !shared.draining.get() && !shared.later.borrow().is_empty();
-    if !held && !behind {
-        f(area, shared);
-        return;
-    }
-    shared.later.borrow_mut().push_back(Box::new(f));
+    let ask_drain = match shared.later.offer(held, Box::new(f)) {
+        Offer::Now(f) => return f(area, shared),
+        Offer::Waits { ask_drain } => ask_drain,
+    };
     request_frame(area, shared);
-    if !shared.drain_asked.replace(true) {
+    if ask_drain {
         let (weak, area) = (Rc::downgrade(shared), area.downgrade());
         glib::idle_add_local_once(move || {
             if let (Some(shared), Some(area)) = (weak.upgrade(), area.upgrade()) {
-                shared.drain_asked.set(false);
+                shared.later.drain_came();
                 drain(&area, &shared);
             }
         });
@@ -1394,14 +1375,7 @@ fn when_free(area: &gtk::DrawingArea, shared: &Rc<Shared>, f: impl FnOnce(&gtk::
 /// Those left (the state held again, by a dialog's loop run from the app's closure) wait for
 /// the end of the frame holding it.
 fn drain(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
-    if shared.draining.replace(true) {
-        return;
-    }
-    while shared.state.try_borrow_mut().is_ok() {
-        let Some(f) = shared.later.borrow_mut().pop_front() else { break };
-        f(area, shared);
-    }
-    shared.draining.set(false);
+    shared.later.drain(|| shared.state.try_borrow_mut().is_ok(), |f| f(area, shared));
 }
 
 /// When an event came, on the frames' clock.
@@ -2172,41 +2146,6 @@ impl State {
     }
 }
 
-/// Where frame `out` draws, in its points: its quads within their clips (None: nothing).
-fn drawn_bounds(out: &FrameOutput) -> Option<Rect> {
-    let mut bounds: Option<Rect> = None;
-    for cmd in &out.cmds {
-        let quads = out.quads.get(cmd.quads.start as usize..cmd.quads.end as usize).unwrap_or_default();
-        for q in quads {
-            let r = Rect::from_min_max(vec2(q.rect[0], q.rect[1]), vec2(q.rect[2], q.rect[3])).intersect(&cmd.clip);
-            if r.width() > 0.0 && r.height() > 0.0 {
-                bounds = Some(bounds.map_or(r, |b| b.union(&r)));
-            }
-        }
-    }
-    bounds
-}
-
-/// Whether a frame's input may change what the app shows (see `FabricArea::last_frame_had_input`).
-fn had_input(input: &fabric_ui::UiInput) -> bool {
-    let pressed = |b: &fabric_ui::ButtonState| b.pressed || b.released;
-    !input.events.is_empty() || pressed(&input.primary) || pressed(&input.secondary) || input.wheel != Vec2::ZERO || input.other_presses > 0
-}
-
-/// After the frame `out`: the clipboard is asked for the widget `focused` after the paste
-/// shortcut. With none, or when it took the shortcut as a key (a terminal's plain Ctrl+V,
-/// `FrameOutput::paste_is_key`), nothing is pasted and the input waiting after it goes on.
-fn paste_for(input: &mut GtkInput, focused: Option<Id>, out: &FrameOutput) -> Option<(PasteId, Id)> {
-    let id = input.wants_paste()?;
-    match focused.filter(|_| !out.paste_is_key) {
-        Some(f) => Some((id, f)),
-        None => {
-            input.paste_reply(id, None, None, None);
-            None
-        }
-    }
-}
-
 /// Copies an image (BGRA rows with no gaps) into a cairo surface, reusing `old` when it's the
 /// same size and nothing else holds it.
 fn fill_surface(old: Option<cairo::ImageSurface>, image: &[u8], pixels: [u32; 2], scale: i32) -> Option<cairo::ImageSurface> {
@@ -2234,55 +2173,12 @@ fn fill_surface(old: Option<cairo::ImageSurface>, image: &[u8], pixels: [u32; 2]
     Some(surface)
 }
 
-/// Copies rows `row` bytes long with no gaps into rows `stride` apart.
-fn copy_rows(from: &[u8], row: usize, to: &mut [u8], stride: usize) {
-    if stride == row {
-        let n = from.len().min(to.len());
-        to[..n].copy_from_slice(&from[..n]);
-        return;
-    }
-    for (src, dst) in from.chunks_exact(row).zip(to.chunks_mut(stride)) {
-        dst[..row].copy_from_slice(src);
-    }
-}
-
-#[cfg(test)]
-mod tests {
+/// The area's checks that need its insides, in real GTK windows: run by Fabric UI's end-to-end
+/// tests (the `fabric_ui_e2e` crate), each on GTK's thread after `gtk::init`. They fail, never
+/// skip, without a display or a GPU.
+#[cfg(feature = "e2e")]
+pub mod e2e {
     use super::*;
-
-    /// The clipboard is asked for after the paste shortcut, for the widget focused, but not when
-    /// that widget took the shortcut as a key (a terminal's Ctrl+V went to its program and the
-    /// clipboard was pasted after it too), nor with nothing focused: input then goes on at once.
-    #[test]
-    fn the_clipboard_is_asked_for_after_the_paste_shortcut_unless_it_was_a_key() {
-        use fabric_ui::InputEvent;
-        use crate::convert::mask;
-        let ctrl_v = |g: &mut GtkInput| {
-            g.key_pressed(0xffe3, 37, 0);
-            let mark = g.key_pressed(b'v' as u32, 55, mask::CONTROL);
-            g.key_filtered(mark, false, Some('v'));
-            g.key_released(0xffe3, mask::CONTROL);
-            g.take(1.0);
-        };
-        let field = Id::new("field");
-        let pasting = FrameOutput::default();
-        let a_key = FrameOutput { paste_is_key: true, ..Default::default() };
-        let mut g = GtkInput::new();
-        ctrl_v(&mut g);
-        assert!(paste_for(&mut g, Some(field), &pasting).is_some_and(|(_, f)| f == field), "asked for the field");
-        let mut g = GtkInput::new();
-        ctrl_v(&mut g);
-        assert_eq!(paste_for(&mut g, Some(field), &a_key), None, "taken as a key: not asked for");
-        assert!(g.wants_paste().is_none());
-        // (Given up: what was typed after it comes at once, with nothing pasted)
-        let mark = g.key_pressed(b'x' as u32, 53, 0);
-        g.key_filtered(mark, false, Some('x'));
-        assert_eq!(g.take(1.1).events, vec![InputEvent::Key(fabric_ui::Key::X), InputEvent::Text("x".into())]);
-        let mut g = GtkInput::new();
-        ctrl_v(&mut g);
-        assert_eq!(paste_for(&mut g, None, &pasting), None, "nothing focused");
-        assert!(g.wants_paste().is_none());
-    }
 
     /// Runs GTK's main loop until `done`, waiting for what comes (the compositor's answers among
     /// it), for a bounded number of turns.
@@ -2306,19 +2202,10 @@ mod tests {
     /// widget asks for one; a resize is presented at the new size; a drawer floated over the
     /// area is stacked over it; and a hidden area's surface goes once the window has painted
     /// over its place, and comes back when shown. Offscreen, frames are painted by cairo.
-    /// A real window, on the session's display: skipped without Wayland or a GPU.
-    fn frames_are_presented_on_a_surface_of_their_own_as_the_compositor_is_ready_for_them() {
-        if gdk::Display::default().and_then(|d| Wayland::of(&d)).is_none() {
-            println!("skipped: not a Wayland display");
-            return;
-        }
-        let gpu = match Gpu::shared() {
-            Ok(gpu) => gpu,
-            Err(e) => {
-                println!("skipped: {e}");
-                return;
-            }
-        };
+    /// A real window, on the session's display, which must be Wayland, with a GPU.
+    pub fn frames_are_presented_on_a_surface_of_their_own_as_the_compositor_is_ready_for_them() {
+        assert!(gdk::Display::default().and_then(|d| Wayland::of(&d)).is_some(), "a Wayland display");
+        let gpu = Gpu::shared().expect("a GPU");
         let frames = Rc::new(Cell::new(0u32));
         let animating = Rc::new(Cell::new(false));
         let area = FabricArea::with_gpu(&gpu, {
@@ -2472,13 +2359,13 @@ mod tests {
     /// A popup closed fades out, drawn in its widget but taking no input there (presses go
     /// through it to what's under it), and its widget goes once the fade has ended (stepped
     /// there through the frames' clock).
-    fn a_closed_popup_fades_out_taking_no_input_then_its_widget_goes() {
+    pub fn a_closed_popup_fades_out_taking_no_input_then_its_widget_goes() {
         let open = Rc::new(Cell::new(true));
         let area = FabricArea::with_gpu(&Gpu::shared().expect("a GPU"), {
             let open = open.clone();
             move |ui| {
                 let mut shown = open.get();
-                crate::area::tests::dialog(ui, &mut shown);
+                dialog(ui, &mut shown);
                 open.set(shown);
             }
         });
@@ -2523,12 +2410,12 @@ mod tests {
     /// floated over the page, and each area's output asking the other to draw again after a frame
     /// with input (as Task Proxy's window does; asking after every frame drew both for ever). A
     /// real window, its areas on a device of their own (`with_device`), so cairo paints them.
-    fn an_idle_window_painted_by_cairo_draws_no_frames() {
+    pub fn an_idle_window_painted_by_cairo_draws_no_frames() {
         let gpu = Gpu::shared().expect("a GPU");
         let frames = Rc::new(Cell::new(0u32));
         let page = FabricArea::with_device(&gpu.device, &gpu.queue, |ui| {
             let mut open = true;
-            crate::area::tests::dialog(ui, &mut open);
+            dialog(ui, &mut open);
             ui.label("Page");
         });
         let drawer = FabricArea::with_device(&gpu.device, &gpu.queue, |ui| {
@@ -2594,53 +2481,9 @@ mod tests {
     }
 
     /// A dialog shown while `open`.
-    pub(super) fn dialog(ui: &mut Ui, open: &mut bool) {
+    fn dialog(ui: &mut Ui, open: &mut bool) {
         fabric_ui::widgets::Dialog::new("Fading").modal(false).show(ui, open, |ui| {
             ui.label("Inside");
         });
-    }
-
-    /// GTK on one thread (it can be started on only one): each of its tests in turn.
-    #[test]
-    fn in_real_gtk_windows() {
-        if let Err(e) = gtk::init() {
-            println!("skipped: GTK couldn't start: {e}");
-            return;
-        }
-        if let Err(e) = Gpu::shared() {
-            println!("skipped: {e}");
-            return;
-        }
-        a_closed_popup_fades_out_taking_no_input_then_its_widget_goes();
-        an_idle_window_painted_by_cairo_draws_no_frames();
-        frames_are_presented_on_a_surface_of_their_own_as_the_compositor_is_ready_for_them();
-    }
-
-    #[test]
-    fn a_frame_has_input_with_keys_clicks_and_the_wheel_but_not_the_pointer_moving_alone() {
-        let mut g = GtkInput::new();
-        assert!(!had_input(&g.take(1.0)), "nothing");
-        g.pointer_moved(10.0, 10.0);
-        assert!(!had_input(&g.take(1.1)), "the pointer moving alone");
-        g.button(1, true);
-        assert!(had_input(&g.take(1.2)), "a press");
-        g.button(1, false);
-        assert!(had_input(&g.take(1.3)), "let go");
-        g.scroll(Scroll::Down);
-        assert!(had_input(&g.take(1.4)), "the wheel");
-        let mark = g.key_pressed(b'a' as u32, 38, 0);
-        g.key_filtered(mark, false, Some('a'));
-        assert!(had_input(&g.take(1.5)), "a key");
-    }
-
-    #[test]
-    fn rows_are_copied_into_a_wider_stride() {
-        let from = [1, 2, 3, 4, 5, 6, 7, 8];
-        let mut to = [0u8; 12];
-        copy_rows(&from, 4, &mut to, 6);
-        assert_eq!(to, [1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0]);
-        let mut same = [0u8; 8];
-        copy_rows(&from, 4, &mut same, 4);
-        assert_eq!(same, from);
     }
 }

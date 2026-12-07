@@ -1,0 +1,24 @@
+[package]
+name = "fabric_ui_e2e"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric UI's end-to-end tests: checks against the real environment (a GPU, GTK and a display, PowerShell, git), run on a developer's computer by Publish.ps1 and never in CI."
+repository = "https://github.com/Wyrdloom/FabricUI"
+# Never published: it only holds tests
+publish = false
+
+[lib]
+name = "fabric_ui_e2e"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+fabric_text = { workspace = true, features = ["system-fonts"] }
+fabric_ui = { workspace = true, features = ["winit"] }
+pollster = "0.4"
+wgpu = "29.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+fabric_gtk = { path = "../FabricGtk", features = ["e2e"] }

@@ -658,20 +658,27 @@ fn tool_input(program: &str, text: &str) -> Vec<u8> {
 /// and exits successfully (wl-copy fails when it can't reach the compositor, say): the index of
 /// the one that took it.
 fn copy_with(tools: &[(&str, &[&str])], text: &str) -> Option<usize> {
+    copy_through(tools, text, run_tool)
+}
+
+/// `copy_with`, each tool run by `run` (the program, its arguments and what it's given to read;
+/// true when it read it all and exited successfully), so its tests run no programs.
+fn copy_through(tools: &[(&str, &[&str])], text: &str, mut run: impl FnMut(&str, &[&str], &[u8]) -> bool) -> Option<usize> {
+    tools.iter().position(|(program, args)| run(program, args, &tool_input(program, text)))
+}
+
+/// Runs `program` with `args`, writing `input` to it: whether it read it all and exited
+/// successfully (false when it couldn't start).
+fn run_tool(program: &str, args: &[&str], input: &[u8]) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    for (k, (program, args)) in tools.iter().enumerate() {
-        let Ok(mut child) = Command::new(program).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
-            continue;
-        };
-        // (Its input closed when written, so it can finish)
-        let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(&tool_input(program, text)).is_ok());
-        let exited = child.wait().is_ok_and(|status| status.success());
-        if written && exited {
-            return Some(k);
-        }
-    }
-    None
+    let Ok(mut child) = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    // (Its input closed when written, so it can finish)
+    let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(input).is_ok());
+    let exited = child.wait().is_ok_and(|status| status.success());
+    written && exited
 }
 
 #[cfg(test)]
@@ -730,7 +737,6 @@ mod tests {
         assert_eq!(*copied.lock().unwrap(), ["first", "third"], "the slow copy first, then only the newest");
     }
 
-    #[cfg(unix)]
     /// Windows' `clip` is given UTF-16 after its byte order mark, which it reads as Unicode;
     /// the others UTF-8 (2026-12-03: `clip` read UTF-8 in the console's code page).
     #[test]
@@ -739,15 +745,23 @@ mod tests {
         assert_eq!(tool_input("wl-copy", "é"), "é".as_bytes());
     }
 
+    /// Each tool is run in turn, given the text in its own encoding, until one takes it all: a
+    /// tool that can't start, fails, or reads it and then fails passes it on. The tools are
+    /// stand-ins that say what a program would; `run_tool` runs the real ones.
     #[test]
     fn a_clipboard_tool_that_fails_passes_the_text_to_the_next() {
-        let fails: (&str, &[&str]) = ("sh", &["-c", "exit 1"]);
-        let reads_then_fails: (&str, &[&str]) = ("sh", &["-c", "cat >/dev/null; exit 1"]);
-        let missing: (&str, &[&str]) = ("fabric-ui-no-such-clipboard-tool", &[]);
-        let takes: (&str, &[&str]) = ("sh", &["-c", "cat >/dev/null"]);
+        let tools: [(&str, &[&str]); 4] = [("missing", &[]), ("fails", &["-x"]), ("reads-then-fails", &[]), ("clip", &[])];
         let text = "copied ".repeat(100_000);
-        assert_eq!(copy_with(&[missing, fails, reads_then_fails, takes], &text), Some(3));
-        assert_eq!(copy_with(&[fails, reads_then_fails], &text), None);
+        let mut ran = Vec::new();
+        let took = copy_through(&tools, &text, |program, args, input| {
+            ran.push((program.to_string(), args.len(), input.len()));
+            program == "clip"
+        });
+        assert_eq!(took, Some(3));
+        let utf8 = text.len();
+        let utf16 = 2 + 2 * text.encode_utf16().count();
+        assert_eq!(ran, [("missing".into(), 0, utf8), ("fails".into(), 1, utf8), ("reads-then-fails".into(), 0, utf8), ("clip".into(), 0, utf16)]);
+        assert_eq!(copy_through(&tools[..3], &text, |_, _, _| false), None, "none took it");
     }
 }
 

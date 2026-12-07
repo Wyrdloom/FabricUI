@@ -852,17 +852,12 @@ fn with_weight(font: &[u8], weight: u16) -> Vec<u8> {
 #[cfg(feature = "system-fonts")]
 #[test]
 fn an_installed_face_of_the_very_weight_asked_for_wins_over_a_loaded_one_near_it() {
-    let dir = std::env::temp_dir().join(format!("fabric-text-weight-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("NotoSans-650.ttf"), with_weight(BOLD, 650)).unwrap();
-    let mut f = Fonts::new();
-    f.system = Some(system::SystemFonts::load_from(std::slice::from_ref(&dir)));
-    f.system_on = true;
+    let files = MemoryFontFiles::new();
+    files.add("/fonts/NotoSans-650.ttf", with_weight(BOLD, 650));
+    let mut f = fonts_with_system(files);
     // Bold loaded, 50 from the 650 asked for: the installed 650 is nearer still
     f.add_face(BOLD).unwrap();
     let face = f.face_of_style(FontId::DEFAULT, 650, false);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!((f.faces[face].weight, f.faces[face].added), (650, false));
     // The very weight loaded is used without looking further
     let bold = f.face_of_style(FontId::DEFAULT, 700, false);
@@ -1096,9 +1091,7 @@ fn the_fallback_cache_keeps_no_more_than_its_budget() {
 #[cfg(feature = "system-fonts")]
 #[test]
 fn a_character_no_system_font_has_is_looked_for_once() {
-    let mut f = Fonts::new();
-    f.system = Some(system::SystemFonts::load_from(&[]));
-    f.system_on = true;
+    let mut f = fonts_with_system(MemoryFontFiles::new());
     // A private use character no font has, under a new set of marks each time
     let mut text = String::from("\u{E000}");
     for mark in 0x0300..0x0320 {
@@ -1108,12 +1101,13 @@ fn a_character_no_system_font_has_is_looked_for_once() {
     assert_eq!(f.system.as_ref().unwrap().searches, 1);
 }
 
-/// Fonts whose system fonts are those in `dirs` (none: no face has anything).
+/// Fonts whose system fonts are those `files` has in `/fonts` (none: no face has anything),
+/// held in memory.
 #[cfg(feature = "system-fonts")]
-fn fonts_with_system(dirs: &[std::path::PathBuf]) -> Fonts {
+fn fonts_with_system(files: MemoryFontFiles) -> Fonts {
     let mut f = Fonts::new();
-    f.system = Some(system::SystemFonts::load_from(dirs));
-    f.system_on = true;
+    f.set_system_font_source(SystemFontSource::new(files, vec!["/fonts".into()], ""));
+    f.set_system_fonts(true);
     f
 }
 
@@ -1126,7 +1120,7 @@ fn unknown_characters(n: u32) -> String {
 #[cfg(feature = "system-fonts")]
 #[test]
 fn more_unknown_characters_than_the_caches_hold_are_each_searched_for_once() {
-    let mut f = fonts_with_system(&[]);
+    let mut f = fonts_with_system(MemoryFontFiles::new());
     f.system_searches_per_frame = usize::MAX;
     let text = unknown_characters(30_000);
     // Laid out again each frame (a new width each time), as a layout too large to keep was
@@ -1140,7 +1134,7 @@ fn more_unknown_characters_than_the_caches_hold_are_each_searched_for_once() {
 #[cfg(feature = "system-fonts")]
 #[test]
 fn a_frame_searches_the_system_fonts_for_no_more_than_its_share_of_characters() {
-    let mut f = fonts_with_system(&[]);
+    let mut f = fonts_with_system(MemoryFontFiles::new());
     assert_eq!(f.system_searches_per_frame, SYSTEM_SEARCHES_PER_FRAME);
     let share = 300;
     f.system_searches_per_frame = share;
@@ -1162,7 +1156,7 @@ fn a_frame_searches_the_system_fonts_for_no_more_than_its_share_of_characters() 
 #[cfg(feature = "system-fonts")]
 #[test]
 fn text_waiting_on_many_searches_is_laid_out_twice_however_many_frames_they_take() {
-    let mut f = fonts_with_system(&[]);
+    let mut f = fonts_with_system(MemoryFontFiles::new());
     f.system_searches_per_frame = 10;
     // Each character three times, with spaces: each is searched for once all the same
     let text: String = (0..3).flat_map(|_| (0..500u32).map(|i| format!("{} ", char::from_u32(0xF0000 + i).unwrap()))).collect();
@@ -1188,7 +1182,7 @@ fn text_waiting_on_many_searches_is_laid_out_twice_however_many_frames_they_take
 #[cfg(feature = "system-fonts")]
 #[test]
 fn text_waiting_on_searches_is_kept_only_while_its_drawn() {
-    let mut f = fonts_with_system(&[]);
+    let mut f = fonts_with_system(MemoryFontFiles::new());
     f.system_searches_per_frame = 2;
     let text = unknown_characters(3).repeat(100);
     f.begin_frame();
@@ -1307,7 +1301,9 @@ fn the_generation_changes_when_what_a_family_name_finds_may() {
 #[cfg(feature = "system-fonts")]
 #[test]
 fn loading_a_family_from_the_system_changes_the_generation() {
-    let mut f = fonts_with_system(&[std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts"))]);
+    let files = MemoryFontFiles::new();
+    files.add("/fonts/NotoSansCJK-test.otf", CJK);
+    let mut f = fonts_with_system(files);
     let before = f.generation();
     let id = f.load_family(&["Noto Sans CJK JP"]);
     assert!(id.is_some());

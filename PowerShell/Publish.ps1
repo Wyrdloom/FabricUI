@@ -195,7 +195,9 @@ function Get-WorkspaceCrates {
     $metadata = ($json -join "`n") | ConvertFrom-Json
     foreach ($package in $metadata.packages) {
         $folder = [IO.Path]::GetRelativePath($metadata.workspace_root, (Split-Path $package.manifest_path -Parent)).Replace('\', '/')
-        [pscustomobject]@{ Name = $package.name; Folder = if ($folder -eq '.') { '' } else { $folder } }
+        # (publish = false is an empty list of registries: the end-to-end tests' crate, never published)
+        $published = $null -eq $package.publish -or @($package.publish).Count -gt 0
+        [pscustomobject]@{ Name = $package.name; Folder = if ($folder -eq '.') { '' } else { $folder }; Published = $published }
     }
 }
 
@@ -203,27 +205,26 @@ function Get-WorkspaceCrates {
 # in another's folder takes its own files), and everything outside the members' folders is the root package's.
 function Get-ChangedCrates([string[]]$Files) {
     $all = @(Get-WorkspaceCrates)
-    $rootCrate = ($all | Where-Object { -not $_.Folder } | Select-Object -First 1).Name
-    if (-not $rootCrate) { $rootCrate = 'fabric_ui' }
     $members = @($all | Where-Object { $_.Folder } | Sort-Object { $_.Folder.Length } -Descending)
     $crates = foreach ($file in $Files) {
         $member = $members | Where-Object { $file.StartsWith("$($_.Folder)/", [StringComparison]::Ordinal) } | Select-Object -First 1
-        if ($member) { $member.Name } else { $rootCrate }
+        if ($member) { $member } else { $all | Where-Object { -not $_.Folder } | Select-Object -First 1 }
     }
-    return @($crates | Select-Object -Unique)
+    # A crate never published has no version to increment
+    return @($crates | Where-Object { $_ -and $_.Published } | ForEach-Object { $_.Name } | Select-Object -Unique)
 }
 
-# FabricGtk is in the workspace, so on Linux its tests build GTK 3's bindings, which find GTK through pkg-config. Said
-# before the tests start, rather than as a build error partway through them.
+# The end-to-end tests (e2e/) build FabricGtk with GTK on Linux, whose bindings find GTK 3 through pkg-config. Said
+# before they start, rather than as a build error partway through them. (The unit tests need no GTK.)
 function Assert-GtkDevelopment {
     if (-not $IsLinux) { return }
     $packages = 'Install GTK 3''s development files and pkg-config: gtk3 and pkgconf on Arch, libgtk-3-dev and pkg-config on Debian and Ubuntu, or gtk3-devel and pkgconf-pkg-config on Fedora.'
     if (-not (Get-Command pkg-config -CommandType Application -ErrorAction SilentlyContinue)) {
-        throw "Fabric UI's tests build FabricGtk, which needs pkg-config, and there is none. $packages"
+        throw "Fabric UI's end-to-end tests build FabricGtk with GTK, which needs pkg-config, and there is none. $packages"
     }
     $global:LASTEXITCODE = 0
     pkg-config --exists gtk+-3.0
-    if ($LASTEXITCODE) { throw "Fabric UI's tests build FabricGtk, which needs GTK 3's development files, and pkg-config finds none. $packages" }
+    if ($LASTEXITCODE) { throw "Fabric UI's end-to-end tests build FabricGtk with GTK, which needs GTK 3's development files, and pkg-config finds none. $packages" }
 }
 
 # What crates.io checks only as a crate is uploaded, checked for every crate first (2026-12-04: a keyword holding part of
@@ -234,6 +235,8 @@ function Assert-PublishDetails {
     $json = cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $root 'Cargo.toml')
     if ($LASTEXITCODE) { throw "cargo metadata failed with exit code $LASTEXITCODE." }
     $problems = foreach ($package in (($json -join "`n") | ConvertFrom-Json).packages) {
+        # (Not the end-to-end tests' crate, which is never published)
+        if ($null -ne $package.publish -and -not @($package.publish).Count) { continue }
         $name = $package.name
         if (-not "$($package.description)".Trim()) { "${name}: it has no description." }
         if (-not $package.license -and -not $package.license_file) { "${name}: it has no licence." }
@@ -259,10 +262,17 @@ if (-not $All -and -not $changes.Count) {
 if (-not $SkipCargoUpdate) { Invoke-Check "Update Fabric UI's Rust dependencies" { cargo update } }
 Invoke-Check "Check Fabric UI's details for crates.io" { Assert-PublishDetails }
 if (-not $SkipTests) {
-    Invoke-Check 'Check for GTK 3, which FabricGtk builds with on Linux' { Assert-GtkDevelopment }
-    # Both ways: some text paths are only built without the optional features, others only with them
-    Invoke-Check "Run Fabric UI's tests with its default features" { cargo test --workspace }
-    Invoke-Check "Run Fabric UI's tests with every feature" { cargo test --workspace --all-features }
+    # The unit tests need nothing outside the repository (no GPU, GTK, display, installed fonts or programs): the end-
+    # to-end tests' crate is left out of them, and FabricGtk's are run without its gtk feature, which every other
+    # feature would turn on. Both ways: some text paths are only built without the optional features, others only
+    # with them.
+    Invoke-Check "Run Fabric UI's unit tests with its default features" { cargo test --workspace --exclude fabric_ui_e2e --exclude fabric_gtk }
+    Invoke-Check "Run Fabric UI's unit tests with every feature" { cargo test --workspace --exclude fabric_ui_e2e --exclude fabric_gtk --all-features }
+    Invoke-Check "Run FabricGtk's unit tests, without GTK" { cargo test -p fabric_gtk --no-default-features }
+    # Then the same checks against the real thing, on this computer only (never in CI): wgpu on its GPU, GTK windows
+    # on its display (Wayland), the system's fonts, PowerShell and git. They fail when any is missing.
+    Invoke-Check 'Check for GTK 3, which the end-to-end tests build FabricGtk with on Linux' { Assert-GtkDevelopment }
+    Invoke-Check "Run Fabric UI's end-to-end tests" { cargo test -p fabric_ui_e2e }
 }
 # Last, once everything has passed, so a Publish that fails leaves the versions alone.
 if (-not $SkipIncrementVersion) {

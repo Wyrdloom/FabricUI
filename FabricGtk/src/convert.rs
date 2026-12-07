@@ -17,7 +17,7 @@ pub mod mask {
 }
 
 /// The keyvals (X11 keysyms) of the keys that aren't characters.
-mod keyval {
+pub mod keyval {
     pub const BACKSPACE: u32 = 0xff08;
     pub const TAB: u32 = 0xff09;
     pub const RETURN: u32 = 0xff0d;
@@ -353,24 +353,25 @@ mod tests {
         assert_eq!(ime_area(caret), [10, 20, 1, 17]);
     }
 
-    /// The keyvals above are GDK's own.
-    #[cfg(target_os = "linux")]
+    /// The keyvals above are GDK's own: X11's keysyms, as `gdk/gdkkeysyms.h` and X11's
+    /// `keysymdef.h` number them (a table kept here; Fabric UI's end-to-end tests check the same
+    /// against GDK's constants in `gtk_keyvals`).
     #[test]
     fn keyvals_match_gdks() {
-        use gtk::gdk::keys::constants as k;
-        let pairs = [
-            (k::BackSpace, keyval::BACKSPACE), (k::Tab, keyval::TAB), (k::Return, keyval::RETURN), (k::Escape, keyval::ESCAPE),
-            (k::Home, keyval::HOME), (k::Left, keyval::LEFT), (k::Page_Down, keyval::PAGE_DOWN), (k::End, keyval::END),
-            (k::Insert, keyval::INSERT), (k::Menu, keyval::MENU), (k::ISO_Left_Tab, keyval::ISO_LEFT_TAB), (k::Delete, keyval::DELETE),
-            (k::KP_Enter, keyval::KP_ENTER), (k::KP_Left, keyval::KP_LEFT), (k::KP_Delete, keyval::KP_DELETE), (k::KP_Add, keyval::KP_ADD),
-            (k::KP_0, keyval::KP_0), (k::KP_9, keyval::KP_9), (k::KP_Equal, keyval::KP_EQUAL), (k::F1, keyval::F1), (k::F24, keyval::F24),
-            (k::Shift_L, keyval::SHIFT_L), (k::Control_R, keyval::CONTROL_R), (k::Alt_L, keyval::ALT_L), (k::Meta_R, keyval::META_R),
+        let keysyms = [
+            ("BackSpace", 0xff08, keyval::BACKSPACE), ("Tab", 0xff09, keyval::TAB), ("Return", 0xff0d, keyval::RETURN), ("Escape", 0xff1b, keyval::ESCAPE),
+            ("Home", 0xff50, keyval::HOME), ("Left", 0xff51, keyval::LEFT), ("Page_Down", 0xff56, keyval::PAGE_DOWN), ("End", 0xff57, keyval::END),
+            ("Insert", 0xff63, keyval::INSERT), ("Menu", 0xff67, keyval::MENU), ("ISO_Left_Tab", 0xfe20, keyval::ISO_LEFT_TAB), ("Delete", 0xffff, keyval::DELETE),
+            ("KP_Enter", 0xff8d, keyval::KP_ENTER), ("KP_Left", 0xff96, keyval::KP_LEFT), ("KP_Delete", 0xff9f, keyval::KP_DELETE), ("KP_Add", 0xffab, keyval::KP_ADD),
+            ("KP_0", 0xffb0, keyval::KP_0), ("KP_9", 0xffb9, keyval::KP_9), ("KP_Equal", 0xffbd, keyval::KP_EQUAL), ("F1", 0xffbe, keyval::F1), ("F24", 0xffd5, keyval::F24),
+            ("Shift_L", 0xffe1, keyval::SHIFT_L), ("Control_R", 0xffe4, keyval::CONTROL_R), ("Alt_L", 0xffe9, keyval::ALT_L), ("Meta_R", 0xffe8, keyval::META_R),
         ];
-        for (gdk, ours) in pairs {
-            assert_eq!(*gdk, ours, "{}", gdk.name().unwrap_or_default());
+        for (name, keysym, ours) in keysyms {
+            assert_eq!(ours, keysym, "{name}");
         }
-        assert_eq!(gtk::gdk::ModifierType::CONTROL_MASK.bits(), mask::CONTROL);
-        assert_eq!(gtk::gdk::ModifierType::MOD1_MASK.bits(), mask::MOD1);
-        assert_eq!(gtk::gdk::ModifierType::SHIFT_MASK.bits(), mask::SHIFT);
+        // GdkModifierType's
+        assert_eq!(mask::SHIFT, 1 << 0);
+        assert_eq!(mask::CONTROL, 1 << 2);
+        assert_eq!(mask::MOD1, 1 << 3);
     }
 }

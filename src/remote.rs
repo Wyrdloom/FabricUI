@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_frame_comes_back_as_it_was_drawn_sending_only_what_changed() {
-        let mut fonts = Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         let (mut enc, mut dec) = (FrameEncoder::new(), FrameDecoder::new());
         let first = frame((0..100).map(|i| quad(i as f32)).collect());
         let bytes = enc.encode(&first, &mut fonts, [800.0, 600.0], 2.0).unwrap();
@@ -482,7 +482,7 @@ mod tests {
 
     #[test]
     fn images_go_once_scaled_to_the_largest_side_sent_and_are_freed() {
-        let mut fonts = Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         let (mut enc, mut dec) = (FrameEncoder::new(), FrameDecoder::new());
         enc.max_image_side = 4;
         let big = Arc::new(ImageData { width: 8, height: 2, rgba: vec![9; 64] });
@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn damaged_bytes_are_an_error_not_a_panic() {
-        let mut fonts = Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         let bytes = FrameEncoder::new().encode(&frame(vec![quad(0.0), quad(1.0)]), &mut fonts, [10.0, 10.0], 1.0).unwrap();
         for cut in [0, 3, 5, 20, bytes.len() - 1] {
             assert!(FrameDecoder::new().decode(&bytes[..cut]).is_err(), "cut at {cut}");

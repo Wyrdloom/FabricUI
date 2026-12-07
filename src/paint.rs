@@ -862,8 +862,8 @@ mod tests {
 
     #[test]
     fn text_taller_than_its_clip_is_gone_through_only_where_its_in_view() {
-        use crate::text::{FontId, Fonts, SpanStyle};
-        let mut fonts = Fonts::new();
+        use crate::text::{FontId, SpanStyle};
+        let mut fonts = crate::text::test_fonts();
         fonts.set_system_fonts(false);
         let text = (0..3000).map(|i| format!("row {i} of the text")).collect::<Vec<_>>().join("\n");
         let style = SpanStyle { underline: true, background: true, ..SpanStyle::new(FontId::DEFAULT, 14.0) };

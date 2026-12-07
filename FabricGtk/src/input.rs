@@ -396,7 +396,7 @@ impl GtkInput {
     /// What a key press event is (`HeldEvents::key` says it as `kind`) when it's the key the
     /// input method owes (`ime_owes`), at hardware keycode `keycode`: that key put back,
     /// handed on at once (`Held::PutBack`).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "linux", feature = "gtk")), allow(dead_code))]
     pub(crate) fn put_back(&self, keycode: u16, kind: Held) -> Held {
         if kind.is_key_press() && self.owed == Some(keycode) { Held::PutBack } else { kind }
     }
@@ -534,7 +534,7 @@ impl GtkInput {
 /// Keyboard focus came into the widget by Tab (`backward` for Shift+Tab): the UI focuses its
 /// first widget (or last) next frame, whichever had focus before.
 // (Used by the window, which is Linux only: elsewhere these are unused, 2026-12-03)
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", feature = "gtk")), allow(dead_code))]
 pub(crate) fn focus_entered(ctx: &mut Context, input: &mut GtkInput, backward: bool) {
     if let Some(f) = ctx.focused() {
         ctx.surrender_focus(f);
@@ -544,7 +544,7 @@ pub(crate) fn focus_entered(ctx: &mut Context, input: &mut GtkInput, backward: b
 
 /// What an event held is, for when it may go on (see `HeldEvents`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", feature = "gtk")), allow(dead_code))]
 pub(crate) enum Held {
     /// A key pressed that puts its `Key` in the queue (see `HeldEvents::key`).
     KeyPress,
@@ -592,7 +592,7 @@ pub(crate) enum Held {
 /// given whole. (A button's release whose press was dropped changes nothing.) A screen reader's
 /// request is held as one frame too, and the oldest held goes while `MAX_ACCESS_REQUESTS` are
 /// (the queue bounds those with its own as they go on).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", feature = "gtk")), allow(dead_code))]
 pub(crate) struct HeldEvents<T> {
     held: VecDeque<(T, Held)>,
     /// The keys down (hardware keycodes), as their events came: a press of one is a repeat.
@@ -619,7 +619,7 @@ impl<T> Default for HeldEvents<T> {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", feature = "gtk")), allow(dead_code))]
 impl Held {
     fn is_key_press(self) -> bool {
         matches!(self, Held::KeyPress | Held::OtherKey | Held::Alt | Held::KeyRepeat(..) | Held::PutBack)
@@ -647,7 +647,7 @@ impl Held {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", feature = "gtk")), allow(dead_code))]
 impl<T> HeldEvents<T> {
     /// What a key event is, as it comes: `keyval` at hardware keycode `keycode` went down
     /// (`down`) or up, with GDK's `state` from before it. GDK says nothing of repeats: a press of
@@ -815,6 +815,14 @@ mod tests {
     use crate::convert::mask;
     use fabric_ui::{Rect, TabOut, Ui, Vec2};
 
+    /// A context drawing with only its bundled font, never the system's (this crate's tests turn
+    /// Fabric UI's `system-fonts` on for the window example), so tests need no fonts installed.
+    fn context() -> Context {
+        let mut ctx = Context::new();
+        ctx.fonts.set_system_fonts(false);
+        ctx
+    }
+
     /// What GTK and the frames give `GtkInput`, in order.
     #[derive(Copy, Clone, Debug)]
     enum G {
@@ -935,8 +943,7 @@ mod tests {
     fn the_pointer_and_clicks_on_a_popups_own_surface_reach_its_widgets() {
         let names: Vec<String> = (0..30).map(|i| format!("Option {i}")).collect();
         let options: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut ctx = Context::new();
-        ctx.fonts.set_system_fonts(false);
+        let mut ctx = context();
         ctx.set_separate_popups(true);
         // A narrow strip of a window 600 points tall
         ctx.set_window_rect(Some(Rect::from_min_size(Vec2::ZERO, vec2(400.0, 600.0))));
@@ -1019,7 +1026,7 @@ mod tests {
 
     #[test]
     fn tab_into_the_widget_focuses_the_first_or_last_and_tab_past_the_end_leaves() {
-        let mut ctx = Context::new();
+        let mut ctx = context();
         ctx.tab_wraps = false;
         let mut g = GtkInput::new();
         let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 300.0));
@@ -1050,7 +1057,7 @@ mod tests {
     /// the keys held behind the click (which B would otherwise take as composing).
     #[test]
     fn a_preedit_waiting_behind_a_click_that_moves_focus_is_cleared_after() {
-        let mut ctx = Context::new();
+        let mut ctx = context();
         let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 300.0));
         let mut texts = (String::from("a"), String::from("b"));
         let mut g = GtkInput::new();
@@ -1103,7 +1110,7 @@ mod tests {
     fn a_middle_press_after_a_tab_out_keeps_gtks_focus_here_as_a_click_does() {
         // (The area takes focus back on any press: a middle press made after the Tab is no less
         // a reason to stay than a click)
-        let mut ctx = Context::new();
+        let mut ctx = context();
         ctx.tab_wraps = false;
         let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 300.0));
         let mut g = GtkInput::new();
@@ -1124,7 +1131,7 @@ mod tests {
 
     #[test]
     fn a_click_after_a_tab_out_keeps_gtks_focus_here() {
-        let mut ctx = Context::new();
+        let mut ctx = context();
         ctx.tab_wraps = false;
         let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 300.0));
         let mut g = GtkInput::new();
@@ -1159,7 +1166,7 @@ mod tests {
     #[test]
     fn a_screen_readers_focus_or_click_takes_keyboard_focus() {
         use fabric_ui::{AccessAction, AccessRequest};
-        let mut ctx = Context::new();
+        let mut ctx = context();
         let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 300.0));
         let mut g = GtkInput::new();
         let mut text = String::new();
@@ -1199,7 +1206,7 @@ mod tests {
         // (2026-12-03 review: "b" was handed to the UI, which GTK's focus had left)
         use fabric_ui::{AccessAction, AccessRequest};
         let run = |action: AccessAction, on_field: bool| {
-            let mut ctx = Context::new();
+            let mut ctx = context();
             ctx.tab_wraps = false;
             let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 300.0));
             let mut g = GtkInput::new();
@@ -1257,7 +1264,7 @@ mod tests {
     fn keys_behind_a_screen_readers_request_wait_for_its_own_frame() {
         // (2026-12-03 review: "b" went to the window after the Click's frame, before the Focus ran)
         use fabric_ui::{AccessAction, AccessRequest};
-        let mut ctx = Context::new();
+        let mut ctx = context();
         ctx.tab_wraps = false;
         let rect = Rect::from_min_size(Vec2::ZERO, vec2(300.0, 300.0));
         let mut g = GtkInput::new();
@@ -2000,7 +2007,7 @@ mod tests {
 
     impl AsyncArea {
         fn new() -> AsyncArea {
-            let mut a = AsyncArea { ctx: Context::new(), g: GtkInput::new(), held: HeldEvents::default(), ime: fabric_ui::ImeFocus::default(), texts: Default::default(), owed: VecDeque::new(), places: (Vec2::ZERO, Vec2::ZERO) };
+            let mut a = AsyncArea { ctx: context(), g: GtkInput::new(), held: HeldEvents::default(), ime: fabric_ui::ImeFocus::default(), texts: Default::default(), owed: VecDeque::new(), places: (Vec2::ZERO, Vec2::ZERO) };
             let out = a.frame();
             let at = |label: &str| out.access.find(fabric_ui::Role::TextInput, label).unwrap().rect.center();
             a.places = (at("A"), at("B"));
@@ -2230,7 +2237,7 @@ mod tests {
     #[test]
     fn a_button_let_go_for_the_user_clicks_nothing() {
         for let_go in [GtkInput::grab_broken as fn(&mut GtkInput), |g| g.buttons_in_state(0)] {
-            let mut ctx = Context::new();
+            let mut ctx = context();
             let rect = Rect::from_min_size(Vec2::ZERO, vec2(400.0, 300.0));
             let mut clicks = 0;
             let mut frame = |ctx: &mut Context, input: UiInput| {
@@ -2504,8 +2511,7 @@ mod tests {
 
     impl App {
         fn new() -> App {
-            let mut ctx = Context::new();
-            ctx.fonts.set_system_fonts(false);
+            let ctx = context();
             App { ctx, field: String::new() }
         }
 

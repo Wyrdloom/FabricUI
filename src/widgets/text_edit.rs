@@ -1313,10 +1313,10 @@ mod tests {
     use super::*;
     use crate::input::{InputEvent, Key, Modifiers, UiInput};
     use crate::testing::Driver;
-    use crate::text::{FontId, Fonts};
+    use crate::text::FontId;
 
     fn apply_with(text: &mut String, st: &mut EditState, ev: &[InputEvent], m: Modifiers, multiline: bool, wrap: Option<f32>) -> Applied {
-        let mut fonts = Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         let mut layout = |t: &str| Laid::new(&mut fonts, t, 14.0, wrap);
         let mut ed = Editing { multiline, modifiers: m, layout: &mut layout, laid: None, page_rows: 3 };
         apply_events(text, st, ev, &mut ed)
@@ -1543,7 +1543,7 @@ mod tests {
         let mut t = String::from("aaaa bbbb cccc dddd");
         let mut st = at(0);
         apply_with(&mut t, &mut st, &[InputEvent::Key(Key::End)], m, true, Some(60.0));
-        let mut fonts = Fonts::new();
+        let mut fonts = crate::text::test_fonts();
         let g = fonts.layout(&t, FontId::DEFAULT, 14.0, Some(60.0));
         assert!(g.rows.len() > 1);
         assert_eq!(st.cursor, g.rows[1].char_start - 1, "before the space it wrapped at");

@@ -2,7 +2,7 @@
 //! a commit increments nothing twice: a crate new since the last commit (its manifest not in it)
 //! is left at the version it was written with, which is what it's first published as, rather
 //! than incremented on every run (2026-12-03). Run in a workspace of its own in a temporary
-//! folder; it needs pwsh, git and cargo, and says so and checks nothing without them.
+//! folder; it needs pwsh, git and cargo, and fails without them.
 
 use std::path::Path;
 use std::process::Command;
@@ -20,10 +20,7 @@ fn version(path: &Path) -> String {
 #[test]
 fn a_crate_new_since_the_last_commit_is_never_incremented_again_on_a_rerun() {
     for (program, arg) in [("pwsh", "-Version"), ("git", "--version"), ("cargo", "--version")] {
-        if !run(Path::new("."), program, &[arg]) {
-            println!("skipped: {program} isn't installed");
-            return;
-        }
+        assert!(run(Path::new("."), program, &[arg]), "{program} is installed (an end-to-end test needs it)");
     }
     static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -31,7 +28,7 @@ fn a_crate_new_since_the_last_commit_is_never_incremented_again_on_a_rerun() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("PowerShell")).unwrap();
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("PowerShell/IncrementVersion.ps1"), dir.join("PowerShell/IncrementVersion.ps1")).unwrap();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../PowerShell/IncrementVersion.ps1"), dir.join("PowerShell/IncrementVersion.ps1")).unwrap();
     let root = |members: &str| format!("[package]\nname = \"fabric_ui\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\nmembers = [{members}]\n\n[workspace.dependencies]\n");
     std::fs::write(dir.join("Cargo.toml"), root("\".\"")).unwrap();
     std::fs::write(dir.join("src/lib.rs"), "").unwrap();
