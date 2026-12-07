@@ -309,6 +309,58 @@ impl Ui<'_> {
         out.unwrap_or_default()
     }
 
+    /// Joined switches as `segmented`'s, each turned on and off by itself (`on[i]` for `options[i]`): Web UI's switch
+    /// for flags, such as which kinds of script a list includes. Each is a toggle button to a screen reader, in a group.
+    /// Changed when a click turned one on or off.
+    pub fn segmented_flags(&mut self, on: &mut [bool], options: &[&str]) -> Response {
+        let mut out: Option<Response> = None;
+        let mut ids = Vec::with_capacity(options.len());
+        let group = self.next_id();
+        let start = Rect::from_min_size(self.cursor(), vec2(0.0, 0.0));
+        self.access_node(group, start, Role::Group, "");
+        let lit = self.theme().button_on;
+        let line = lit.idle.bg;
+        let text = self.theme().text;
+        let off_v = |bg: Color| WidgetVisuals { bg, text, border: Color::TRANSPARENT };
+        let off = ButtonStyle { idle: off_v(Color::TRANSPARENT), hovered: off_v(line.alpha(0.25)), active: off_v(line.alpha(0.35)), disabled: WidgetVisuals { text: text.alpha(0.45), ..off_v(Color::TRANSPARENT) } };
+        let saved = (self.ctx.theme.item_spacing.x, self.ctx.theme.radius);
+        let radius = saved.1;
+        self.ctx.theme.item_spacing.x = 0.0;
+        self.ctx.theme.radius = 0.0;
+        self.with_access_parent(group, |ui| ui.horizontal_wrapped(|ui| {
+            for (i, o) in options.iter().enumerate() {
+                let is_on = on.get(i).copied().unwrap_or(false);
+                let mut r = ui.button_with(o, if is_on { &lit } else { &off }, None);
+                ui.access(&r, Role::ToggleButton, o);
+                if i > 0 {
+                    ui.paint_rect(Rect::from_min_size(r.rect.min, vec2(1.0, r.rect.height())), line, 0.0);
+                }
+                if r.clicked && let Some(flag) = on.get_mut(i) {
+                    *flag = !*flag;
+                    r.changed = true;
+                }
+                ids.push(r.id);
+                out = Some(match out {
+                    Some(prev) => prev.union(r),
+                    None => r,
+                });
+            }
+        }));
+        (self.ctx.theme.item_spacing.x, self.ctx.theme.radius) = saved;
+        if let Some(o) = &out {
+            self.set_access_rect(group, o.rect);
+            self.paint_stroke(o.rect, line, radius, 1.0);
+        }
+        // (Each one's state as it is after this frame's click, as `segmented` does)
+        for (i, id) in ids.into_iter().enumerate() {
+            let is_on = on.get(i).copied().unwrap_or(false);
+            if let Some(n) = self.access_get(id) {
+                n.toggled = Some(is_on.into());
+            }
+        }
+        out.unwrap_or_default()
+    }
+
     /// A checkbox's, switch's or radio button's label after its mark (`mark` wide with its gap), wrapped within the
     /// space left: the label, the whole size, and where the label's top is (its first line centred on the mark's row).
     fn mark_label(&mut self, text: &str, mark: f32) -> (crate::text::Galley, Vec2, f32) {
@@ -577,6 +629,19 @@ mod tests {
         let row = d.idle(|ui| ui.segmented(&mut tool, &["Size", "Move", "Rotate"]));
         let r = d.click(vec2(row.rect.max.x - 5.0, row.rect.center().y), |ui| ui.segmented(&mut tool, &["Size", "Move", "Rotate"]));
         assert!(tool == 2 && r.changed());
+    }
+
+    /// Each flag turns on and off by itself, leaving the others as they were, and says so to a screen reader.
+    #[test]
+    fn segmented_flags_turn_on_and_off_one_at_a_time() {
+        use crate::access::{Role, Toggled};
+        let mut h = crate::Harness::new_state(|ui, on: &mut [bool; 3]| { ui.segmented_flags(on, &["Live", "Saved", "Page"]); }, [true, false, false]);
+        h.click(Role::ToggleButton, "Saved").step();
+        assert_eq!(*h.state(), [true, true, false]);
+        h.click(Role::ToggleButton, "Live").step();
+        assert_eq!(*h.state(), [false, true, false]);
+        assert_eq!(h.get(Role::ToggleButton, "Live").toggled, Some(Toggled::False));
+        assert_eq!(h.get(Role::ToggleButton, "Saved").toggled, Some(Toggled::True));
     }
 
     #[test]

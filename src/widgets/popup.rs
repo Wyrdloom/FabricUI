@@ -151,6 +151,19 @@ impl Ui<'_> {
         })
     }
 
+    /// `floating_area` over `rect` that takes the pointer only over the parts `f` returns, the page under it keeping it
+    /// everywhere else: a bubble that floats over a page and may be dragged anywhere in it, taking its presses from
+    /// whatever is drawn under it.
+    pub fn floating_parts<R>(&mut self, id_source: impl std::hash::Hash, rect: Rect, f: impl FnOnce(&mut Ui) -> (R, Vec<Rect>)) -> R {
+        let id = self.make_id(id_source);
+        self.popup_area(id, rect, true, |ui| {
+            ui.clip = rect;
+            let (r, parts) = f(ui);
+            ui.ctx.memory.popup_hits.insert(id, parts.into_iter().map(|part| part.intersect(&rect)).collect());
+            (r, rect)
+        })
+    }
+
     /// One option in a list: the row's width, its text left `lead` points after the padding.
     fn option_row(&mut self, text: &str, style: &crate::theme::ButtonStyle, lead: f32, decorate: &mut dyn FnMut(&mut Ui, Rect) -> f32) -> Response {
         let theme = self.theme();
@@ -1205,6 +1218,46 @@ mod tests {
         h.click_at(vec2(under.min.x + 20.0, under.center().y)).steps(2);
         h.click(Role::Button, "Beside").steps(2);
         assert_eq!(*h.state(), (1, 2, 1));
+    }
+
+    /// A floating part takes the pointer from what is drawn under it, even what takes presses, and the page keeps
+    /// it everywhere else in the area.
+    #[test]
+    fn floating_parts_take_the_pointer_only_where_they_are() {
+        use crate::access::Role;
+        use crate::geom::{Rect, vec2};
+        use crate::harness::Harness;
+        use crate::ui::Sense;
+        let app = |ui: &mut crate::ui::Ui, s: &mut (u32, u32, u32)| {
+            let whole = Rect::from_min_size(vec2(0.0, 0.0), vec2(600.0, 400.0));
+            // (Under the bubble: something drawn first that takes presses and drags, as a page's list or split may)
+            let id = ui.make_id("under");
+            if ui.interact(Rect::from_min_size(vec2(300.0, 200.0), vec2(300.0, 200.0)), id, Sense::DRAG).pressed {
+                s.0 += 1;
+            }
+            if ui.button("Beside").clicked() {
+                s.2 += 1;
+            }
+            let bubble = Rect::from_min_size(vec2(500.0, 340.0), vec2(80.0, 40.0));
+            ui.floating_parts("bubble", whole, |ui| {
+                let id = ui.make_id("bubble");
+                let r = ui.interact(bubble, id, Sense::CLICK);
+                ui.access(&r, Role::Button, "Bubble");
+                if r.clicked() {
+                    s.1 += 1;
+                }
+                ((), vec![bubble])
+            });
+        };
+        let mut h = Harness::new_state(app, (0u32, 0u32, 0u32));
+        h.set_size(vec2(600.0, 400.0)).steps(2);
+        h.click_at(vec2(540.0, 360.0)).steps(2);
+        assert_eq!(*h.state(), (0, 1, 0), "the bubble's");
+        let beside = h.get(Role::Button, "Beside").rect.center();
+        h.click_at(beside).steps(2);
+        assert_eq!(h.state().2, 1, "the page's, elsewhere in the area");
+        h.click_at(vec2(320.0, 220.0)).steps(2);
+        assert_eq!(h.state().0, 1, "what's under it keeps the pointer beside the bubble");
     }
 
     #[test]
