@@ -65,12 +65,22 @@ fn symbol(name: &CStr) -> Option<*mut c_void> {
     (!p.is_null()).then_some(p)
 }
 
+/// A C function's address as the function pointer type `F`.
+///
+/// # Safety
+/// `F` is a function pointer type that is the function's signature.
+unsafe fn function<F: Copy>(p: *mut c_void) -> F {
+    debug_assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
+    // SAFETY: as the caller says, `F` is a pointer to that function
+    unsafe { std::mem::transmute_copy::<*mut c_void, F>(&p) }
+}
+
 impl Lib {
     fn load() -> Option<Lib> {
         macro_rules! func {
             ($name:literal) => {
                 // SAFETY: each is the C function of that name, with the signature its field gives
-                unsafe { std::mem::transmute::<*mut c_void, _>(symbol($name)?) }
+                unsafe { function(symbol($name)?) }
             };
         }
         let data = |name: &CStr| symbol(name).map(|p| p as *const Interface);

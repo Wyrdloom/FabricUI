@@ -664,7 +664,10 @@ mod tests {
         assert_eq!(*h.state(), 2);
         h.press(Key::Left);
         assert_eq!(*h.state(), 1);
-        assert_eq!(h.get(Role::TabList, "").children.len(), 3);
+        // (Three tabs, and the names/icons toggle plain tabs have as Web UI's do: `Ui::tabs`)
+        let list = h.get(Role::TabList, "").id;
+        assert_eq!(h.tree().descendants(list).into_iter().filter(|n| n.role == Role::Tab).count(), 3);
+        h.get(Role::ToggleButton, "Show tabs as icons");
     }
 
     #[test]

@@ -3,9 +3,13 @@
 //! Fabric UI in a GTK 3 window, for Linux. A webview can't be a child of a winit window on
 //! Wayland, and gets no keys in one on X11, so an app with both (Task Proxy's hybrid window) puts
 //! them in a GTK window instead: [`FabricArea`] is a GTK widget that draws Fabric UI frames with
-//! wgpu into an image (`fabric_ui::OffscreenRenderer`) and paints it with cairo, about 2 ms a
-//! frame, and turns GTK's pointer, key, scroll, focus and input method events into Fabric UI's
-//! `UiInput`, as `fabric_ui::winit_input` does for winit.
+//! wgpu, and turns GTK's pointer, key, scroll, focus and input method events into Fabric UI's
+//! `UiInput`, as `fabric_ui::winit_input` does for winit. On Wayland each area presents its frames
+//! straight from the GPU on a subsurface of its own under the window's surface, paced by the
+//! compositor's frame callbacks (the monitor's rate while the UI animates, none while idle); GTK
+//! leaves the area's place in the window clear, so what it draws over the area (popups, web
+//! views, drawers) stays above it. Elsewhere (X11, an offscreen window, no GPU surface, or
+//! `FABRIC_GTK_PRESENT=cairo`) frames are read back into an image cairo paints.
 //!
 //! ```ignore
 //! gtk::init()?;
@@ -38,7 +42,7 @@ mod present;
 mod wayland;
 
 #[cfg(target_os = "linux")]
-pub use area::FabricArea;
+pub use area::{FabricArea, WeakFabricArea};
 #[cfg(target_os = "linux")]
 pub use gpu::Gpu;
 pub use input::{GtkInput, KeyMark};

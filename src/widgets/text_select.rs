@@ -198,11 +198,13 @@ pub(crate) fn end_frame(ctx: &mut Context) {
         s.dragging = false;
     }
     // Ctrl+C, or Copy chosen in the menu last frame: copied, when nothing took the key (Copy
-    // chosen this frame is copied next frame, whose texts are noted)
-    let copy_key = modifiers.command && !modifiers.alt && ctx.input.events.contains(&InputEvent::Key(Key::C));
+    // chosen this frame is copied next frame, whose texts are noted). Read at the frame's end,
+    // after every widget had its turn at the gate, as drag and drop's Escape is: only a key no
+    // widget took is the page's
+    let copy_key = modifiers.command && !modifiers.alt && ctx.input.events.contains(&InputEvent::Key(Key::C)); // input gate: exempt
     if s.has_selection() && (copy_key || s.copy_asked) && s.want_text {
         if copy_key {
-            ctx.consume_key(Key::C);
+            ctx.consume_key(Key::C); // input gate: exempt
         }
         let s = &mut ctx.text_select;
         s.copy_asked = false;
@@ -212,9 +214,9 @@ pub(crate) fn end_frame(ctx: &mut Context) {
     }
     let s = &mut ctx.text_select;
     s.copy_asked &= s.has_selection();
-    // Escape no widget took clears it
-    if s.has_selection() && !s.held && ctx.input.events.contains(&InputEvent::Key(Key::Escape)) {
-        ctx.consume_key(Key::Escape);
+    // Escape no widget took clears it (read at the frame's end, as Ctrl+C above)
+    if s.has_selection() && !s.held && ctx.input.events.contains(&InputEvent::Key(Key::Escape)) { // input gate: exempt
+        ctx.consume_key(Key::Escape); // input gate: exempt
         ctx.text_select.clear();
     }
     let s = &mut ctx.text_select;

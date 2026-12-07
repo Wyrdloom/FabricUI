@@ -5,6 +5,7 @@
 use fabric_ui::OffscreenError;
 use std::cell::RefCell;
 use std::future::Future;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::task::{Poll, Wake, Waker};
 
@@ -19,8 +20,9 @@ pub struct Gpu {
 }
 
 thread_local! {
-    /// The GPU this thread's areas share, once one was asked for.
-    static SHARED: RefCell<Option<Gpu>> = const { RefCell::new(None) };
+    /// The GPU this thread's areas share, once one was asked for. Never dropped: wgpu can't let
+    /// a device go while the thread's own storage is going, as it is when it ends.
+    static SHARED: RefCell<Option<ManuallyDrop<Gpu>>> = const { RefCell::new(None) };
 }
 
 impl Gpu {
@@ -36,10 +38,10 @@ impl Gpu {
     pub fn shared() -> Result<Gpu, OffscreenError> {
         SHARED.with(|shared| {
             if let Some(gpu) = shared.borrow().as_ref() {
-                return Ok(gpu.clone());
+                return Ok(Gpu::clone(gpu));
             }
             let gpu = Gpu::new()?;
-            *shared.borrow_mut() = Some(gpu.clone());
+            *shared.borrow_mut() = Some(ManuallyDrop::new(gpu.clone()));
             Ok(gpu)
         })
     }

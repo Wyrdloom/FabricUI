@@ -138,15 +138,17 @@ pub(crate) fn scroll_capped<R>(ui: &mut Ui, id: Id, max_h: f32, scrolls: bool, f
         (r, h)
     };
     if scrolls {
-        // (Its ids are the scroll area's content's, which `ui.next_id()` is below)
+        // (Its ids are the scroll area's content's: made from its own id, as when it doesn't scroll)
         ui.scroll_area(id, max_h, |ui| {
             let child_id = ui.id();
             capped(ui, child_id)
         })
     } else {
         forget_scroll(ui, id);
-        // (The id the scroll area gives the UI it runs `f` in: the next in this one)
-        let child_id = ui.next_id();
+        // (The id the scroll area gives the UI it runs `f` in: its content's, made from its own id. 2026-12-07: it was
+        // the next in this one, which the scroll area's content was until its ids became its own, so a popup or dialog
+        // starting or stopping scrolling gave every widget in it another id, and focus was lost)
+        let child_id = ui.make_id(("scroll", id)).with("content");
         capped(ui, child_id)
     }
 }

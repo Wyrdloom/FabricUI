@@ -2271,7 +2271,9 @@ mod tests {
         let (_, edge) = caret_after(&full, cols, 4);
         for (text, at) in [("\t", 1), ("\tab\t", 4), ("ab\t", 3)] {
             let (mut h, caret) = caret_after(text, at, 64);
-            assert!(caret.max.x <= edge.max.x + 0.5, "{text:?}: caret at {caret:?}, a full row's end at {edge:?}");
+            // (Each row's text starts on a whole pixel, as the painter places text, so two rows' ends are up to a pixel
+            // apart: the caret is drawn with its row's text)
+            assert!(caret.max.x <= edge.max.x + 1.0, "{text:?}: caret at {caret:?}, a full row's end at {edge:?}");
             assert_eq!(h.state().view.scroll.x, 0.0, "nothing scrolls across");
             // A click by the caret finds the place after the tab
             h.click_at(vec2(caret.min.x + 0.5, caret.center().y));

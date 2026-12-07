@@ -1458,7 +1458,9 @@ mod tests {
         h.click(Role::Paragraph, "Plain words");
         h.shortcut(Modifiers::COMMAND, Key::A).shortcut(Modifiers::COMMAND, Key::C);
         assert_eq!(h.take_copied(), None);
-        assert_ne!(h.output().cursor, CursorIcon::Text);
+        // (Its text is still the page's, selected by dragging as a browser's page text is, `text_select`: the text
+        // cursor over it says so)
+        assert!(!h.get(Role::Paragraph, "Plain words").focused, "it never takes focus, nor the keys");
     }
 
     #[test]

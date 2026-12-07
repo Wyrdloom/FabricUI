@@ -24,6 +24,14 @@ pub enum Missed {
     Failed(String),
 }
 
+/// A frame to present: its output, its size in pixels and scale, and what it's drawn over.
+pub struct Frame<'a> {
+    pub out: &'a FrameOutput,
+    pub pixels: [u32; 2],
+    pub scale: i32,
+    pub clear: Color,
+}
+
 /// An area's surface, and the subsurface it's on.
 pub struct Presenter {
     // (Dropped before the subsurface it's made on)
@@ -33,6 +41,10 @@ pub struct Presenter {
     config: wgpu::SurfaceConfiguration,
     /// The size and scale last presented at (None: nothing presented yet).
     presented: Option<([u32; 2], i32)>,
+    /// How its frames' alpha is shown: opaque, and premultiplied for a see-through clear colour
+    /// (`FabricArea::set_clear_color`), where the driver has it.
+    opaque: wgpu::CompositeAlphaMode,
+    see_through: Option<wgpu::CompositeAlphaMode>,
 }
 
 impl Presenter {
@@ -63,11 +75,13 @@ impl Presenter {
             width: 1,
             height: 1,
             present_mode: present_mode(&caps.present_modes),
-            alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) { wgpu::CompositeAlphaMode::Opaque } else { caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto) },
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
-        Ok(Presenter { surface, sub, gpu: gpu.clone(), config, presented: None })
+        let (opaque, see_through) = alpha_modes(&caps.alpha_modes);
+        let config = wgpu::SurfaceConfiguration { alpha_mode: opaque, ..config };
+        Ok(Presenter { surface, sub, gpu: gpu.clone(), config, presented: None, opaque, see_through })
     }
 
     pub fn subsurface(&mut self) -> &mut Subsurface {
@@ -96,19 +110,21 @@ impl Presenter {
         self.presented != Some((pixels, scale))
     }
 
-    /// Draws `out` into the surface `pixels` in size at `scale` over `clear`, and presents it.
-    /// `before_commit` runs just before it's committed (for a frame callback).
-    pub fn present(&mut self, renderer: &mut OffscreenRenderer, fonts: &mut Fonts, out: &FrameOutput, pixels: [u32; 2], scale: i32, clear: Color, before_commit: impl FnOnce(&Subsurface)) -> Result<(), Missed> {
+    /// Draws `frame` into the surface and presents it. `before_commit` runs just before it's
+    /// committed (for a frame callback).
+    pub fn present(&mut self, renderer: &mut OffscreenRenderer, fonts: &mut Fonts, frame: &Frame<'_>, before_commit: impl FnOnce(&Subsurface)) -> Result<(), Missed> {
+        let &Frame { out, pixels, scale, clear } = frame;
         let max = self.gpu.device.limits().max_texture_dimension_2d;
         if pixels[0] > max || pixels[1] > max {
             return Err(Missed::Failed(format!("{} × {} is larger than the GPU draws", pixels[0], pixels[1])));
         }
-        if (self.config.width, self.config.height) != (pixels[0], pixels[1]) || self.presented.is_none() {
+        let alpha = if clear.0[3] < 1.0 { self.see_through.unwrap_or(self.opaque) } else { self.opaque };
+        if (self.config.width, self.config.height) != (pixels[0], pixels[1]) || self.presented.is_none() || self.config.alpha_mode != alpha {
             self.config.width = pixels[0];
             self.config.height = pixels[1];
+            self.config.alpha_mode = alpha;
             self.surface.configure(&self.gpu.device, &self.config);
         }
-        let t0 = std::time::Instant::now(); // TIMING
         let mut tried = false;
         let texture = loop {
             match self.surface.get_current_texture() {
@@ -121,12 +137,10 @@ impl Presenter {
                 other => return Err(Missed::Failed(format!("{other:?}"))),
             }
         };
-        let t1 = t0.elapsed().as_secs_f64() * 1000.0; // TIMING
         let view = texture.texture.create_view(&Default::default());
         let (device, queue) = (renderer.device().clone(), renderer.queue().clone());
         let ui = renderer.renderer(0);
         ui.prepare(&device, &queue, fonts, out, pixels, scale as f32);
-        let t2 = t0.elapsed().as_secs_f64() * 1000.0; // TIMING
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -144,9 +158,7 @@ impl Presenter {
         queue.submit([encoder.finish()]);
         self.sub.set_buffer_scale(scale);
         before_commit(&self.sub);
-        let t3 = t0.elapsed().as_secs_f64() * 1000.0; // TIMING
         texture.present();
-        if std::env::var("FABRIC_GTK_TIMING").is_ok() { eprintln!("TIMING acquire {t1:.2} prepare {:.2} submit {:.2} present {:.2}", t2 - t1, t3 - t2, t0.elapsed().as_secs_f64() * 1000.0 - t3); } // TIMING
         self.presented = Some((pixels, scale));
         Ok(())
     }
@@ -156,6 +168,14 @@ impl Presenter {
 /// callbacks), else Fifo, which every driver has.
 fn present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     if modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::Fifo }
+}
+
+/// The alpha modes for opaque frames, and for see-through ones where there's one (premultiplied,
+/// as frames are drawn).
+fn alpha_modes(modes: &[wgpu::CompositeAlphaMode]) -> (wgpu::CompositeAlphaMode, Option<wgpu::CompositeAlphaMode>) {
+    use wgpu::CompositeAlphaMode as A;
+    let opaque = if modes.contains(&A::Opaque) { A::Opaque } else { modes.first().copied().unwrap_or(A::Auto) };
+    (opaque, modes.contains(&A::PreMultiplied).then_some(A::PreMultiplied))
 }
 
 /// The clear colour premultiplied, as the offscreen renderer clears.
@@ -173,5 +193,13 @@ mod tests {
     fn mailbox_is_chosen_where_the_driver_has_it_and_fifo_otherwise() {
         assert_eq!(present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]), wgpu::PresentMode::Mailbox);
         assert_eq!(present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate]), wgpu::PresentMode::Fifo);
+    }
+
+    #[test]
+    fn see_through_frames_are_shown_premultiplied_where_the_driver_has_it() {
+        use wgpu::CompositeAlphaMode as A;
+        assert_eq!(alpha_modes(&[A::Opaque, A::PreMultiplied]), (A::Opaque, Some(A::PreMultiplied)));
+        assert_eq!(alpha_modes(&[A::Opaque]), (A::Opaque, None));
+        assert_eq!(alpha_modes(&[A::Inherit]), (A::Inherit, None));
     }
 }

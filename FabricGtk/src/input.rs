@@ -976,8 +976,19 @@ mod tests {
         g.button(1, false);
         frame(&mut ctx, &mut g, &mut chosen);
         assert_eq!(chosen, 3);
-        let out = frame(&mut ctx, &mut g, &mut chosen);
-        assert!(!out.popups.iter().any(|p| p.id == popup.id), "picking closes it");
+        frame(&mut ctx, &mut g, &mut chosen);
+        // Picking closes it: it takes the pointer no more, at once, and is drawn only while it
+        // fades out (stepped to its end through the input's time)
+        assert!(!ctx.popup_rects().iter().any(|(id, _)| *id == popup.id), "picking closes it");
+        assert!(!ctx.on_popup(option), "taking no input while it fades");
+        let mut gone = false;
+        for _ in 0..40 {
+            if !frame(&mut ctx, &mut g, &mut chosen).popups.iter().any(|p| p.id == popup.id) {
+                gone = true;
+                break;
+            }
+        }
+        assert!(gone, "drawn no more once faded");
         // Leaving a popup is nowhere, but not once the pointer came back into the widget first
         g.pointer_moved_on_popup(popup.id, 1.0, 1.0);
         g.pointer_left_popup(popup.id);
