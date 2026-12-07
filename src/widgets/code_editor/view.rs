@@ -77,6 +77,33 @@ pub(crate) struct ColIndex {
 
 /// Hover's or signature help's content: in a scroll area `h` tall when it's taller than the
 /// room it was given.
+/// Help a language server wrote (hover, a completion's documentation) as markdown, as the
+/// protocol sends it: drawn with its code blocks and emphasis, never its marks (2026-12-07: a
+/// hover showed "```PowerShell" round its code). Read once by its text, not every frame.
+fn help_markdown(ui: &mut Ui, text: &str) {
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<(String, Arc<Vec<super::super::MarkdownBlock>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let blocks = READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if let Some((_, blocks)) = read.iter().find(|(t, _)| t == text) {
+            return blocks.clone();
+        }
+        let blocks = Arc::new(super::super::markdown_blocks(text, &super::super::MarkdownOptions::default()));
+        if read.len() >= 8 {
+            read.remove(0);
+        }
+        read.push((text.to_string(), blocks.clone()));
+        blocks
+    });
+    ui.markdown_view(&blocks, &super::super::MarkdownStyle::default(), &mut ());
+}
+
+/// Help's text as it takes room: its code fences' lines left out.
+fn help_measured(text: &str) -> String {
+    text.lines().filter(|line| !line.trim_start().starts_with("```") && !line.trim_start().starts_with("~~~")).collect::<Vec<_>>().join("\n")
+}
+
 fn help_content(ui: &mut Ui, h: Option<f32>, f: impl FnOnce(&mut Ui)) {
     match h {
         Some(h) => ui.scroll_area("help", h, f),
@@ -1230,7 +1257,7 @@ impl Ui<'_> {
         node.position = Some((head.line as u32 + 1, count as u32));
         node.read_only = read_only;
         // (What hover or signature help shows, read as its description)
-        node.description = ed.hover().map(|(_, text)| text.to_string()).or_else(|| ed.signature().map(|s| s.label.clone()));
+        node.description = ed.hover().map(|(_, text)| help_measured(text)).or_else(|| ed.signature().map(|s| s.label.clone()));
         // (It scrolls itself to the caret when asked to be seen, in a scroll area or not)
         node.scrolls_into_view = true;
         ed.view.had_focus = focused;
@@ -1400,7 +1427,7 @@ impl Ui<'_> {
                 // (In rows of its own, scrolled within them: never past the room it was given)
                 if !doc.is_empty() {
                     ui.separator();
-                    ui.scroll_area("doc", place.doc_h - ui.theme().item_spacing.y * 2.0, |ui| ui.wrapped_label(&doc));
+                    ui.scroll_area("doc", place.doc_h - ui.theme().item_spacing.y * 2.0, |ui| help_markdown(ui, &doc));
                 }
                 chosen
             });
@@ -1437,10 +1464,10 @@ impl Ui<'_> {
         // (Keeping off signature help as well as the list: it covered it, 2026-12-03)
         if let Some((at, text)) = ed.hover().map(|(a, t)| (a, t.to_string()))
             && let Some(p) = self.seen_point(ed, m, at)
-            && let Some(place) = self.help_place(p, m.row_h, 440.0, &text, false, &[list_frame, sig_frame])
+            && let Some(place) = self.help_place(p, m.row_h, 440.0, &help_measured(&text), false, &[list_frame, sig_frame])
         {
             let (_, frame) = self.popup_ui(id.with("hover"), place.0, |ui| help_content(ui, place.1, |ui| {
-                ui.wrapped_label(&text);
+                help_markdown(ui, &text);
             }));
             ed.assist.hover_rect = Some(frame);
             ed.assist.hover_hidden = false;
@@ -2222,10 +2249,22 @@ mod tests {
         assert_eq!(place.line, 0);
         assert!(h.state_mut().ed.show_hover(id, place, "fn main()"));
         h.step();
-        assert!(h.query(Role::Label, "fn main()").is_some());
+        let shown = |h: &Harness<'_, _>| h.tree().dump().lines().filter(|l| !l.contains("Code \"main.rs\"")).any(|l| l.contains("fn main()"));
+        assert!(shown(&h), "{}", h.tree().dump());
         assert_eq!(h.get(Role::Code, "main.rs").description.as_deref(), Some("fn main()"));
         h.press(Key::End);
-        assert!(h.query(Role::Label, "fn main()").is_none(), "closed by a key");
+        assert!(!shown(&h), "closed by a key");
+        // Markdown, as language servers write it: its code shown, never its fences
+        let again = point_of(&mut h, Pos::new(0, 5));
+        h.hover_at(again);
+        h.steps((delay * 60.0) as usize + 5);
+        let asked: Vec<_> = h.state().events.iter().filter_map(|e| match e { EditorEvent::HoverAsked { id, at } => Some((*id, *at)), _ => None }).collect();
+        let (id, place) = *asked.last().unwrap();
+        assert!(h.state_mut().ed.show_hover(id, place, "```rust\nfn main()\n```\n\nThe **start**."));
+        h.step();
+        let shown = h.tree().dump();
+        assert!(shown.contains("fn main()") && shown.contains("start") && !shown.contains("```") && !shown.contains("**"), "{shown}");
+        h.press(Key::End);
         // Signature help above the line, closed with Escape
         h.state_mut().ed.show_signature("fn open(path: &str)", Some(8..18));
         h.step();
