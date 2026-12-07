@@ -85,6 +85,9 @@ pub(crate) struct PopupShown {
     pub drawn: Vec2,
     /// Whether it takes input: not while it fades out once closed.
     pub input: bool,
+    /// Where it takes input, when only on some parts (`Ui::floating_parts`): in the widget, in
+    /// whole points (x, y, width, height). None: all over.
+    pub hits: Option<Vec<[i32; 4]>>,
 }
 
 /// A popup a frame drew on its own.
@@ -95,6 +98,9 @@ pub(crate) struct PopupDrawn {
     pub rect: Rect,
     /// It's open: closed, it's only drawn while it fades out.
     pub open: bool,
+    /// Where it takes the pointer, when only on some parts (`Context::popup_hits`), in the area's
+    /// points.
+    pub hits: Option<Vec<Rect>>,
 }
 
 /// What's done to one popup's widget (`plan_popups`).
@@ -107,7 +113,8 @@ pub(crate) struct PopupStep {
     /// Its widget is moved to `shown.at`'s place, or sized to its size.
     pub moved: bool,
     pub resized: bool,
-    /// Its widget starts or stops taking input (to `shown.input`).
+    /// Its widget starts or stops taking input (to `shown.input`), or takes it on other parts
+    /// (`shown.hits`).
     pub input_changed: bool,
 }
 
@@ -140,13 +147,24 @@ pub(crate) fn plan_popups(shown: &[PopupShown], drawn: &[PopupDrawn], origin: (i
             d.rect.width().ceil().max(1.0) as i32,
             d.rect.height().ceil().max(1.0) as i32,
         ];
-        let now = PopupShown { id: d.id, at, drawn: min, input: d.open };
+        // (Each part in the widget, grown to whole points so its edges take the pointer)
+        let hits = d.hits.as_ref().map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.width() > 0.0 && p.height() > 0.0)
+                .map(|p| {
+                    let (x, y) = ((p.min.x - d.rect.min.x).floor(), (p.min.y - d.rect.min.y).floor());
+                    [x as i32, y as i32, ((p.max.x - d.rect.min.x).ceil() - x) as i32, ((p.max.y - d.rect.min.y).ceil() - y) as i32]
+                })
+                .collect()
+        });
+        let now = PopupShown { id: d.id, at, drawn: min, input: d.open, hits };
         plan.steps.push(match shown.iter().find(|s| s.id == d.id) {
             Some(s) => {
                 if min != s.drawn {
                     plan.pointer_moved.push((s.id, min - s.drawn));
                 }
-                PopupStep { moved: s.at[..2] != at[..2], resized: s.at[2..] != at[2..], input_changed: s.input != d.open, new: false, shown: now }
+                PopupStep { moved: s.at[..2] != at[..2], resized: s.at[2..] != at[2..], input_changed: s.input != d.open || s.hits != now.hits, new: false, shown: now }
             }
             None => PopupStep { shown: now, new: true, moved: false, resized: false, input_changed: false },
         });
@@ -158,12 +176,17 @@ pub(crate) fn plan_popups(shown: &[PopupShown], drawn: &[PopupDrawn], origin: (i
     plan
 }
 
-/// Whether a press at `(x, y)` in the overlay is on a popup's widget that takes input (one fading
-/// out takes none: the press goes through it to what's under it).
+/// Whether a press at `(x, y)` in the overlay is on a popup's widget where it takes input (one
+/// fading out takes none, and one taking it on some parts only none between them: the press goes
+/// through it to what's under it).
 #[cfg_attr(not(all(target_os = "linux", feature = "gtk")), allow(dead_code))]
 pub(crate) fn press_on_popup(shown: &[PopupShown], x: f64, y: f64) -> bool {
     let (px, py) = (x.floor() as i32, y.floor() as i32);
-    shown.iter().filter(|s| s.input).any(|s| px >= s.at[0] && py >= s.at[1] && px < s.at[0] + s.at[2] && py < s.at[1] + s.at[3])
+    let within = |r: [i32; 4], x: i32, y: i32| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
+    shown.iter().filter(|s| s.input).any(|s| match &s.hits {
+        None => within(s.at, px, py),
+        Some(parts) => parts.iter().any(|p| within(*p, px - s.at[0], py - s.at[1])),
+    })
 }
 
 /// Mailbox where the driver has it (never waits: frames are paced by the compositor's frame
@@ -304,7 +327,31 @@ mod tests {
     }
 
     fn drawn(name: &str, rect: Rect, open: bool) -> PopupDrawn {
-        PopupDrawn { id: Id::new(name), rect, open }
+        PopupDrawn { id: Id::new(name), rect, open, hits: None }
+    }
+
+    /// A popup taking the pointer only on some parts of it (a floating bubble in a page-wide
+    /// area, `Ui::floating_parts`) takes presses only there, in its widget: between them they go
+    /// through to what's under it, and its parts moving changes where it takes them (2026-12-07:
+    /// the Help bubble's widget, as wide as the page, took every click on the page).
+    #[test]
+    fn a_popup_taking_the_pointer_on_some_parts_lets_it_through_elsewhere() {
+        let page = Rect::from_min_size(vec2(300.0, 40.0), vec2(900.0, 600.0));
+        let pill = Rect::from_min_size(vec2(1100.2, 590.0), vec2(80.0, 30.6));
+        let bubble = PopupDrawn { hits: Some(vec![pill]), ..drawn("help", page, true) };
+        let plan = plan_popups(&[], std::slice::from_ref(&bubble), (0, 0));
+        let step = &plan.steps[0];
+        assert_eq!(step.shown.at, [300, 40, 900, 600], "drawn over the whole page");
+        assert_eq!(step.shown.hits, Some(vec![[800, 550, 81, 31]]), "taking input on the pill, in the widget, whole");
+        let shown = vec![step.shown.clone()];
+        assert!(press_on_popup(&shown, 1120.0, 600.0), "on the pill");
+        assert!(!press_on_popup(&shown, 600.0, 300.0), "on the page under its area: goes through");
+        let moved = PopupDrawn { hits: Some(vec![pill.translate(vec2(-500.0, 0.0))]), ..bubble.clone() };
+        let next = plan_popups(&shown, &[moved], (0, 0));
+        assert!(next.steps[0].input_changed && !next.steps[0].moved, "dragged: it takes input where it went");
+        assert!(!plan_popups(&shown, &[bubble], (0, 0)).steps[0].input_changed, "the same parts: nothing changes");
+        let whole = drawn("list", page, true);
+        assert_eq!(plan_popups(&[], &[whole], (0, 0)).steps[0].shown.hits, None, "a popup without parts takes it all over");
     }
 
     /// A popup gets a widget where the frame drew it, in the overlay (the area at `origin` in

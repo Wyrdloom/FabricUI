@@ -807,7 +807,7 @@ version = "0.1.56"
 
 [[package]]
 name = "fabric_gtk"
-version = "0.1.62"
+version = "0.1.63"
 dependencies = [
  "fabric_ui",
  "gtk",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.76"
+version = "0.1.77"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2461,11 +2461,10 @@ dependencies = [
 
 [[package]]
 name = "simd_cesu8"
-version = "1.2.0"
+version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
+checksum = "51d61a816cde498a2e06c57cadc42c3f2f149eadcaf9e18ab388d4190d683873"
 dependencies = [
- "rustc_version",
  "simdutf8",
 ]
 

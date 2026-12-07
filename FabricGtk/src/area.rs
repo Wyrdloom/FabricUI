@@ -79,12 +79,14 @@ struct Shown {
     /// Whether it takes input: not while it fades out once closed, when presses go through it
     /// to what's under it (see `set_takes_input`).
     input: Rc<Cell<bool>>,
+    /// Where it takes input, when only on some parts of it (`PopupShown::hits`).
+    hits: Rc<RefCell<Option<Vec<[i32; 4]>>>>,
 }
 
 impl Shown {
     /// Where it is, as `plan_popups` takes it.
     fn place(&self) -> PopupShown {
-        PopupShown { id: self.id, at: self.at, drawn: self.drawn, input: self.input.get() }
+        PopupShown { id: self.id, at: self.at, drawn: self.drawn, input: self.input.get(), hits: self.hits.borrow().clone() }
     }
 }
 
@@ -96,6 +98,8 @@ struct Drawn {
     image: Option<cairo::ImageSurface>,
     /// It's open: closed, it's only drawn while it fades out, taking no input.
     open: bool,
+    /// Where it takes the pointer, when only on some parts (`Context::popup_hits`).
+    hits: Option<Vec<Rect>>,
 }
 
 /// How long input after the paste shortcut waits for the clipboard's text before going on
@@ -603,7 +607,7 @@ fn popup_window(area: &gtk::DrawingArea, shared: &Shared) -> Option<Rect> {
 }
 
 /// A popup's own widget, painting `image` and handing its pointer input to the area's UI.
-fn popup_widget(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, image: &Rc<RefCell<Option<cairo::ImageSurface>>>, input: &Rc<Cell<bool>>) -> gtk::DrawingArea {
+fn popup_widget(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, image: &Rc<RefCell<Option<cairo::ImageSurface>>>, input: &Rc<Cell<bool>>, hits: &Rc<RefCell<Option<Vec<[i32; 4]>>>>) -> gtk::DrawingArea {
     let widget = gtk::DrawingArea::new();
     widget.set_can_focus(false);
     widget.add_events(
@@ -626,10 +630,18 @@ fn popup_widget(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, image: &Rc
         }
     });
     let weak = || (Rc::downgrade(shared), area.downgrade());
+    // Where it takes input set again each time GTK sizes it, not only when it's made: a popup's
+    // widget made while the window shows is realized before it's sized, and the shape set then
+    // didn't hold, so a bubble over a page-wide area took every click on the page again once it
+    // came back after its panel closed (2026-12-07; it held once the bubble was dragged)
+    widget.connect_size_allocate({
+        let (input, hits) = (input.clone(), hits.clone());
+        move |widget, _| set_takes_input(widget, input.get(), hits.borrow().as_deref())
+    });
     widget.connect_realize({
-        let (shared, area, input) = (weak().0, weak().1, input.clone());
+        let (shared, area, input, hits) = (weak().0, weak().1, input.clone(), hits.clone());
         move |widget| {
-            set_takes_input(widget, input.get());
+            set_takes_input(widget, input.get(), hits.borrow().as_deref());
             if let (Some(shared), Some(area), Some(window)) = (shared.upgrade(), area.upgrade(), widget.window())
                 && let Some(c) = shared.cursor.get()
             {
@@ -695,14 +707,24 @@ fn popup_widget(area: &gtk::DrawingArea, shared: &Rc<Shared>, id: Id, image: &Rc
 
 /// A popup's widget takes the pointer (`true`), or lets it through to what's under it, as a
 /// closed popup fading out does.
-fn set_takes_input(widget: &gtk::DrawingArea, input: bool) {
+fn set_takes_input(widget: &gtk::DrawingArea, input: bool, hits: Option<&[[i32; 4]]>) {
     let Some(window) = widget.window() else { return };
-    if input {
-        let ptr: *mut gdk::ffi::GdkWindow = window.to_glib_none().0;
-        // SAFETY: the widget's own window; no shape is the whole window again
-        unsafe { gdk::ffi::gdk_window_input_shape_combine_region(ptr, std::ptr::null_mut(), 0, 0) };
-    } else {
-        window.input_shape_combine_region(&cairo::Region::create(), 0, 0);
+    match (input, hits) {
+        (true, None) => {
+            let ptr: *mut gdk::ffi::GdkWindow = window.to_glib_none().0;
+            // SAFETY: the widget's own window; no shape is the whole window again
+            unsafe { gdk::ffi::gdk_window_input_shape_combine_region(ptr, std::ptr::null_mut(), 0, 0) };
+        }
+        // Only its parts take input (a floating bubble over a page-wide area), the rest going
+        // through to what's under it
+        (true, Some(parts)) => {
+            let region = cairo::Region::create();
+            for [x, y, w, h] in parts {
+                let _ = region.union_rectangle(&cairo::RectangleInt::new(*x, *y, *w, *h));
+            }
+            window.input_shape_combine_region(&region, 0, 0);
+        }
+        (false, _) => window.input_shape_combine_region(&cairo::Region::create(), 0, 0),
     }
 }
 
@@ -714,7 +736,7 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
     let Some(Popups { overlay, layer, shown, .. }) = popups.as_mut() else { return };
     let Some(origin) = area.translate_coordinates(overlay, 0, 0) else { return };
     let places: Vec<PopupShown> = shown.iter().map(Shown::place).collect();
-    let plan = plan_popups(&places, &drawn.iter().map(|d| PopupDrawn { id: d.id, rect: d.rect, open: d.open }).collect::<Vec<_>>(), origin);
+    let plan = plan_popups(&places, &drawn.iter().map(|d| PopupDrawn { id: d.id, rect: d.rect, open: d.open, hits: d.hits.clone() }).collect::<Vec<_>>(), origin);
     shown.retain(|s| {
         let open = !plan.removed.contains(&s.id);
         if !open {
@@ -727,11 +749,12 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
         let s = if step.new {
             let image = Rc::new(RefCell::new(None));
             let input = Rc::new(Cell::new(step.shown.input));
-            let widget = popup_widget(area, shared, d.id, &image, &input);
+            let hits = Rc::new(RefCell::new(step.shown.hits.clone()));
+            let widget = popup_widget(area, shared, d.id, &image, &input, &hits);
             widget.set_size_request(w, h);
             layer.put(&widget, x, y);
             widget.show();
-            shown.push(Shown { id: d.id, widget, image, at: step.shown.at, drawn: step.shown.drawn, input });
+            shown.push(Shown { id: d.id, widget, image, at: step.shown.at, drawn: step.shown.drawn, input, hits });
             shown.last_mut().expect("just shown")
         } else {
             let Some(s) = shown.iter_mut().find(|s| s.id == d.id) else { continue };
@@ -747,7 +770,8 @@ fn sync_popups(area: &gtk::DrawingArea, shared: &Rc<Shared>, drawn: Vec<Drawn>) 
         };
         if step.input_changed {
             s.input.set(step.shown.input);
-            set_takes_input(&s.widget, step.shown.input);
+            s.hits.replace(step.shown.hits.clone());
+            set_takes_input(&s.widget, step.shown.input, step.shown.hits.as_deref());
         }
         s.image.replace(d.image);
         s.widget.queue_draw();
@@ -2089,7 +2113,8 @@ impl State {
         for p in &mut out.popups {
             let image = self.draw_popup(p, scale);
             let open = self.ctx.popup_rects().iter().any(|(id, _)| *id == p.id);
-            popups.push(Drawn { id: p.id, rect: p.rect, image, open });
+            let hits = self.ctx.popup_hits(p.id).map(<[Rect]>::to_vec);
+            popups.push(Drawn { id: p.id, rect: p.rect, image, open, hits });
         }
         let cursor = (self.cursor != Some(out.cursor)).then_some(out.cursor);
         self.cursor = Some(out.cursor);

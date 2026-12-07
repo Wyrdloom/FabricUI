@@ -499,6 +499,15 @@ impl Context {
         if self.memory.in_frame { &self.memory.popup_rects_prev } else { &self.memory.popup_rects }
     }
 
+    /// Where popup `id`, drawn in the last frame ended, takes the pointer, when only on some parts
+    /// of it (`Ui::floating_parts`, the toasts): None when it takes it all over. A window showing
+    /// popups in surfaces of their own lets the pointer through elsewhere (2026-12-07: FabricGtk's
+    /// widget for the Help bubble's page-wide area took every click on the page).
+    pub fn popup_hits(&self, id: Id) -> Option<&[Rect]> {
+        let hits = if self.memory.in_frame { &self.memory.popup_hits_prev } else { &self.memory.popup_hits };
+        hits.get(&id).map(Vec::as_slice)
+    }
+
     /// Whether `p` is on a popup drawn in the last frame ended where it takes the pointer: a
     /// popup taking it only over some parts of it (`Ui::floating_parts`, the toasts) doesn't
     /// count between them (2026-12-07: a press on a page under the Help bubble's area was taken
