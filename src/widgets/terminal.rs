@@ -1260,29 +1260,6 @@ mod tests {
     }
 
     #[test]
-    fn zz_probe_grey_text_brightness() {
-        for ppp in [1.0f32, 1.25, 1.5, 2.0] {
-            for (name, fg) in [("grey", TermColor::Rgb(0x66, 0x66, 0x66)), ("white", TermColor::Rgb(0xe5, 0xe5, 0xe5))] {
-                let mut g = TerminalGrid::new(30, 1);
-                g.write(0, 0, "FabricGtk/src/area.rs HHHH");
-                for c in &mut g.cells { c.fg = fg; c.bg = TermColor::Rgb(0x10, 0x10, 0x10); }
-                let mut h = harness(g);
-                h.ctx().set_pixels_per_point(ppp);
-                h.set_size(vec2(400.0, 60.0));
-                h.step(); h.step();
-                let px = [(400.0 * ppp) as u32, (60.0 * ppp) as u32];
-                let mut r = crate::SoftwareRenderer::new(px, crate::ImageFormat::Rgba8);
-                let (fonts, out) = h.frame_to_draw();
-                let img = crate::FrameRenderer::render(&mut r, fonts, out, ppp, Color::BLACK).unwrap().to_vec();
-                let mut hist = [0u32; 8];
-                let mut max = 0u8;
-                for p in img.chunks(4) { if p[0] > 0x12 { hist[(p[0] / 32) as usize] += 1; max = max.max(p[0]); } }
-                eprintln!("ppp {ppp} {name}: max {max:#x} hist {hist:?}");
-            }
-        }
-    }
-
-    #[test]
     fn the_grids_text_is_its_access_value() {
         let mut g = TerminalGrid::new(10, 3);
         g.write(0, 0, "$ ls");
