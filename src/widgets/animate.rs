@@ -53,6 +53,14 @@ impl Ui<'_> {
         self.ctx.output.needs_repaint = true;
     }
 
+    /// Asks for a frame `seconds` from this one even when nothing happens
+    /// (`FrameOutput::repaint_after`): something moving at a pace of its own, a few frames a
+    /// second, or changing at a time known ahead (a clock's next minute). The soonest asked for
+    /// this frame is kept; a time that isn't a number, or is below zero, asks for none.
+    pub fn request_repaint_after(&mut self, seconds: f64) {
+        self.ctx.request_repaint_after(seconds);
+    }
+
     /// Runs `f`, drawing what it draws in this UI's layer (in the window, or in the popup it's
     /// in) at `opacity` (0 to 1) of its own, as a web page's `opacity`: content fading in or out.
     /// Its widgets work as at full opacity.
@@ -72,6 +80,23 @@ mod tests {
     use super::*;
     use crate::Harness;
     use crate::geom::{Color, Rect, vec2};
+
+    /// A frame asked for later comes back as `repaint_after`, the soonest of those asked for in
+    /// the frame, and only for that frame; nonsense is ignored.
+    #[test]
+    fn a_frame_asked_for_later_keeps_the_soonest_asked() {
+        let mut h = Harness::new_state(
+            |ui, asks: &mut Vec<f64>| {
+                for s in asks.iter() {
+                    ui.request_repaint_after(*s);
+                }
+            },
+            vec![0.5, 0.1, f64::NAN, -1.0, 2.0],
+        );
+        assert_eq!(h.step().repaint_after, Some(0.1));
+        h.state_mut().clear();
+        assert_eq!(h.step().repaint_after, None, "asked for one frame only");
+    }
 
     #[test]
     fn ease_out_starts_fast_and_settles() {

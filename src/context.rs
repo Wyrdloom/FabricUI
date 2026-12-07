@@ -739,7 +739,7 @@ impl Context {
         // Those left out of a fresh atlas are tried again in a while (a screen that needs more
         // than it holds isn't drawn again every frame)
         if let Some(wait) = self.fonts.retry_wait() {
-            self.output.repaint_after = Some(wait);
+            self.request_repaint_after(wait);
         }
         // A tooltip may be waiting to show (never, with tooltips turned off)
         if self.memory.hovered.is_some() && self.theme.tooltip_delay.is_finite() {
@@ -1015,6 +1015,17 @@ impl Context {
             Some(Ok(v)) => *v,
             _ => T::default(),
         }
+    }
+
+    /// Asks for a frame `seconds` after this one with nothing happening
+    /// (`FrameOutput::repaint_after`), keeping the soonest asked for this frame. Ignored when
+    /// `seconds` isn't a number or is below zero.
+    pub fn request_repaint_after(&mut self, seconds: f64) {
+        if seconds.is_nan() || seconds < 0.0 {
+            return;
+        }
+        let soonest = self.output.repaint_after.filter(|s| !s.is_nan()).map_or(seconds, |s| s.min(seconds));
+        self.output.repaint_after = Some(soonest);
     }
 
     pub fn input(&self) -> &UiInput {
