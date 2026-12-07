@@ -562,6 +562,27 @@ mod tests {
         })
     }
 
+    /// A renderer sharing another's atlas draws with the glyphs applied to that one, those
+    /// applied later too, without being given any itself.
+    #[test]
+    fn a_renderer_sharing_an_atlas_draws_its_glyphs() {
+        let Some(mut image) = renderer([128, 64], ImageFormat::Rgba8) else { return };
+        let (device, queue, size) = (image.device.clone(), image.queue.clone(), image.size);
+        let mut ctx = Context::new();
+        let mut holder = UiRenderer::new(&device, image.format.texture_format());
+        image.renderer(0).share_atlas(&holder);
+        assert!(image.renderer(0).shares_atlas_with(&holder));
+        for text in ["Save", "Save Q"] {
+            let out = button(&mut ctx, text);
+            let updates: Vec<_> = ctx.fonts.atlas_mut().update_since(holder.atlas_held()).into_iter().collect();
+            holder.apply_atlas_updates(&device, &queue, &updates);
+            image.renderer(0).prepare_with_updates(&device, &queue, &[], &out, size, 1.0);
+            let shared = image.paint(1, Color::BLACK).unwrap().to_vec();
+            let Some(fresh) = render_fresh(&mut ctx.fonts, &out, [128, 64]) else { return };
+            assert!(shared == fresh, "{text}: drawn as a renderer given the fonts draws it");
+        }
+    }
+
     #[test]
     fn a_renderer_on_another_thread_made_again_gets_the_whole_atlas() {
         let Some(mut image) = renderer([128, 64], ImageFormat::Rgba8) else { return };

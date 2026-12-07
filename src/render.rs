@@ -42,13 +42,18 @@ impl AtlasKey {
     }
 }
 
+/// A glyph atlas texture, which renderers drawing from the same `Fonts` may share.
+type SharedAtlas = Arc<std::sync::Mutex<Option<AtlasTexture>>>;
+
 /// Renders FabricUI frames. Create one per target format.
 pub struct UiRenderer {
     pipeline: wgpu::RenderPipeline,
     texture_layout: wgpu::BindGroupLayout,
     globals: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
-    atlas: Option<AtlasTexture>,
+    /// Its glyph atlas texture (None: none yet), which other renderers may share (see
+    /// `share_atlas`).
+    atlas: SharedAtlas,
     /// An empty 1 × 1 texture, bound for the atlas's commands while there is no atlas texture:
     /// their solid shapes are still drawn, and their glyphs aren't.
     blank: wgpu::BindGroup,
@@ -184,7 +189,7 @@ impl UiRenderer {
             texture_layout,
             globals,
             uniforms,
-            atlas: None,
+            atlas: Default::default(),
             blank,
             textures: HashMap::new(),
             next_texture: 1,
@@ -307,7 +312,7 @@ impl UiRenderer {
         self.cmds = out.cmds.clone();
         self.screen_px = screen_px;
         self.ppp = ppp;
-        let atlas = self.atlas.as_ref().map(|a| a.of.size).unwrap_or(1) as f32;
+        let atlas = self.atlas_key().map(|k| k.size).unwrap_or(1) as f32;
         let uniforms = Uniforms {
             screen: [screen_px[0] as f32 / ppp, screen_px[1] as f32 / ppp],
             atlas: [atlas, atlas],
@@ -325,24 +330,33 @@ impl UiRenderer {
     /// whole can't make its texture whole, so it is left out and the texture dropped: the
     /// frame's glyphs aren't drawn (its other shapes are) until the atlas comes whole.
     pub fn prepare_with_updates(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, updates: &[crate::text::AtlasUpdate], out: &FrameOutput, screen_px: [u32; 2], ppp: f32) {
+        self.apply_atlas_updates(device, queue, updates);
+        self.prepare_frame(device, queue, out, screen_px, ppp);
+    }
+
+    /// Applies atlas `updates` (as `prepare_with_updates` does) without preparing a frame: for
+    /// renderers sharing this one's atlas (`share_atlas`), once for them all.
+    pub fn apply_atlas_updates(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, updates: &[crate::text::AtlasUpdate]) {
         for u in updates {
             let key = AtlasKey { id: u.atlas, size: u.size, generation: u.generation };
-            match apply_update(self.atlas.as_ref().map(|a| (a.of, a.seen)), u) {
+            match apply_update(self.atlas_key().zip(self.atlas_seen()), u) {
                 Apply::Drop => {
-                    self.atlas = None;
+                    *self.atlas.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     continue;
                 }
                 Apply::Write { create, seen } => {
                     if create {
                         self.create_atlas(device, key);
                     }
-                    let a = self.atlas.as_mut().unwrap();
-                    a.seen = seen;
+                    if let Some(a) = self.atlas.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        a.seen = seen;
+                    }
                 }
             }
             let (w, h) = (u.region[2] - u.region[0], u.region[3] - u.region[1]);
             if w > 0 && h > 0 {
-                let a = self.atlas.as_ref().unwrap();
+                let guard = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(a) = guard.as_ref() else { continue };
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: &a.texture, mip_level: 0, origin: wgpu::Origin3d { x: u.region[0], y: u.region[1], z: 0 }, aspect: wgpu::TextureAspect::All },
                     &u.data,
@@ -351,17 +365,33 @@ impl UiRenderer {
                 );
             }
         }
-        self.prepare_frame(device, queue, out, screen_px, ppp);
+    }
+
+    /// Draws with `with`'s glyph atlas texture from now on, the two sharing one (pages of a
+    /// book drawn from one `Fonts`: each with an atlas of its own, every new glyph was written to
+    /// every page's, 2026-12-06). Updates applied to either reach both; apply each once (see
+    /// `apply_atlas_updates`).
+    pub fn share_atlas(&mut self, with: &UiRenderer) {
+        self.atlas = Arc::clone(&with.atlas);
+    }
+
+    /// Whether this renderer draws with the same atlas texture as `other` (see `share_atlas`).
+    pub fn shares_atlas_with(&self, other: &UiRenderer) -> bool {
+        Arc::ptr_eq(&self.atlas, &other.atlas)
+    }
+
+    fn atlas_seen(&self) -> Option<u64> {
+        self.atlas.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.seen)
     }
 
     /// What this renderer's atlas texture holds (None: none yet), for `Atlas::update_since`.
     pub fn atlas_held(&self) -> Option<crate::text::AtlasHeld> {
-        self.atlas.as_ref().map(|a| crate::text::AtlasHeld { atlas: a.of.id, size: a.of.size, generation: a.of.generation, seen: a.seen })
+        self.atlas.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| crate::text::AtlasHeld { atlas: a.of.id, size: a.of.size, generation: a.of.generation, seen: a.seen })
     }
 
     /// Which atlas the texture holds, if there is one yet.
     fn atlas_key(&self) -> Option<AtlasKey> {
-        self.atlas.as_ref().map(|a| a.of)
+        self.atlas.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.of)
     }
 
     fn create_atlas(&mut self, device: &wgpu::Device, of: AtlasKey) {
@@ -378,17 +408,18 @@ impl UiRenderer {
         });
         let view = texture.create_view(&Default::default());
         let bind_group = self.texture_bind_group(device, &view);
-        self.atlas = Some(AtlasTexture { texture, bind_group, of, seen: 0 });
+        *self.atlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(AtlasTexture { texture, bind_group, of, seen: 0 });
     }
 
     fn upload_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, fonts: &mut Fonts) {
         let atlas = fonts.atlas_mut();
         let key = AtlasKey::of(atlas);
-        let (seen, region) = to_upload(self.atlas.as_ref().map(|a| (a.of, a.seen)), key, atlas);
+        let (seen, region) = to_upload(self.atlas_key().zip(self.atlas_seen()), key, atlas);
         if self.atlas_key() != Some(key) {
             self.create_atlas(device, key);
         }
-        let a = self.atlas.as_mut().unwrap();
+        let mut guard = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(a) = guard.as_mut() else { return };
         a.seen = seen;
         if let Some(r) = region {
             Self::write_region(queue, &a.texture, atlas.pixels(), atlas.size(), r);
@@ -421,9 +452,10 @@ impl UiRenderer {
         pass.set_bind_group(0, &self.globals, &[]);
         pass.set_vertex_buffer(0, self.quads.slice(..));
         let bounds = [self.screen_px[0].min(target_px[0]), self.screen_px[1].min(target_px[1])];
+        let atlas = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
         for c in &self.cmds {
             let Some([x, y, w, h]) = scissor(c.clip, self.ppp, bounds) else { continue };
-            let bg = if c.texture == TextureId::FONT { Some(self.atlas.as_ref().map_or(&self.blank, |a| &a.bind_group)) } else { self.textures.get(&c.texture.0) };
+            let bg = if c.texture == TextureId::FONT { Some(atlas.as_ref().map_or(&self.blank, |a| &a.bind_group)) } else { self.textures.get(&c.texture.0) };
             let Some(bg) = bg else { continue };
             let Some(quads) = drawn(&c.quads, self.quad_count) else { continue };
             pass.set_bind_group(1, bg, &[]);
