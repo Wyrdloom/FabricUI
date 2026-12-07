@@ -177,6 +177,17 @@ impl OffscreenRenderer {
         self.paint(layers.len(), clear)
     }
 
+    /// Like `render`, for a frame laid out elsewhere (a remote frame, `remote::FrameDecoder`): the
+    /// glyph atlas comes as its `updates` (in order) rather than from fonts here.
+    pub fn render_with_updates(&mut self, updates: &[crate::text::AtlasUpdate], output: &FrameOutput, ppp: f32, clear: Color) -> Result<&[u8], OffscreenError> {
+        let size = self.size;
+        let limits = self.device.limits();
+        target_layout(size, limits.max_texture_dimension_2d, limits.max_buffer_size)?;
+        self.renderer(0);
+        self.renderers[0].prepare_with_updates(&self.device, &self.queue, updates, output, size, ppp);
+        self.paint(1, clear)
+    }
+
     /// Draws the first `count` renderers' prepared frames over `clear`, and returns the image.
     fn paint(&mut self, count: usize, clear: Color) -> Result<&[u8], OffscreenError> {
         let size = self.size;
@@ -425,6 +436,25 @@ mod tests {
         let (x0, y0, x1, y1) = draw(std::f32::consts::FRAC_PI_2);
         assert!(y1 - y0 > 2 * (x1 - x0), "turned: taller than wide ({x0},{y0})-({x1},{y1})");
         assert!(x1 <= 61 && y0 >= 9, "turned down and to the left of where it starts ({x0},{y0})-({x1},{y1})");
+    }
+
+    /// A frame sent as remote frame bytes draws as the frame itself does.
+    #[test]
+    fn a_remote_frame_draws_as_it_was_drawn() {
+        let Some(mut image) = renderer([80, 40], ImageFormat::Rgba8) else { return };
+        let mut ctx = Context::new();
+        let out = ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(80.0, 40.0)), |ui| {
+            let g = ui.layout_text("MMM", 16.0, None);
+            ui.paint_galley(vec2(10.0, 10.0), &g, Color::WHITE);
+        });
+        let here = image.render(&mut ctx.fonts, &out, 1.0, Color::BLACK).expect("drawn").to_vec();
+        let bytes = crate::remote::FrameEncoder::new().encode(&out, &mut ctx.fonts, [80.0, 40.0], 1.0).expect("a frame");
+        let mut decoder = crate::remote::FrameDecoder::new();
+        let decoded = decoder.decode(&bytes).expect("read back");
+        let mut elsewhere = renderer([80, 40], ImageFormat::Rgba8).expect("a second renderer");
+        let there = elsewhere.render_with_updates(&decoded.atlas_updates, decoded.output, 1.0, Color::BLACK).expect("drawn");
+        assert_eq!(drawn_bounds(there, 80), drawn_bounds(&here, 80));
+        assert!(drawn_bounds(there, 80).0 < 80, "the text is drawn");
     }
 
     #[test]

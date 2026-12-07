@@ -341,6 +341,103 @@ pub fn web_key(key: &str) -> Option<Key> {
     Some(k)
 }
 
+/// The `KeyboardEvent.key` a browser would send for `key`, the reverse of `web_key`: for a UI drawn
+/// elsewhere (a remote screen) that's sent this UI's keys. Letters are their lower case, as typed
+/// without Shift.
+pub fn to_web_key(key: Key) -> &'static str {
+    use Key::*;
+    match key {
+        Left => "ArrowLeft",
+        Right => "ArrowRight",
+        Up => "ArrowUp",
+        Down => "ArrowDown",
+        Home => "Home",
+        End => "End",
+        PageUp => "PageUp",
+        PageDown => "PageDown",
+        Insert => "Insert",
+        Backspace => "Backspace",
+        Delete => "Delete",
+        Enter => "Enter",
+        Escape => "Escape",
+        Tab => "Tab",
+        Space => " ",
+        ContextMenu => "ContextMenu",
+        A => "a",
+        B => "b",
+        C => "c",
+        D => "d",
+        E => "e",
+        F => "f",
+        G => "g",
+        H => "h",
+        I => "i",
+        J => "j",
+        K => "k",
+        L => "l",
+        M => "m",
+        N => "n",
+        O => "o",
+        P => "p",
+        Q => "q",
+        R => "r",
+        S => "s",
+        T => "t",
+        U => "u",
+        V => "v",
+        W => "w",
+        X => "x",
+        Y => "y",
+        Z => "z",
+        Num0 => "0",
+        Num1 => "1",
+        Num2 => "2",
+        Num3 => "3",
+        Num4 => "4",
+        Num5 => "5",
+        Num6 => "6",
+        Num7 => "7",
+        Num8 => "8",
+        Num9 => "9",
+        F1 => "F1",
+        F2 => "F2",
+        F3 => "F3",
+        F4 => "F4",
+        F5 => "F5",
+        F6 => "F6",
+        F7 => "F7",
+        F8 => "F8",
+        F9 => "F9",
+        F10 => "F10",
+        F11 => "F11",
+        F12 => "F12",
+        F13 => "F13",
+        F14 => "F14",
+        F15 => "F15",
+        F16 => "F16",
+        F17 => "F17",
+        F18 => "F18",
+        F19 => "F19",
+        F20 => "F20",
+        F21 => "F21",
+        F22 => "F22",
+        F23 => "F23",
+        F24 => "F24",
+        Minus => "-",
+        Equals => "=",
+        Plus => "+",
+        Comma => ",",
+        Period => ".",
+        Slash => "/",
+        Backslash => "\\",
+        Semicolon => ";",
+        Quote => "'",
+        Backquote => "`",
+        BracketLeft => "[",
+        BracketRight => "]",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +512,19 @@ mod tests {
         let at = 4 + 1 + 12 + 2 + 4;
         keeps[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
         assert!(FrameDecoder::new().decode(&keeps).is_err());
+    }
+
+    #[test]
+    fn every_key_sent_as_a_browser_names_it_comes_back_as_itself() {
+        let mut keys: Vec<Key> = "abcdefghijklmnopqrstuvwxyz0123456789-=+,./\\;'`[] ".chars().filter_map(Key::from_char).collect();
+        keys.extend((1..=24).filter_map(Key::function));
+        keys.extend([Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Insert, Key::Backspace, Key::Delete, Key::Enter, Key::Escape, Key::Tab, Key::ContextMenu]);
+        assert_eq!(keys.len(), 88, "every key the UI has");
+        for key in keys {
+            assert_eq!(web_key(to_web_key(key)), Some(key), "{key:?} as {:?}", to_web_key(key));
+        }
+        assert_eq!(to_web_key(Key::A), "a");
+        assert_eq!(to_web_key(Key::Down), "ArrowDown");
     }
 
     #[test]
