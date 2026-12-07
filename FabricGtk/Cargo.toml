@@ -1,6 +1,6 @@
 [package]
 name = "fabric_gtk"
-version = "0.1.58"
+version = "0.1.59"
 license.workspace = true
 edition = "2024"
 description = "Fabric UI in a GTK 3 window on Linux: frames drawn with wgpu into a drawing area, and GTK's input (IME too) turned into Fabric UI's."

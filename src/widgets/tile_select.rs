@@ -34,6 +34,9 @@ pub struct TileSelect<'a> {
     pub titles: Option<&'a [&'a str]>,
     /// Shown in the field while nothing is chosen.
     pub placeholder: &'a str,
+    /// In a row, the field's width in characters of its text, the name ending with "…" when longer (fitted to what
+    /// it shows when None). A field on a line of its own fills the line either way.
+    pub width_chars: Option<f32>,
 }
 
 /// An open panel's state: the filter typed, and whether it was just opened (focus goes in and the chosen tile is shown).
@@ -136,7 +139,7 @@ impl Ui<'_> {
             self.allocate(vec2(em * 2.0 + pad * 2.0, theme.row_height.max(em * 2.0 + 4.0)))
         } else {
             let row_height = std::mem::replace(&mut self.ctx.theme.row_height, height);
-            let field = if matches!(self.layout.dir, crate::ui::Direction::Horizontal { .. }) { self.fitted_tile_row(text, names.get(*selected).copied().unwrap_or(look.placeholder), pic) } else { self.labeled_row(text) };
+            let field = if matches!(self.layout.dir, crate::ui::Direction::Horizontal { .. }) { self.fitted_tile_row(text, names.get(*selected).copied().unwrap_or(look.placeholder), pic, look.width_chars) } else { self.labeled_row(text) };
             self.ctx.theme.row_height = row_height;
             field
         };
@@ -407,9 +410,12 @@ impl Ui<'_> {
 
     /// A tile select's label and field in a horizontal row: as wide as its label and the option it shows with its
     /// picture (the field holds only the one chosen, as Web UI's does), never wider than the row; the field's rect.
-    fn fitted_tile_row(&mut self, text: &str, shown: &str, pic: f32) -> Rect {
+    fn fitted_tile_row(&mut self, text: &str, shown: &str, pic: f32, chars: Option<f32>) -> Rect {
         let theme = self.theme().clone();
-        let shown_w = self.layout_text(shown, theme.text_size, None).size.x;
+        let shown_w = match chars {
+            Some(chars) => self.layout_text("0", theme.text_size, None).size.x * chars,
+            None => self.layout_text(shown, theme.text_size, None).size.x,
+        };
         let field_w = shown_w + pic + 6.0 + theme.button_padding.x * 2.0 + 2.0;
         let label = (!text.is_empty()).then(|| self.layout_text(text, theme.text_size, None));
         let label_w = label.as_ref().map_or(0.0, |g| g.size.x + theme.item_spacing.x * 2.0);
@@ -625,5 +631,27 @@ mod tests {
         let wide = h.ctx().fonts.layout("Save Web UI Markdown as a file", crate::text::FontId::DEFAULT, crate::theme::Theme::default().text_size, None).size.x;
         assert!(field.width() < wide, "sized to Export, not the widest option: {field:?}");
         assert!(h.get(Role::Button, "After").rect.min.x >= field.max.x);
+    }
+
+    /// With `width_chars`, a field in a row keeps its width whatever it shows, ending a long name with "…", so what
+    /// follows stays where it was.
+    #[test]
+    fn in_a_row_a_field_given_a_width_in_characters_keeps_it() {
+        let fields = |at: usize| {
+            let mut h = Harness::new(move |ui| {
+                ui.horizontal(|ui| {
+                    let mut at = at;
+                    let look = TileSelect { width_chars: Some(20.0), ..Default::default() };
+                    ui.tile_select_with("Run", &mut at, &["A", "Save Web UI Markdown as a file and more"], look, |_, _, _, _| 0.0);
+                    ui.button("After");
+                });
+            });
+            h.set_size(vec2(1200.0, 300.0)).step();
+            (h.get(Role::ComboBox, "Run").rect, h.get(Role::Button, "After").rect)
+        };
+        let (short, after_short) = fields(0);
+        let (long, after_long) = fields(1);
+        assert!((short.width() - long.width()).abs() < 0.5, "{short:?} and {long:?}");
+        assert!((after_short.min.x - after_long.min.x).abs() < 0.5);
     }
 }

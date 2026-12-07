@@ -290,6 +290,12 @@ impl<'a, S> Harness<'a, S> {
         self
     }
 
+    /// A click with the secondary (right) button at `p`: the context menu of what's there.
+    pub fn right_click_at(&mut self, p: Vec2) -> &mut Self {
+        self.button_frames(p, true);
+        self
+    }
+
     /// The wheel turned by `delta` points over `p` (positive y scrolls content up, as pushing
     /// it on a trackpad).
     pub fn scroll_at(&mut self, p: Vec2, delta: Vec2) -> &mut Self {
@@ -429,6 +435,13 @@ impl<'a, S> Harness<'a, S> {
     pub fn paste(&mut self, text: &str) -> &mut Self {
         let m = self.modifiers;
         self.events(vec![InputEvent::Paste(text.to_string())], m)
+    }
+
+    /// `files` dragged in from another app and let go at `at` (None: the window system didn't
+    /// say where).
+    pub fn drop_files(&mut self, files: &[std::path::PathBuf], at: Option<Vec2>) -> &mut Self {
+        let m = self.modifiers;
+        self.events(vec![InputEvent::Dropped { files: files.to_vec(), at }], m)
     }
 
     /// A screen reader's request to the widget with `role` and `label`.

@@ -799,7 +799,7 @@ impl CodeEditor {
                     self.view.keyed |= used && moves_or_edits(*k, cmd);
                     used
                 }
-                InputEvent::Access(_) | InputEvent::AltTapped => false,
+                InputEvent::Access(_) | InputEvent::AltTapped | InputEvent::Dropped { .. } => false,
             };
             // (What the pointer rested on is described until a key is pressed: any key, also one
             // left to the app, and an answer asked for before it opens nothing, 2026-12-03)

@@ -1024,6 +1024,35 @@ impl<'a> Ui<'a> {
         self.takes_keys() && self.ctx.input.events.contains(&InputEvent::Key(key))
     }
 
+    /// Files dropped onto the window this frame (`InputEvent::Dropped`) and let go over `rect`,
+    /// within what's shown of this UI; taken, so nothing else gets them. Never while this UI
+    /// doesn't take keys (behind an open modal dialog, or disabled).
+    pub fn take_dropped_files(&mut self, rect: Rect) -> Vec<std::path::PathBuf> {
+        let shown = rect.intersect(&self.clip_rect());
+        self.take_dropped(|at| at.is_some_and(|p| shown.contains(p)))
+    }
+
+    /// Files dropped onto the window this frame that nothing took, wherever they were let go
+    /// (or with no place known); taken.
+    pub fn take_dropped_files_anywhere(&mut self) -> Vec<std::path::PathBuf> {
+        self.take_dropped(|_| true)
+    }
+
+    fn take_dropped(&mut self, over: impl Fn(Option<Vec2>) -> bool) -> Vec<std::path::PathBuf> {
+        if !self.takes_keys() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.ctx.input.events.retain_mut(|e| match e {
+            InputEvent::Dropped { files, at } if over(*at) => {
+                out.append(files);
+                false
+            }
+            _ => true,
+        });
+        out
+    }
+
     /// The modifiers held this frame.
     pub fn modifiers(&self) -> Modifiers {
         self.ctx.input.modifiers
@@ -1205,6 +1234,46 @@ mod tests {
                 assert!(f.rect.min.y >= -0.5 && f.rect.max.y <= 300.5, "{} in the window, in a dialog {in_dialog}: {:?}", f.label, f.rect);
             }
         }
+    }
+
+    /// Files dropped go to the area they were let go over (taken once), and the rest to whoever
+    /// takes them anywhere; none reach an area behind an open modal dialog.
+    #[test]
+    fn dropped_files_go_to_the_area_they_were_let_go_over() {
+        use crate::harness::Harness;
+        #[derive(Default)]
+        struct S {
+            top: Vec<std::path::PathBuf>,
+            again: Vec<std::path::PathBuf>,
+            anywhere: Vec<std::path::PathBuf>,
+            modal: bool,
+        }
+        let mut h = Harness::new_state(
+            |ui, s: &mut S| {
+                let top = Rect::from_min_size(vec2(0.0, 0.0), vec2(200.0, 100.0));
+                s.top.extend(ui.take_dropped_files(top));
+                s.again.extend(ui.take_dropped_files(top));
+                if s.modal {
+                    let mut open = true;
+                    ui.dialog(&mut open, "Asking", |ui| {
+                        ui.label("Here");
+                    });
+                }
+                s.anywhere.extend(ui.take_dropped_files_anywhere());
+            },
+            S::default(),
+        );
+        h.set_size(vec2(400.0, 400.0)).step();
+        h.drop_files(&["/a.png".into()], Some(vec2(50.0, 50.0)));
+        h.drop_files(&["/b.webm".into()], Some(vec2(50.0, 300.0)));
+        h.drop_files(&["/c.txt".into()], None);
+        assert_eq!(h.state().top, vec![std::path::PathBuf::from("/a.png")]);
+        assert!(h.state().again.is_empty(), "taken once");
+        assert_eq!(h.state().anywhere, vec![std::path::PathBuf::from("/b.webm"), std::path::PathBuf::from("/c.txt")]);
+        h.state_mut().modal = true;
+        h.step();
+        h.drop_files(&["/d.png".into()], Some(vec2(50.0, 50.0)));
+        assert_eq!(h.state().top.len(), 1, "not behind the dialog");
     }
 
     fn frame(ctx: &mut Context, pointer: Vec2, pressed: bool, released: bool, f: impl FnOnce(&mut Ui)) {

@@ -328,7 +328,9 @@ impl Ui<'_> {
         let (drawn_at, focus_before) = (st.offset, self.focus_drawn_before());
         let clip = self.clip.intersect(&view);
         let (r, used) = {
-            let mut child = self.child_ui(content_rect, Direction::Vertical);
+            // (Its content's ids are from the area's own, not its place among this UI's widgets: something shown
+            // above it never moves them, and with them the focus, a field's caret and what its widgets keep)
+            let mut child = self.child_ui_with_id(content_rect, Direction::Vertical, id.with("content"));
             child.clip = clip;
             child.access_parent = id;
             // (What it and the areas round it can show of its content: anything up and down, as
@@ -403,7 +405,8 @@ impl Ui<'_> {
         let view = Rect::from_min_max(vec2(start.x, f32::NEG_INFINITY), vec2(start.x + view_w, f32::INFINITY));
         let clip = self.clip.intersect(&view);
         let (r, used) = {
-            let mut child = self.child_ui(content, Direction::Vertical);
+            // (Its content's ids are from its own, as a scroll area's are: something shown above never moves them)
+            let mut child = self.child_ui_with_id(content, Direction::Vertical, id.with("content"));
             child.clip = clip;
             let r = f(&mut child);
             (r, child.used_rect())
@@ -472,6 +475,34 @@ impl Ui<'_> {
 #[cfg(test)]
 mod tests {
     use crate::context::Context;
+
+    /// A field in a scroll area keeps its focus while typing makes something show above the area
+    /// (an app's "unsaved changes" warning): the area's content keeps its ids (2026-12-06: they
+    /// moved with the widgets above, so the field lost focus after the first key).
+    #[test]
+    fn a_field_in_a_scroll_area_keeps_focus_when_something_shows_above_the_area() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        for side in [false, true] {
+            let mut h = Harness::new_state(
+                move |ui, text: &mut String| {
+                    if !text.is_empty() {
+                        ui.label("Not saved");
+                    }
+                    if side {
+                        ui.side_scroll_area("grid", 900.0, |ui| ui.text_edit(text, "Field"));
+                    } else {
+                        ui.scroll_area("page", 300.0, |ui| ui.text_edit(text, "Field"));
+                    }
+                },
+                String::new(),
+            );
+            h.step();
+            h.focus(Role::TextInput, "Field");
+            h.type_text("abc");
+            assert_eq!(h.state(), "abc", "sideways: {side}");
+        }
+    }
 
     /// Content wider than the room scrolls sideways with the wheel's sideways turn (or Shift with
     /// the wheel), clipped to the room, and content that fits doesn't move.

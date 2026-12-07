@@ -462,6 +462,15 @@ impl GtkInput {
         self.queue.access(r);
     }
 
+    /// Files dragged in from another app were let go at `(x, y)` in the widget, in points.
+    pub fn files_dropped(&mut self, files: Vec<std::path::PathBuf>, x: f64, y: f64) {
+        self.touched = true;
+        let at = vec2(x as f32, y as f32);
+        self.input.pointer = Some(at);
+        self.input.popup_pointer = None;
+        self.queue.push(InputEvent::Dropped { files, at: Some(at) });
+    }
+
     /// Whether the UI is being used: any input since the last `take`, or a button held.
     pub fn touched(&self) -> bool {
         self.touched || self.input.primary.down || self.input.secondary.down
@@ -873,6 +882,19 @@ mod tests {
         for (name, steps, want) in cases {
             assert_eq!(&play(steps), want, "{name}");
         }
+    }
+
+    /// Files a file manager drops come in a frame of their own, where they were let go, which is
+    /// where the pointer is.
+    #[test]
+    fn files_dropped_come_where_they_were_let_go() {
+        let mut g = GtkInput::new();
+        g.files_dropped(vec!["/home/a.png".into()], 30.0, 40.0);
+        assert!(g.touched());
+        let input = g.take(1.0);
+        let at = Some(fabric_ui::vec2(30.0, 40.0));
+        assert_eq!(input.events, vec![InputEvent::Dropped { files: vec!["/home/a.png".into()], at }]);
+        assert_eq!(input.pointer, at);
     }
 
     #[test]

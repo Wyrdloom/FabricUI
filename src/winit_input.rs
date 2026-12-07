@@ -362,6 +362,9 @@ impl WinitInput {
                 i.pointer = Some(vec2(position.x as f32 * k, position.y as f32 * k) - self.origin);
             }
             WindowEvent::CursorLeft { .. } => i.pointer = None,
+            // A file from another app let go over the window, where the pointer was last seen
+            // (winit doesn't say where): each in a frame of its own
+            WindowEvent::DroppedFile(path) => self.queue.push(InputEvent::Dropped { files: vec![path.clone()], at: i.pointer }),
             WindowEvent::MouseInput { state, button, .. } => {
                 if *state == ElementState::Pressed {
                     self.alt_tap.other_pressed();
@@ -649,6 +652,16 @@ mod tests {
         assert_eq!(w.take(1.0).pointer, Some(crate::geom::vec2(40.0, 20.0)));
         w.on_event(&WindowEvent::CursorLeft { device_id: device() });
         assert_eq!(w.take(1.1).pointer, None);
+    }
+
+    /// A file dropped from another app comes as `Dropped`, where the pointer was last seen.
+    #[test]
+    fn a_file_dropped_on_the_window_is_given_where_the_pointer_was() {
+        let mut w = WinitInput::new(2.0);
+        w.on_event(&WindowEvent::CursorMoved { device_id: device(), position: PhysicalPosition::new(100.0, 40.0) });
+        assert!(w.on_event(&WindowEvent::DroppedFile("/tmp/a.png".into())));
+        let at = Some(crate::geom::vec2(50.0, 20.0));
+        assert_eq!(w.take(1.0).events, vec![InputEvent::Dropped { files: vec!["/tmp/a.png".into()], at }]);
     }
 
     #[test]

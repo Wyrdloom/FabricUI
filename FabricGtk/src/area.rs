@@ -38,6 +38,8 @@ enum Pending {
     /// A press elsewhere in the window while popups are shown over it: at this place in the
     /// area's points (outside it), when it came. It closes them, as a press outside does.
     PressedElsewhere(f64, f64, f64),
+    /// Files from another app let go at this place in the widget (`GtkInput::files_dropped`).
+    Dropped(Vec<std::path::PathBuf>, f64, f64),
 }
 
 /// The widget-name of the layer each area's popups are placed in (`FabricArea::show_popups_over`):
@@ -250,6 +252,7 @@ impl FabricArea {
         connect_keys(&area, &shared);
         connect_input_method(&area, &shared);
         connect_popups(&area, &shared);
+        connect_drops(&area, &shared);
         FabricArea { area, shared }
     }
 
@@ -784,6 +787,7 @@ fn handle_pending(area: &gtk::DrawingArea, shared: &Rc<Shared>, item: Pending) {
             focus_entered(&mut s.ctx, &mut s.input, backward);
         }
         Pending::LetGo => shared.state.borrow_mut().input.grab_broken(),
+        Pending::Dropped(files, x, y) => shared.state.borrow_mut().input.files_dropped(files, x, y),
         Pending::Moved(dx, dy) => shared.state.borrow_mut().input.widget_moved(dx, dy),
         Pending::Popup(id, e, came) => handle_popup(area, shared, id, &e, came),
         Pending::PressedElsewhere(x, y, came) => {
@@ -954,6 +958,22 @@ fn key_pressed(shared: &Rc<Shared>, e: &gdk::EventKey) {
     // Shortcuts never go to it.
     let taken = ime_on && !shortcut && shared.im.filter_keypress(e);
     shared.state.borrow_mut().input.key_filtered(mark, taken, e.keyval().to_unicode());
+}
+
+/// Files dragged in from another app (a file manager's `text/uri-list`) are taken where they're
+/// let go, as `InputEvent::Dropped`; addresses that aren't local files are left out.
+fn connect_drops(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
+    let targets = [gtk::TargetEntry::new("text/uri-list", gtk::TargetFlags::OTHER_APP, 0)];
+    area.drag_dest_set(gtk::DestDefaults::ALL, &targets, gdk::DragAction::COPY);
+    area.connect_drag_data_received({
+        let shared = shared.clone();
+        move |area, _, x, y, data, _, _| {
+            let files: Vec<std::path::PathBuf> = data.uris().iter().filter_map(|uri| glib::filename_from_uri(uri).ok().map(|(path, _)| path)).collect();
+            if !files.is_empty() {
+                input_event(area, &shared, Pending::Dropped(files, f64::from(x), f64::from(y)), Held::Other);
+            }
+        }
+    });
 }
 
 fn connect_pointer(area: &gtk::DrawingArea, shared: &Rc<Shared>) {

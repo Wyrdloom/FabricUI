@@ -166,6 +166,9 @@ struct EditState {
     preedit: Option<(String, Option<(usize, usize)>)>,
     /// A press held in the text, followed as the pointer moves.
     drag: Option<FieldDrag>,
+    /// Text the app asked to type at the caret (`Ui::insert_in_text_field`), typed when the
+    /// field is next drawn.
+    insert: Vec<String>,
 }
 
 /// A press held in a field's text.
@@ -693,7 +696,7 @@ fn apply_events(text: &mut String, st: &mut EditState, events: &[InputEvent], ed
                 // (Copying, and the keys whose work comes as other events, select nothing)
                 out.keyed |= used && !matches!(k, Key::C | Key::V | Key::Space);
             }
-            InputEvent::Access(_) | InputEvent::AltTapped => used = false,
+            InputEvent::Access(_) | InputEvent::AltTapped | InputEvent::Dropped { .. } => used = false,
         }
         if out.changed {
             // The text laid out before is of the text before
@@ -800,6 +803,20 @@ impl Ui<'_> {
         let rect = self.allocate(vec2(f32::INFINITY, h));
         let id = self.next_id();
         self.text_field_at(rect, id, text, hint, multiline)
+    }
+
+    /// Types `text` at the caret of the text field `id` (`Response::id`), over its selection, as
+    /// one edit its undo takes back, when the field is next drawn: the app's own paste, such as
+    /// a picture's link once the picture is saved. A field not drawn before types it at its start.
+    pub fn insert_in_text_field(&mut self, id: crate::context::Id, text: &str) {
+        self.ctx.state::<EditState>(id).insert.push(text.to_string());
+        self.request_repaint();
+    }
+
+    /// The text field `id`'s caret and the other end of its selection (the same when nothing is
+    /// selected), in bytes of its text as last drawn; None for a field not drawn yet.
+    pub fn text_field_caret(&mut self, id: crate::context::Id) -> Option<(usize, usize)> {
+        self.ctx.memory.data.get(&id).and_then(|b| b.downcast_ref::<EditState>()).map(|st| (st.cursor, st.anchor))
     }
 
     /// Forgets what the text field `id` kept from its last edit (its undo history, caret and
@@ -918,6 +935,14 @@ impl Ui<'_> {
             st.anchor = 0;
             st.cursor = text.len();
             st.blink_start = now;
+        }
+        // Text the app asked to type at the caret, each an edit of its own that undo takes back
+        for s in std::mem::take(&mut st.insert) {
+            if r.enabled && !s.is_empty() && type_text(text, &mut st, &s, EditKind::Other, multiline) {
+                text_changed = true;
+                st.goal_x = None;
+                st.drag = None;
+            }
         }
         // (The text a screen reader set is laid out again before a click reads it)
         if text_changed {
@@ -1307,6 +1332,45 @@ mod tests {
 
     fn at(i: usize) -> EditState {
         EditState { cursor: i, anchor: i, ..Default::default() }
+    }
+
+    /// The app types at a field's caret (a picture's link pasted by the app), over its
+    /// selection, as one edit undo takes back; the caret is read where it was left.
+    #[test]
+    fn the_app_types_at_a_fields_caret_as_one_edit_undo_takes_back() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        #[derive(Default)]
+        struct S {
+            text: String,
+            id: Option<crate::context::Id>,
+            insert: Option<String>,
+            caret: Option<(usize, usize)>,
+            changed: bool,
+        }
+        let mut h = Harness::new_state(
+            |ui, s: &mut S| {
+                if let (Some(t), Some(id)) = (s.insert.take(), s.id) {
+                    ui.insert_in_text_field(id, &t);
+                }
+                let r = ui.text_edit_multiline(&mut s.text, "Body", 4);
+                s.changed |= r.changed;
+                s.id = Some(r.id);
+                s.caret = ui.text_field_caret(r.id);
+            },
+            S { text: String::from("one\ntwo"), ..Default::default() },
+        );
+        h.step();
+        h.focus(Role::MultilineTextInput, "Body");
+        h.press(Key::Home);
+        assert_eq!(h.state().caret, Some((4, 4)), "at the start of the second line");
+        h.state_mut().insert = Some(String::from("![a](b.png)\n"));
+        h.steps(2);
+        assert_eq!(h.state().text, "one\n![a](b.png)\ntwo");
+        assert!(h.state().changed, "the field says it changed");
+        assert_eq!(h.state().caret, Some((16, 16)), "after what was typed");
+        h.shortcut(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.state().text, "one\ntwo", "undone in one step");
     }
 
     #[test]

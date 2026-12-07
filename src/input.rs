@@ -336,6 +336,10 @@ pub enum InputEvent {
     /// Input adapters find it with `AltTap`, as the press and release can both come between two
     /// frames.
     AltTapped,
+    /// Files dragged in from another app (a file manager) and let go over the window: their
+    /// paths, and where they were let go in UI points (None when the window system doesn't
+    /// say). Widgets take them with `Ui::take_dropped_files`.
+    Dropped { files: Vec<std::path::PathBuf>, at: Option<Vec2> },
 }
 
 /// Tells when Alt is tapped alone (`InputEvent::AltTapped`), for an input adapter: give it the
@@ -996,7 +1000,7 @@ impl InputQueue {
             }
             InputEvent::Text(t) => return self.text(t, Modifiers::NONE),
             InputEvent::Access(r) => return self.access(r),
-            InputEvent::AltTapped => Kind::Alone,
+            InputEvent::AltTapped | InputEvent::Dropped { .. } => Kind::Alone,
             InputEvent::Paste(_) | InputEvent::Ime(_) => Kind::Other,
         };
         let Some(i) = self.batch_for(kind, Modifiers::NONE, false) else { return };
