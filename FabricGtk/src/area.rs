@@ -1046,7 +1046,7 @@ fn paced_frame(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
 
 /// Just before a frame is committed to the surface: asks for its frame callback, which says when
 /// the compositor is ready for the next.
-fn before_commit(shared: &Rc<Shared>, sub: &Subsurface) {
+fn before_commit(shared: &Rc<Shared>, sub: &Subsurface, waits: bool) {
     if let Some(old) = shared.callback.borrow_mut().take() {
         old.cancel();
     }
@@ -1062,7 +1062,8 @@ fn before_commit(shared: &Rc<Shared>, sub: &Subsurface) {
     }
     // Fifo waits for the compositor itself; with Mailbox no answer comes while the window is
     // hidden, and frames go on slowly then (the app's own work follows them)
-    let waits = shared.presenter.try_borrow().map_or(true, |p| p.as_ref().is_none_or(|p| p.waits()));
+    // (`waits` is read by the caller, which holds the presenter: borrowed here it always failed, and the timer was
+    // never set, so frames stopped while the window was hidden)
     if !waits {
         let weak = Rc::downgrade(shared);
         let id = glib::timeout_add_local_once(std::time::Duration::from_secs(1), move || {
@@ -1221,11 +1222,22 @@ fn restack(toplevel: &gtk::Widget) {
     if areas.is_empty() {
         return;
     }
+    // (The window's surface now: hidden and shown again, GDK made it anew, and one an area kept from before is freed)
+    let Some(top) = toplevel.window() else { return };
+    let Some(current) = Wayland::of(&toplevel.display()).and_then(|wl| wl.surface_of(&top)) else { return };
     let mut order: Vec<Rc<Shared>> = Vec::new();
     walk(toplevel, &mut |w| {
         if let Some(a) = areas.iter().find(|a| a.widget.upgrade().is_some_and(|aw| aw.upcast_ref::<gtk::Widget>() == w)) {
             order.push(a.clone());
         }
+    });
+    // (An area whose surface is under a surface gone, unmapped as its window was hidden, never placed against it)
+    order.retain(|a| match a.presenter.try_borrow().map(|p| p.as_ref().map(|p| p.parent())) {
+        Ok(Some(parent)) if parent != current => {
+            teardown(a);
+            false
+        }
+        _ => true,
     });
     let mut by_parent: HashMap<usize, Vec<(usize, Rc<Shared>)>> = HashMap::new();
     for a in order {
@@ -2058,7 +2070,8 @@ fn present(shared: &Rc<Shared>, out: &FrameOutput, pixels: [u32; 2], scale: i32,
     let presenter = presenter.as_mut()?;
     let s = &mut *s;
     let frame = crate::present::Frame { out, pixels, scale, clear };
-    let missed = presenter.present(&mut s.renderer, &mut s.ctx.fonts, &frame, |sub| before_commit(shared, sub)).err();
+    let waits = presenter.waits();
+    let missed = presenter.present(&mut s.renderer, &mut s.ctx.fonts, &frame, |sub| before_commit(shared, sub, waits)).err();
     if missed.is_none() {
         s.last_error = None;
         shared.last_error.replace(None);

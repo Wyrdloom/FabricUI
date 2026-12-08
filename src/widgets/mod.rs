@@ -146,7 +146,7 @@ pub(crate) fn forget_within(v: &mut dyn std::any::Any, now: u64, after: u64) {
 pub(crate) use menu::end_frame as menu_end_frame;
 pub(crate) use motion::end_frame as motion_end_frame;
 
-pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, CodeTheme, Completion, CompletionRequest, Diagnostic, EditorEvent, FoldRange, Severity, Signature, TokenUnits, code_class};
+pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, EditorView, CodeTheme, Completion, CompletionRequest, Diagnostic, EditorEvent, FoldRange, Severity, Signature, TokenUnits, code_class};
 pub use containers::CollapsingResponse;
 pub use popup::ChoicePopup;
 pub use tile_select::{TilePart, TileSelect};

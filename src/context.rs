@@ -593,6 +593,9 @@ impl Context {
         self.memory.frame += 1;
         self.memory.in_frame = true;
         self.input = self.frame_input(input);
+        // (A chord waiting ends at any other key, before anything asks for keys)
+        let keys: Vec<crate::input::Key> = self.input.events.iter().filter_map(|e| if let crate::input::InputEvent::Key(k) = e { Some(*k) } else { None }).collect();
+        self.keymap.keys_came(self.input.modifiers, &keys);
         // Every number the host gives is made sane here, once, so no widget sees one that isn't
         // a number (a NaN pointer while a scrollbar is held would leave its offset NaN for
         // good): the wheel, the pointer, the pointer on a popup, and the time. (Pixels per point

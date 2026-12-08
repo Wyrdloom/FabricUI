@@ -166,16 +166,16 @@ fn put_bytes(b: &mut Vec<u8>, bytes: &[u8]) {
 /// `image` with no side longer than `most` (0: as it is), scaled down by sampling.
 fn scaled(image: &ImageData, most: u32) -> std::borrow::Cow<'_, ImageData> {
     let longest = image.width.max(image.height);
-    if most == 0 || longest <= most || image.rgba.len() < (image.width * image.height * 4) as usize {
+    if most == 0 || longest <= most || (image.rgba.len() as u64) < image.width as u64 * image.height as u64 * 4 {
         return std::borrow::Cow::Borrowed(image);
     }
     let (w, h) = ((image.width as u64 * most as u64 / longest as u64).max(1) as u32, (image.height as u64 * most as u64 / longest as u64).max(1) as u32);
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
     for y in 0..h {
         let sy = (y as u64 * image.height as u64 / h as u64) as u32;
         for x in 0..w {
             let sx = (x as u64 * image.width as u64 / w as u64) as u32;
-            let at = ((sy * image.width + sx) * 4) as usize;
+            let at = (sy as usize * image.width as usize + sx as usize) * 4;
             rgba.extend_from_slice(&image.rgba[at..at + 4]);
         }
     }
@@ -193,6 +193,9 @@ impl std::fmt::Display for FrameError {
 }
 
 impl std::error::Error for FrameError {}
+
+/// The most the images a decoder keeps may hold together.
+pub const MOST_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Where the UI shows: each frame back from its bytes.
 #[derive(Default)]
@@ -288,18 +291,30 @@ impl FrameDecoder {
             r.at += used;
             atlas_updates.push(update);
         }
+        // Images let go and added: read whole first, and kept only once the frame is (a damaged one changes nothing)
+        let mut freed = Vec::new();
         for _ in 0..r.u32()? {
-            let id = r.u32()?;
-            self.images.remove(&id);
+            freed.push(r.u32()?);
         }
+        let mut added = Vec::new();
         for _ in 0..r.u32()? {
             let (id, width, height) = (r.u32()?, r.u32()?, r.u32()?);
             let rgba = r.bytes()?.to_vec();
             if rgba.len() as u64 != width as u64 * height as u64 * 4 {
                 return Err(FrameError("an image's size isn't its pixels'"));
             }
-            self.images.insert(id, Arc::new(ImageData { width, height, rgba }));
+            added.push((id, Arc::new(ImageData { width, height, rgba })));
         }
+        let mut images = self.images.clone();
+        for id in freed {
+            images.remove(&id);
+        }
+        images.extend(added);
+        // (No more than a screen ever needs: one sending image after image is refused, not kept without end)
+        if images.values().map(|i| i.rgba.len() as u64).sum::<u64>() > MOST_IMAGE_BYTES {
+            return Err(FrameError("its images are more than a screen holds"));
+        }
+        self.images = images;
         self.output = FrameOutput { quads, cmds, images: LoadedImages::new(self.images.clone()), ..FrameOutput::default() };
         let state = FrameState { size, pixels_per_point, wants_keyboard: flags & 1 != 0, ime, cursor, open_url, copied_text };
         Ok(Decoded { output: &self.output, atlas_updates, state })
@@ -494,6 +509,13 @@ mod tests {
         let bytes = enc.encode(&FrameOutput { cursor: CursorIcon::Grab, ..with.clone() }, &mut fonts, [10.0, 10.0], 1.0).unwrap();
         assert!(bytes.len() < 200, "not sent again");
         assert!(dec.decode(&bytes).unwrap().output.images.contains_key(&LOADED_ID));
+        // A damaged frame letting it go changes nothing: it's still there for the next whole one
+        let mut other = FrameEncoder::new();
+        other.max_image_side = 4;
+        other.encode(&with, &mut fonts, [10.0, 10.0], 1.0).unwrap();
+        let freeing = other.encode(&frame(vec![quad(0.0)]), &mut fonts, [10.0, 10.0], 1.0).unwrap();
+        assert!(dec.decode(&freeing[..freeing.len() - 1]).is_err());
+        assert!(dec.decode(&bytes).unwrap().output.images.contains_key(&LOADED_ID), "kept after the damaged frame");
         let bytes = enc.encode(&frame(vec![quad(0.0)]), &mut fonts, [10.0, 10.0], 1.0).unwrap();
         assert!(dec.decode(&bytes).unwrap().output.images.is_empty());
     }

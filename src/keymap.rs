@@ -269,6 +269,11 @@ impl Keymap {
             scoped.sort_by_key(|a| a.scope == "everywhere");
             let found = scoped.into_iter().find(|a| self.bindings(&a.id).iter().any(|b| b.0.len() == 2 && b.0[0] == first && b.0[1].pressed_by(mods, key)));
             if let Some(a) = found {
+                // (An action of everywhere's, asked by a screen of its own: the chord left waiting, so the app's
+                // `Ui::action` still sees it; the screen leaves the key alone)
+                if a.scope == "everywhere" && !scopes.contains(&"everywhere") {
+                    self.pending = Some((first, at));
+                }
                 return Press::Action(a.id.clone());
             }
             // (Any other key ends the chord, and counts as itself)
@@ -284,6 +289,19 @@ impl Keymap {
             return Press::Chord;
         }
         Press::None
+    }
+
+    /// The keys pressed this frame (`mods` held), before anything asks for them: a chord waiting ends at a key that's
+    /// none of its second keys, which then counts as itself (Ctrl+K, then x, then Ctrl+0 still folded everything).
+    pub(crate) fn keys_came(&mut self, mods: Modifiers, keys: &[Key]) {
+        let Some((first, _)) = self.pending else { return };
+        if keys.is_empty() {
+            return;
+        }
+        let second = keys.iter().any(|k| self.actions.iter().any(|a| self.bindings(&a.id).iter().any(|b| b.0.len() == 2 && b.0[0] == first && b.0[1].pressed_by(mods, *k))));
+        if !second {
+            self.pending = None;
+        }
     }
 
     /// Ends a chord begun (focus left, a click): the next key is a key of its own.
@@ -320,6 +338,24 @@ impl Keymap {
 
 #[cfg(test)]
 mod tests {
+
+    /// A chord waiting ends at any key that isn't one of its second keys; one of everywhere's, asked by a screen
+    /// (the code editor) on its second key, is left for the app's `Ui::action`.
+    #[test]
+    fn a_chord_ends_at_another_key_and_everywheres_reaches_the_app() {
+        let mut k = keymap();
+        k.register(Action::new("closeAll", "Close All", "everywhere", &["Ctrl+K Ctrl+W"]));
+        let ctrl = Modifiers::COMMAND;
+        assert_eq!(k.pressed("editor.foldAll", ctrl, Key::K, 0.0), Some(false));
+        k.keys_came(Modifiers::NONE, &[Key::X]);
+        assert_eq!(k.pressed("editor.foldAll", ctrl, Key::Num0, 0.1), None, "x ended it");
+        // Begun in the editor, the app's chord still fires
+        assert_eq!(k.press(&["editor"], ctrl, Key::K, 0.0), Press::Chord);
+        k.keys_came(ctrl, &[Key::W]);
+        assert_eq!(k.press(&["editor"], ctrl, Key::W, 0.1), Press::Action(String::from("closeAll")));
+        assert_eq!(k.pressed("closeAll", ctrl, Key::W, 0.1), Some(true), "still waiting for the app");
+    }
+
     use super::*;
 
     fn keymap() -> Keymap {

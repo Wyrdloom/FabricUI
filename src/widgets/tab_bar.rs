@@ -50,6 +50,12 @@ pub struct TabBarResponse {
     /// A tab's close button was pressed (counted in the order after `moved`, when both are
     /// asked for in one frame).
     pub closed: Option<usize>,
+    /// A tab being dragged, and where the pointer is: off the bar, the app may show where it
+    /// would go (another pane, a split).
+    pub dragging: Option<(usize, Vec2)>,
+    /// A tab dragged off the bar and let go there, and where: the app's to place (no move in
+    /// the bar is asked for).
+    pub dropped: Option<(usize, Vec2)>,
 }
 
 impl TabBarResponse {
@@ -420,14 +426,23 @@ impl Ui<'_> {
         // no pointer, one that left the window or a release made up as the window lost focus,
         // there's nowhere it would go: no marker, and let go there, no move)
         if let (Some(from), true, Some(p)) = (drag.held, drag.dragging, self.pointer()) {
-            let slot = drop_slot(&rects, p);
+            // (Off the bar, the app places it: another pane, a split)
+            let bar = rects.iter().skip(1).fold(rects[0], |a, r| a.union(r)).expand(h * 0.5);
+            let off = !bar.contains(p);
             if held_down {
+                out.dragging = Some((from, p));
+            }
+            if off && released {
+                out.dropped = Some((from, p));
+            }
+            let slot = drop_slot(&rects, p);
+            if held_down && !off {
                 self.set_cursor_icon(CursorIcon::Grabbing);
                 let r = if slot < n { rects[slot] } else { rects[n - 1] };
                 let x = if slot < n { r.min.x - gap * 0.5 } else { r.max.x + gap * 0.5 };
                 self.paint_rect_on_top(Rect::from_min_size(vec2(x - 1.0, r.min.y), vec2(2.0, h)), theme.accent, 0.0);
             }
-            if released {
+            if released && !off {
                 let to = if slot > from { slot - 1 } else { slot };
                 if to != from && from < n {
                     out.moved = Some((from, to.min(n - 1)));
@@ -683,6 +698,32 @@ mod tests {
         h.release_at(vec2(past.max.x - 2.0, past.center().y));
         assert_eq!(h.state().moved, None, "the old drag asks for no move");
         assert_eq!(order(&h), ["a.rs", "b.rs"]);
+    }
+
+    /// A tab dragged off the bar says where it is, and let go there says where it was dropped,
+    /// with no move in the bar: the app places it (a split, another pane).
+    #[test]
+    fn a_tab_dragged_off_the_bar_is_dropped_where_the_app_says() {
+        type Seen = (usize, Option<(usize, Vec2)>, Option<(usize, usize)>);
+        let mut h = Harness::new_state(
+            |ui, s: &mut Seen| {
+                let r = ui.tab_bar("t", &mut s.0, &["One", "Two"], TabBarOptions { reorderable: true, ..Default::default() });
+                if r.dropped.is_some() {
+                    s.1 = r.dropped;
+                }
+                if r.moved.is_some() {
+                    s.2 = r.moved;
+                }
+            },
+            (0, None, None),
+        );
+        h.set_size(vec2(400.0, 300.0)).step();
+        let two = h.get(Role::Tab, "Two").rect.center();
+        h.drag_at(two, vec2(200.0, 250.0), 8).step();
+        let (at, p) = h.state().1.expect("dropped off the bar");
+        assert_eq!(at, 1);
+        assert!((p.y - 250.0).abs() < 1.0, "{p:?}");
+        assert_eq!(h.state().2, None, "no move in the bar");
     }
 
     /// A drag follows its tab when the app adds or moves tabs before it meanwhile, and ends

@@ -335,7 +335,12 @@ impl UiRenderer {
     /// Applies atlas `updates` (as `prepare_with_updates` does) without preparing a frame: for
     /// renderers sharing this one's atlas (`share_atlas`), once for them all.
     pub fn apply_atlas_updates(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, updates: &[crate::text::AtlasUpdate]) {
+        let most = device.limits().max_texture_dimension_2d;
         for u in updates {
+            // (An atlas this GPU can't hold is left out, never asked of it)
+            if u.size == 0 || u.size > most {
+                continue;
+            }
             let key = AtlasKey { id: u.atlas, size: u.size, generation: u.generation };
             match apply_update(self.atlas_key().zip(self.atlas_seen()), u) {
                 Apply::Drop => {

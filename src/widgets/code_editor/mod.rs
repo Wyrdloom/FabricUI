@@ -245,6 +245,8 @@ pub enum EditorEvent {
     /// The pointer rests on the place `at` in the text: what's there may be described
     /// (`CodeEditor::show_hover(id, ...)`). Asked once while it rests there.
     HoverAsked { id: u64, at: Pos },
+    /// A link in hover's or a completion's help was clicked: its address, for the app to open (or not).
+    LinkClicked(String),
 }
 
 /// A code editor's colours: its text and background, the gutter, the caret line, the selection,
@@ -441,6 +443,18 @@ fn own_keys() -> crate::keymap::Keymap {
     keys
 }
 
+/// One view of an editor's text (`CodeEditor::take_view`): its selections, scrolling and what it keeps between
+/// frames, so the same text can be shown in two places, each with its own caret and scroll.
+#[derive(Clone, Debug, Default)]
+pub struct EditorView {
+    sels: Vec<Selection>,
+    primary: usize,
+    view: ViewState,
+    wrapping: Option<wrap::Wrap>,
+    /// The text's step (`History::top`) when the view was taken.
+    at: u64,
+}
+
 pub struct CodeEditor {
     /// The editor's own keymap, used while the app's (`Context::keymap`) has none of its actions; its chord state.
     keys: crate::keymap::Keymap,
@@ -497,6 +511,44 @@ pub struct CodeEditor {
     wrapping: Option<wrap::Wrap>,
     /// Completions, hover and signature help the app gave.
     assist: assist::Assist,
+}
+
+impl CodeEditor {
+    /// This view of the text, for another to be drawn in its place: `put_view` gives it back. The editor keeps
+    /// showing it until then.
+    pub fn take_view(&self) -> EditorView {
+        let mut view = self.view.clone();
+        // (Kept with the text, which edits keep up to date, never with a view)
+        view.widths = None;
+        EditorView { sels: self.sels.clone(), primary: self.primary, view, wrapping: self.wrapping.clone(), at: self.history.top() }
+    }
+
+    /// Shows `view` of the text: its selections (clipped into the text as it is now), scrolling and state. When the
+    /// text changed since the view was taken (in the other place), its drag ends and its wrapped rows are counted
+    /// again.
+    pub fn put_view(&mut self, view: EditorView) {
+        let widths = self.view.widths.take();
+        let changed = view.at != self.history.top();
+        self.view = view.view;
+        self.view.widths = widths;
+        if changed {
+            self.view.edited = true;
+            self.wrapping = None;
+        } else {
+            self.wrapping = view.wrapping;
+        }
+        let snap = |p: Pos| {
+            let p = self.clip(p);
+            Pos::new(p.line, text::cluster_start(&self.lines[p.line], p.ch))
+        };
+        let sels: Vec<Selection> = if view.sels.is_empty() { vec![Selection::default()] } else { view.sels };
+        let clipped: Vec<Selection> = sels.iter().map(|s| Selection { anchor: snap(s.anchor), head: snap(s.head), goal: s.goal, up: s.up }).collect();
+        let p = view.primary.min(clipped.len() - 1);
+        let (merged, p) = text::merge_selections(&clipped, p);
+        // (Set as they were, not as a change: a view put back mid-drag keeps dragging)
+        self.sels = merged;
+        self.primary = p;
+    }
 }
 
 impl Default for CodeEditor {
@@ -1178,5 +1230,30 @@ mod tests {
         let ends = e.fold_ends_of(&next);
         assert_eq!(ends[0], Some(1), "line 0 asked again");
         assert_eq!(ends[1], Some(12_001));
+    }
+
+    /// Two views of one text keep their own carets and scrolling; a view put back after the other changed the text
+    /// has its carets clipped into it and its drag ended, and one put back unchanged keeps dragging.
+    #[test]
+    fn two_views_of_one_text_keep_their_own_carets_and_scrolling() {
+        let mut e = CodeEditor::new("one\ntwo\nthree\nfour");
+        e.set_selections(vec![Selection::caret(Pos::new(3, 4))], None, false);
+        e.view.scroll = crate::geom::vec2(0.0, 40.0);
+        let first = e.take_view();
+        // The other view: its own caret and scroll
+        e.set_selections(vec![Selection::caret(Pos::new(0, 1))], None, false);
+        e.view.scroll = crate::geom::vec2(0.0, 0.0);
+        e.view.drag = None;
+        let second = e.take_view();
+        e.put_view(first.clone());
+        assert_eq!((e.primary_selection().head, e.view.scroll), (Pos::new(3, 4), crate::geom::vec2(0.0, 40.0)));
+        assert!(!e.view.edited, "nothing changed: nothing ended");
+        e.put_view(second);
+        assert_eq!((e.primary_selection().head, e.view.scroll.y), (Pos::new(0, 1), 0.0));
+        // Text cut short in this view: the first's caret is clipped into it when it's put back
+        e.apply_edit(vec![Change::new(Pos::new(1, 0), Pos::new(3, 4), "")], vec![Selection::caret(Pos::new(1, 0))], 0.0);
+        e.put_view(first);
+        assert_eq!(e.primary_selection().head, Pos::new(1, 0));
+        assert!(e.view.edited, "the text changed under it: its drag ends");
     }
 }

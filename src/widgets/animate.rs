@@ -52,6 +52,11 @@ impl Ui<'_> {
         if !st.started || still {
             *st = Animation { started: true, at: target, time: now };
         }
+        // (At rest and now going the other way: it moves on by a frame at most, not by the time since it was last
+        // drawn, which after a while without frames had it arrive at once)
+        if (st.at == 0.0 || st.at == 1.0) && st.at != target {
+            st.time = now - (now - st.time).clamp(0.0, 1.0 / 60.0);
+        }
         // (A clock gone back moves it on by nothing)
         let step = ((now - st.time).max(0.0) / seconds.max(f64::MIN_POSITIVE)).min(1.0);
         st.at = if on { (st.at + step).min(1.0) } else { (st.at - step).max(0.0) };
@@ -155,6 +160,18 @@ mod tests {
         assert!(!h.output().needs_repaint, "and at rest");
         let seen = &h.state().1;
         assert!(seen.windows(2).skip(3).all(|w| w[1] <= w[0]), "closing all the way: {seen:?}");
+    }
+
+    /// Changed after a while with no frames, it still eases from where it rested (it arrived at once).
+    #[test]
+    fn a_change_after_idle_time_still_animates() {
+        let mut h = Harness::new_state(|ui, s: &mut (bool, f32)| s.1 = ui.animate_bool_timed("help", s.0, 0.2, 0.15), (false, 0.0));
+        h.step();
+        h.pass_time(3.0);
+        h.state_mut().0 = true;
+        h.step();
+        let t = h.state().1;
+        assert!(t < 0.5, "starts from closed: {t}");
     }
 
     #[test]

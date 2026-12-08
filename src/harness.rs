@@ -146,6 +146,12 @@ impl<'a, S> Harness<'a, S> {
         UiInput { modifiers: self.modifiers, ..Default::default() }
     }
 
+    /// Lets `seconds` go by with no frame drawn, as an app with nothing to draw waits for input.
+    pub fn pass_time(&mut self, seconds: f64) -> &mut Self {
+        self.time += seconds.max(0.0);
+        self
+    }
+
     /// One frame with nothing happening.
     pub fn step(&mut self) -> &FrameOutput {
         self.run(self.held())

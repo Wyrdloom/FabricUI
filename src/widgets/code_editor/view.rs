@@ -80,7 +80,7 @@ pub(crate) struct ColIndex {
 /// Help a language server wrote (hover, a completion's documentation) as markdown, as the
 /// protocol sends it: drawn with its code blocks and emphasis, never its marks (2026-12-07: a
 /// hover showed "```PowerShell" round its code). Read once by its text, not every frame.
-fn help_markdown(ui: &mut Ui, text: &str) {
+fn help_markdown(ui: &mut Ui, text: &str) -> Option<String> {
     thread_local! {
         static READ: std::cell::RefCell<Vec<(String, Arc<Vec<super::super::MarkdownBlock>>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -96,7 +96,7 @@ fn help_markdown(ui: &mut Ui, text: &str) {
         read.push((text.to_string(), blocks.clone()));
         blocks
     });
-    ui.markdown_view(&blocks, &super::super::MarkdownStyle::default(), &mut ());
+    ui.markdown_view(&blocks, &super::super::MarkdownStyle::default(), &mut ())
 }
 
 /// Help's text as it takes room: its code fences' lines left out.
@@ -1052,6 +1052,11 @@ impl Ui<'_> {
         if !focused || came_back {
             ed.keys.cancel_chord();
         }
+        // (The app's keymap's too, when its chord began here: only as focus leaves, or comes back, not every frame
+        // an editor isn't focused, which would end chords begun anywhere)
+        if (!focused && ed.view.had_focus) || (focused && came_back) {
+            self.ctx.keymap.cancel_chord();
+        }
         if focused && (!ed.view.had_focus || came_back) {
             ed.view.blink_start = now;
         }
@@ -1447,7 +1452,9 @@ impl Ui<'_> {
                 // (In rows of its own, scrolled within them: never past the room it was given)
                 if !doc.is_empty() {
                     ui.separator();
-                    ui.scroll_area("doc", place.doc_h - ui.theme().item_spacing.y * 2.0, |ui| help_markdown(ui, &doc));
+                    if let Some(url) = ui.scroll_area("doc", place.doc_h - ui.theme().item_spacing.y * 2.0, |ui| help_markdown(ui, &doc)) {
+                        ed.events.push(super::EditorEvent::LinkClicked(url));
+                    }
                 }
                 chosen
             });
@@ -1486,9 +1493,14 @@ impl Ui<'_> {
             && let Some(p) = self.seen_point(ed, m, at)
             && let Some(place) = self.help_place(p, m.row_h, 440.0, &help_measured(&text), false, &[list_frame, sig_frame])
         {
+            let mut clicked = None;
             let (_, frame) = self.popup_ui(id.with("hover"), place.0, |ui| help_content(ui, place.1, |ui| {
-                help_markdown(ui, &text);
+                clicked = help_markdown(ui, &text);
             }));
+            // (A link in its help: the app's to open)
+            if let Some(url) = clicked {
+                ed.events.push(super::EditorEvent::LinkClicked(url));
+            }
             ed.assist.hover_rect = Some(frame);
             ed.assist.hover_hidden = false;
         }
@@ -2144,6 +2156,19 @@ mod tests {
                 assert!(!hover.rect.intersect(item).is_positive(), "hover {:?} over an item {item:?}", hover.rect);
             }
         }
+    }
+
+    /// A link in hover's help, clicked, is told to the app to open (it did nothing).
+    #[test]
+    fn a_link_in_hover_is_told_to_the_app() {
+        let mut h = harness("print");
+        h.click(Role::Code, "main.rs");
+        h.steps(2);
+        let id = h.state_mut().ed.request_hover(Pos::new(0, 1));
+        assert!(h.state_mut().ed.show_hover(id, Pos::new(0, 1), "See [the docs](https://example.com/print)."));
+        h.steps(2);
+        h.click(Role::Link, "the docs").step();
+        assert!(h.state().events.contains(&EditorEvent::LinkClicked(String::from("https://example.com/print"))), "{:?}", h.state().events);
     }
 
     /// Hover never covers signature help: on the top row both go below it, and hover goes

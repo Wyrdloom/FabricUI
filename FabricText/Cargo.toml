@@ -1,6 +1,6 @@
 [package]
 name = "fabric_text"
-version = "0.1.61"
+version = "0.1.62"
 # MIT or Apache 2.0 for the code; the bundled Noto Sans is under the SIL Open Font License
 # (fonts/OFL-1.1.txt).
 license = "(MIT OR Apache-2.0) AND OFL-1.1"

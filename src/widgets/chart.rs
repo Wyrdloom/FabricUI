@@ -34,9 +34,11 @@ pub fn chart_number(value: f64) -> String {
             }
             out.push(c);
         }
-        if value < 0.0 { format!("-{out}") } else { out }
+        if value < 0.0 && out != "0" { format!("-{out}") } else { out }
     } else {
-        format!("{value:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+        let text = format!("{value:.2}").trim_end_matches('0').trim_end_matches('.').to_string();
+        // (A tiny negative rounds to nothing: no "-0")
+        if text == "-0" { String::from("0") } else { text }
     }
 }
 
@@ -63,7 +65,8 @@ impl Ui<'_> {
         let label_h = small * 1.4;
         let rect = self.allocate(vec2(width, height + label_h));
         self.access_node(chart, rect, Role::Group, label);
-        let plot = Rect::from_min_max(rect.min + vec2(axis_w, 0.0), vec2(rect.max.x, rect.min.y + height));
+        // (An axis label wider than the chart leaves the plot no width, never less)
+        let plot = Rect::from_min_max(rect.min + vec2(axis_w.min(rect.width()), 0.0), vec2(rect.max.x, rect.min.y + height));
         // The axis: the tallest value at the top, a line along the bottom
         self.paint_galley(vec2(rect.min.x, plot.min.y), &top, weak);
         self.paint_rect(Rect::from_min_max(vec2(plot.min.x, plot.max.y - 1.0), plot.max), line, 0.0);
@@ -71,7 +74,7 @@ impl Ui<'_> {
         if bars.is_empty() {
             return None;
         }
-        let slot = plot.width() / bars.len() as f32;
+        let slot = plot.width().max(0.0) / bars.len() as f32;
         let gap = (slot * 0.2).clamp(1.0, 8.0);
         // Names under the bars, as many as fit without touching
         let widest = bars.iter().map(|b| self.layout_text(&b.label, small, None).size.x).fold(0.0, f32::max);
@@ -137,11 +140,25 @@ mod tests {
     use super::*;
     use crate::Harness;
 
+    /// A chart narrower than its axis's label draws no bar wider than nothing (they had negative widths).
+    #[test]
+    fn a_chart_narrower_than_its_axis_draws_no_negative_bars() {
+        let mut h = crate::Harness::new(|ui| {
+            let bars = [ChartBar::new("a", vec![123456789.0]), ChartBar::new("b", vec![1.0])];
+            let _ = ui.bar_chart("tiny", &["n"], &bars, 40.0);
+        });
+        h.set_size(crate::vec2(20.0, 100.0)).step();
+        let quads = &h.output().quads;
+        assert!(quads.iter().all(|q| q.rect[2] >= q.rect[0]), "a negative width");
+    }
+
     #[test]
     fn numbers_read_as_people_write_them() {
         assert_eq!(chart_number(0.0), "0");
         assert_eq!(chart_number(1234567.0), "1,234,567");
         assert_eq!(chart_number(-1200.0), "-1,200");
+        assert_eq!(chart_number(-1e-12), "0", "no -0");
+        assert_eq!(chart_number(-0.001), "0");
         assert_eq!(chart_number(2.5), "2.5");
     }
 

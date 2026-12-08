@@ -262,7 +262,11 @@ impl AtlasUpdate {
         let (since, seen) = (u64_at(32)?, u64_at(40)?);
         let n = u32_at(48)? as usize;
         let data = bytes.get(52..52usize.checked_add(n)?)?.to_vec();
-        let texels = (region[2].checked_sub(region[0])? as u64) * (region[3].checked_sub(region[1])? as u64) * 4;
+        // (Read from another computer: an atlas no bigger than one grows to, and a region inside it, or none)
+        if size == 0 || size > ATLAS_MAX || region[2] > size || region[3] > size {
+            return None;
+        }
+        let texels = (region[2].checked_sub(region[0])? as u64).checked_mul(region[3].checked_sub(region[1])? as u64)?.checked_mul(4)?;
         if data.len() as u64 != texels {
             return None;
         }
@@ -322,6 +326,19 @@ impl Atlas {
 
 #[cfg(test)]
 mod tests {
+
+    /// An update read from elsewhere is refused when its atlas has no size or one too big, or its region isn't inside
+    /// it (it went to the GPU as it was, which failed), or its size overflows.
+    #[test]
+    fn an_update_read_from_elsewhere_is_inside_its_atlas() {
+        let bytes = |size: u32, region: [u32; 4], data: &[u8]| AtlasUpdate { atlas: 1, size, generation: 0, region, data: data.to_vec(), since: 0, seen: 0 }.to_bytes();
+        assert!(AtlasUpdate::from_bytes(&bytes(512, [0, 0, 1, 1], &[0; 4])).is_some());
+        assert!(AtlasUpdate::from_bytes(&bytes(0, [0, 0, 0, 0], &[])).is_none(), "no size");
+        assert!(AtlasUpdate::from_bytes(&bytes(ATLAS_MAX * 2, [0, 0, 0, 0], &[])).is_none(), "too big");
+        assert!(AtlasUpdate::from_bytes(&bytes(1024, [5000, 5000, 5001, 5001], &[0; 4])).is_none(), "outside it");
+        assert!(AtlasUpdate::from_bytes(&bytes(1024, [0, 0, u32::MAX, u32::MAX], &[])).is_none(), "overflowing");
+    }
+
     use super::*;
 
     #[test]
