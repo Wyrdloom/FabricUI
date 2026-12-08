@@ -210,6 +210,7 @@ impl Draw<'_> {
                 self.text(ui, text, code);
             }
             MarkdownBlock::Quote(inner) => self.quote(ui, inner),
+            MarkdownBlock::Alert { kind, blocks } => self.alert(ui, *kind, blocks),
             MarkdownBlock::Table { header, align, rows } => self.table(ui, header, align, rows),
             MarkdownBlock::Code { language, code } => {
                 self.code_id += 1;
@@ -314,6 +315,28 @@ impl Draw<'_> {
         });
         self.quoted = was;
         ui.paint_rect(Rect::from_min_size(frame.min, vec2(bar_w, frame.height())), bar, 0.0);
+    }
+
+    /// A GitHub alert: as a quote, its bar in the kind's colour over a tint of it, its title
+    /// first (in the text's own colour, which reads on it).
+    fn alert(&mut self, ui: &mut Ui, kind: super::markdown::AlertKind, inner: &[MarkdownBlock]) {
+        let theme = ui.theme().clone();
+        let color = theme.named_color(kind.color_name()).unwrap_or(theme.accent);
+        let pad = theme.text_size * 0.5;
+        let bar_w = (theme.text_size * 0.25).round().max(3.0);
+        let was = std::mem::replace(&mut self.quoted, true);
+        let (_, frame) = ui.frame(color.alpha(0.12), pad, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(bar_w + pad * 0.5);
+                let w = ui.available_width();
+                ui.vertical_sized(w, |ui| {
+                    ui.rich_label(&crate::RichText::new().bold(kind.title()));
+                    self.blocks(ui, inner, self.style.block_gap);
+                });
+            });
+        });
+        self.quoted = was;
+        ui.paint_rect(Rect::from_min_size(frame.min, vec2(bar_w, frame.height())), color, 0.0);
     }
 
     /// A list: each item's marker (a bullet by its depth, a number, or a task's box) in a column
@@ -459,7 +482,7 @@ fn estimate(block: &MarkdownBlock, text_size: f32, width: f32) -> f32 {
         MarkdownBlock::Heading { level, .. } => text_size * (2.2 - *level as f32 * 0.2).max(1.0),
         _ => text_size,
     };
-    lines * size * 1.45 + if matches!(block, MarkdownBlock::Code { .. } | MarkdownBlock::Table { .. } | MarkdownBlock::Quote(_)) { text_size * 2.0 } else { 0.0 }
+    lines * size * 1.45 + if matches!(block, MarkdownBlock::Code { .. } | MarkdownBlock::Table { .. } | MarkdownBlock::Quote(_) | MarkdownBlock::Alert { .. }) { text_size * 2.0 } else { 0.0 }
 }
 
 /// A code block as `markdown_view` draws one: a rounded box on the theme's code background, all
@@ -554,6 +577,23 @@ mod tests {
 
     /// A code block's hook draws it in the app's way, and a link clicked in a list item, a quote
     /// or a table is given back.
+    /// GitHub's alerts: a quote whose first line is `[!WARNING]` (any case) is an alert of that
+    /// kind, its title shown and its marker never; another quote is a quote.
+    #[test]
+    fn a_quote_starting_with_an_alerts_kind_is_that_alert() {
+        let blocks = read("> [!warning]\n> Releases go out on **push**.\n\n> [!NOTE] not alone\n> on its line");
+        let MarkdownBlock::Alert { kind, blocks: inner } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(*kind, crate::widgets::AlertKind::Warning);
+        assert_eq!(inner[0].plain_text(), "Releases go out on push.");
+        assert!(matches!(blocks[1], MarkdownBlock::Quote(_)), "{blocks:?}");
+        let mut h = Harness::new(move |ui| {
+            ui.markdown_view(&blocks, &MarkdownStyle::default(), &mut ());
+        });
+        h.step();
+        let tree = h.tree().dump();
+        assert!(tree.contains("Warning") && tree.contains("Releases go out on") && !tree.contains("[!warning]"), "{tree}");
+    }
+
     #[test]
     fn hooks_draw_code_and_links_are_given_back_from_inside_blocks() {
         struct Mine(usize);

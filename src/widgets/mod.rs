@@ -31,6 +31,7 @@
 
 pub mod animate;
 mod badge;
+mod chart;
 mod tile_select;
 mod basic;
 pub mod code_editor;
@@ -154,7 +155,7 @@ pub use split::{CollapsingSplitResponse, SplitDirection, SplitOptions, SplitPane
 pub use tab_bar::{TabBarOptions, TabBarResponse};
 pub use table::{Column, RowDetail, TableCell, TableResponse, TableSort};
 pub use tree::TreeResponse;
-pub use markdown::{ColumnAlign, LineBreaks, ListItem, MarkdownBlock, MarkdownLinks, MarkdownOptions, markdown, markdown_blocks, markdown_with, markdown_with_options};
+pub use markdown::{AlertKind, ColumnAlign, LineBreaks, ListItem, MarkdownBlock, MarkdownLinks, MarkdownOptions, markdown, markdown_blocks, markdown_with, markdown_with_options};
 pub use markdown_view::{MarkdownHooks, MarkdownStyle};
 pub use rich_text::{RichResponse, RichSpan, RichText};
 pub use terminal::{Cell, CellFlags, CursorShape, GridPoint, TermColor, TerminalCursor, TerminalGrid, TerminalInput, TerminalResponse, TerminalTheme, TerminalViewState, is_wide};
@@ -165,3 +166,4 @@ pub(crate) use icon::{svg_color, tag_end};
 pub use icon_style::{IconColors, IconFlip, IconLayer, IconShape, IconSpec, IconStyle, ShadeMix, mix};
 pub use toast::{Toast, Toasts};
 pub use pagination::{PER_PAGE_SIZES, Pagination};
+pub use chart::{ChartBar, chart_number};

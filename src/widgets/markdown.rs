@@ -202,6 +202,9 @@ pub enum MarkdownBlock {
     Text(RichText),
     /// A quote, read as blocks of its own.
     Quote(Vec<MarkdownBlock>),
+    /// A GitHub alert: a quote whose first line is `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`,
+    /// `[!WARNING]` or `[!CAUTION]`, and the blocks after it.
+    Alert { kind: AlertKind, blocks: Vec<MarkdownBlock> },
     /// A table (GitHub's): its header's cells, each column's alignment, and its rows' cells (as
     /// many as each row has, which may be more or fewer than the header's).
     Table { header: Vec<RichText>, align: Vec<ColumnAlign>, rows: Vec<Vec<RichText>> },
@@ -216,6 +219,54 @@ pub enum MarkdownBlock {
     /// A file's front matter (`MarkdownOptions::front_matter`): its `key: value` lines, each
     /// value without its quotes.
     FrontMatter(Vec<(String, String)>),
+}
+
+/// A GitHub alert's kind, as its `[!KIND]` line names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    /// The kind a quote's first line names (`[!NOTE]`, any case), if it names one.
+    pub fn from_line(line: &str) -> Option<AlertKind> {
+        let name = line.trim().strip_prefix("[!")?.strip_suffix(']')?;
+        Some(match name.to_ascii_uppercase().as_str() {
+            "NOTE" => AlertKind::Note,
+            "TIP" => AlertKind::Tip,
+            "IMPORTANT" => AlertKind::Important,
+            "WARNING" => AlertKind::Warning,
+            "CAUTION" => AlertKind::Caution,
+            _ => return None,
+        })
+    }
+
+    /// Its title, as GitHub shows it.
+    pub fn title(self) -> &'static str {
+        match self {
+            AlertKind::Note => "Note",
+            AlertKind::Tip => "Tip",
+            AlertKind::Important => "Important",
+            AlertKind::Warning => "Warning",
+            AlertKind::Caution => "Caution",
+        }
+    }
+
+    /// The theme's colour it's drawn in (`Theme::named_color`), as GitHub's are blue, green,
+    /// purple, yellow and red.
+    pub fn color_name(self) -> &'static str {
+        match self {
+            AlertKind::Note => "info",
+            AlertKind::Tip => "success",
+            AlertKind::Important => "secondary",
+            AlertKind::Warning => "warning",
+            AlertKind::Caution => "danger",
+        }
+    }
 }
 
 /// A list's item: whether it's a task and done (`- [x]`), and what it holds.
@@ -233,6 +284,7 @@ impl MarkdownBlock {
         match self {
             MarkdownBlock::Heading { text, .. } | MarkdownBlock::Text(text) => text.plain_text(),
             MarkdownBlock::Quote(inner) => all(inner),
+            MarkdownBlock::Alert { kind, blocks } => format!("{}\n{}", kind.title(), all(blocks)),
             MarkdownBlock::Table { header, rows, .. } => std::iter::once(header).chain(rows).map(|row| row.iter().map(RichText::plain_text).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n"),
             MarkdownBlock::Code { code, .. } => code.clone(),
             MarkdownBlock::List { items, .. } => items.iter().map(|item| all(&item.blocks)).collect::<Vec<_>>().join("\n"),
@@ -309,7 +361,7 @@ fn resolve_links(blocks: &mut [MarkdownBlock], links: &MarkdownLinks) {
     for block in blocks {
         match block {
             MarkdownBlock::Heading { text, .. } | MarkdownBlock::Text(text) => resolve(text),
-            MarkdownBlock::Quote(inner) => resolve_links(inner, links),
+            MarkdownBlock::Quote(inner) | MarkdownBlock::Alert { blocks: inner, .. } => resolve_links(inner, links),
             MarkdownBlock::Table { header, rows, .. } => header.iter_mut().chain(rows.iter_mut().flatten()).for_each(resolve),
             MarkdownBlock::List { items, .. } => {
                 for item in items {
@@ -343,6 +395,13 @@ fn flatten(blocks: Vec<MarkdownBlock>, depth: usize) -> RichText {
             }
             MarkdownBlock::Text(text) => {
                 for span in text.spans {
+                    rich = rich.span(span);
+                }
+                started = true;
+            }
+            MarkdownBlock::Alert { kind, blocks } => {
+                rich = rich.bold(kind.title()).newline();
+                for span in flatten(blocks, depth).spans {
                     rich = rich.span(span);
                 }
                 started = true;
@@ -538,6 +597,12 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
             // Read as blocks, its lines kept: a fenced example in it stays code, and what's in
             // that stays text (2026-12-03: its lines were joined and read as one paragraph, so an
             // example's link became one). Only so deep in other quotes
+            // A GitHub alert: its kind alone on the quote's first line
+            if let Some(kind) = quoted.first().and_then(|first| AlertKind::from_line(first)) {
+                let inner = if depth < MOST_QUOTED { read_at(&quoted[1..].join("\n"), depth + 1, breaks) } else { vec![MarkdownBlock::Text(RichText::new().text(quoted[1..].join("\n")))] };
+                out.blocks.push(MarkdownBlock::Alert { kind, blocks: inner });
+                continue;
+            }
             let inner = if depth < MOST_QUOTED { read_at(&quoted.join("\n"), depth + 1, breaks) } else { vec![MarkdownBlock::Text(RichText::new().text(quoted.join("\n")))] };
             out.blocks.push(MarkdownBlock::Quote(inner));
             continue;
