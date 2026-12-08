@@ -791,10 +791,27 @@ impl CodeEditor {
 
     /// Keys, text, pastes and the input method, while focused. Returns the events left for
     /// others, and text copied.
+    #[cfg(test)]
     pub(super) fn take_keys(&mut self, events: Vec<InputEvent>, m: crate::input::Modifiers, now: f64) -> (Vec<InputEvent>, Option<String>) {
+        self.take_keys_in(events, m, now, None)
+    }
+
+    /// `take_keys` going by `keymap` (the app's) for the editor's actions, else by the editor's own.
+    pub(super) fn take_keys_in(&mut self, events: Vec<InputEvent>, m: crate::input::Modifiers, now: f64, keymap: Option<&mut crate::keymap::Keymap>) -> (Vec<InputEvent>, Option<String>) {
+        let mut own = std::mem::take(&mut self.keys);
+        let keys = match keymap {
+            Some(keys) => keys,
+            None => &mut own,
+        };
+        let out = self.take_keys_by(events, m, now, keys);
+        self.keys = own;
+        out
+    }
+
+    fn take_keys_by(&mut self, events: Vec<InputEvent>, m: crate::input::Modifiers, now: f64, keys: &mut crate::keymap::Keymap) -> (Vec<InputEvent>, Option<String>) {
         let mut left = Vec::new();
         let mut copied = None;
-        let (cmd, shift, alt) = (m.command, m.shift, m.alt);
+        let cmd = m.command;
         for e in events {
             let used = match &e {
                 InputEvent::Text(t) => {
@@ -822,7 +839,7 @@ impl CodeEditor {
                 }
                 InputEvent::Key(k) => {
                     self.view.blink_start = now;
-                    let used = self.key(*k, cmd, shift, alt, now, &mut copied);
+                    let used = self.key(*k, m, now, &mut copied, keys);
                     self.view.keyed |= used && moves_or_edits(*k, cmd);
                     used
                 }
@@ -842,7 +859,8 @@ impl CodeEditor {
     }
 
     /// One key press. Returns whether the editor used it.
-    fn key(&mut self, k: Key, cmd: bool, shift: bool, alt: bool, now: f64, copied: &mut Option<String>) -> bool {
+    fn key(&mut self, k: Key, m: crate::input::Modifiers, now: f64, copied: &mut Option<String>, keys: &mut crate::keymap::Keymap) -> bool {
+        let (cmd, shift, alt) = (m.command, m.shift, m.alt);
         // While an input method composes, Escape cancels what it composes, and Enter, Backspace
         // and Delete are its own (they never reach the text under what's being composed)
         if self.view.preedit.is_some() {
@@ -859,50 +877,50 @@ impl CodeEditor {
         if let Some(used) = self.assist_key(k, cmd, shift, alt, now) {
             return used;
         }
-        // Ctrl+K starts a chord: Ctrl+K Ctrl+0 folds everything, Ctrl+K Ctrl+J opens it
-        if std::mem::take(&mut self.view.chord) {
-            match k {
-                Key::Num0 if cmd => {
-                    self.fold_all();
-                    return true;
+        // The editor's actions, by the keymap (chords too: Ctrl+K Ctrl+0 folds everything)
+        match keys.press(&["editor"], m, k, now) {
+            crate::keymap::Press::Chord => return true,
+            crate::keymap::Press::Action(id) => {
+                match id.as_str() {
+                    // (A read-only editor takes no completions)
+                    "editor.complete" if !self.read_only => {
+                        let r = self.request_completions();
+                        self.events.push(super::EditorEvent::CompletionAsked { id: r.id, at: r.at });
+                    }
+                    "editor.save" => self.events.push(super::EditorEvent::Save),
+                    "editor.selectAll" => self.select_all(),
+                    "editor.undo" => {
+                        self.undo();
+                    }
+                    "editor.redo" => {
+                        self.redo();
+                    }
+                    "editor.addNextMatch" => {
+                        self.add_next_match();
+                    }
+                    "editor.selectAllMatches" => {
+                        self.select_all_matches();
+                    }
+                    "editor.fold" => self.fold_at_carets(),
+                    "editor.unfold" => self.unfold_at_carets(),
+                    "editor.foldAll" => self.fold_all(),
+                    "editor.unfoldAll" => self.unfold_all(),
+                    "editor.tabMovesFocus" => self.tab_moves_focus = !self.tab_moves_focus,
+                    "editor.cursorAbove" => self.add_cursor_vertically(true),
+                    "editor.cursorBelow" => self.add_cursor_vertically(false),
+                    // (Another screen's, or one this editor can't do now: left to the app)
+                    _ => return false,
                 }
-                Key::J if cmd => {
-                    self.unfold_all();
-                    return true;
-                }
-                _ => {}
+                return true;
             }
+            crate::keymap::Press::None => {}
         }
         let page = self.view.page_rows.max(1) as isize;
         match k {
-            Key::K if cmd && !shift => self.view.chord = true,
-            // (A read-only editor takes no completions)
-            Key::Space if cmd && !shift && !self.read_only => {
-                let r = self.request_completions();
-                self.events.push(super::EditorEvent::CompletionAsked { id: r.id, at: r.at });
-            }
-            Key::S if cmd && !shift => self.events.push(super::EditorEvent::Save),
-            Key::A if cmd && !shift => self.select_all(),
-            Key::Z if cmd && !shift => {
-                self.undo();
-            }
-            Key::Z | Key::Y if cmd => {
-                self.redo();
-            }
-            Key::D if cmd && !shift => {
-                self.add_next_match();
-            }
-            Key::L if cmd && shift => {
-                self.select_all_matches();
-            }
-            Key::BracketLeft if cmd && shift => self.fold_at_carets(),
-            Key::BracketRight if cmd && shift => self.unfold_at_carets(),
-            Key::M if cmd && !shift => self.tab_moves_focus = !self.tab_moves_focus,
             Key::C if cmd => *copied = Some(self.copy()),
             Key::X if cmd => *copied = Some(self.cut(now)),
             // Pasting comes as `InputEvent::Paste`, from the app's clipboard
             Key::V if cmd => {}
-            Key::Up | Key::Down if (cmd && alt) || (alt && shift) => self.add_cursor_vertically(k == Key::Up),
             // Alt+Left and Alt+Right go back and forward between places: the app's to do
             Key::Left | Key::Right if alt && !cmd && !shift => return false,
             Key::Left | Key::Right => self.move_carets(k == Key::Right, if cmd { Unit::Word } else { Unit::Char }, shift),
@@ -1032,7 +1050,7 @@ impl Ui<'_> {
         // A chord begun (Ctrl+K) ends with focus leaving: the next key, after it's back, is a key
         // of its own (2026-12-03: Ctrl+0 then folded everything)
         if !focused || came_back {
-            ed.view.chord = false;
+            ed.keys.cancel_chord();
         }
         if focused && (!ed.view.had_focus || came_back) {
             ed.view.blink_start = now;
@@ -1125,7 +1143,9 @@ impl Ui<'_> {
             // (or a key that would have, Ctrl+A with everything selected)
             let before = ed.view.drag.is_some().then(|| (ed.sels.clone(), ed.primary));
             ed.view.keyed = false;
-            let (left, copied) = ed.take_keys(events, mods, now);
+            // (The app's keymap when it has the editor's actions, so changed bindings count here too)
+            let app_keys = self.ctx.keymap.actions().iter().any(|a| a.id.starts_with("editor."));
+            let (left, copied) = ed.take_keys_in(events, mods, now, if app_keys { Some(&mut self.ctx.keymap) } else { None });
             if before.is_some_and(|b| ed.view.edited || ed.view.keyed || b != (ed.sels.clone(), ed.primary)) {
                 ed.view.drag = None;
             }
@@ -1511,7 +1531,8 @@ impl Ui<'_> {
     fn press(&mut self, ed: &mut CodeEditor, m: &Metrics, p: Vec2, now: f64, mods: crate::input::Modifiers) {
         ed.view.blink_start = now;
         // (A press ends a chord begun, as any key does)
-        ed.view.chord = false;
+        ed.keys.cancel_chord();
+        self.ctx.keymap.cancel_chord();
         // A drag that ended unseen (let go over a modal dialog, or while not drawn) is over
         ed.view.drag = None;
         let rows = ed.row_count();

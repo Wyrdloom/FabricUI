@@ -351,6 +351,8 @@ impl Memory {
 pub struct Context {
     pub theme: Theme,
     pub fonts: Fonts,
+    /// The app's key bindings, which `Ui::action` and the code editor go by.
+    pub keymap: crate::keymap::Keymap,
     pub(crate) input: UiInput,
     pub(crate) memory: Memory,
     pub(crate) painter: Painter,
@@ -405,6 +407,7 @@ impl Context {
     pub fn new() -> Context {
         Context {
             theme: Theme::default(),
+            keymap: crate::keymap::Keymap::default(),
             // (Never the system's fonts in this crate's unit tests, which need nothing installed)
             #[cfg(not(test))]
             fonts: Fonts::new(),

@@ -1018,6 +1018,31 @@ impl<'a> Ui<'a> {
         self.takes_keys() && self.ctx.consume_shortcut(modifiers, key)
     }
 
+    /// Whether action `id` of the context's keymap (`Context::keymap`) was pressed this frame: its key, or a chord's
+    /// second key while its first waits; the press is taken. A chord's first key is taken too, starting the chord.
+    /// Never while this UI doesn't take keys.
+    pub fn action(&mut self, id: &str) -> bool {
+        if !self.takes_keys() {
+            return false;
+        }
+        let mods = self.ctx.input.modifiers;
+        let now = self.ctx.input.time;
+        let mut i = 0;
+        while i < self.ctx.input.events.len() {
+            if let InputEvent::Key(key) = self.ctx.input.events[i]
+                && let Some(done) = self.ctx.keymap.pressed(id, mods, key, now)
+            {
+                self.ctx.input.events.remove(i);
+                if done {
+                    return true;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// Whether `key` was pressed this frame (whatever modifiers are held), without taking it;
     /// never while this UI doesn't take keys.
     pub fn key_pressed(&self, key: Key) -> bool {

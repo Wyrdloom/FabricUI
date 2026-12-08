@@ -399,8 +399,6 @@ pub(crate) struct ViewState {
     /// The last press: when, where the pointer was, how many in a row (a double or triple
     /// click), and its number (`Memory::presses`: only the press right after it counts on).
     pub clicks: (f64, Vec2, u32, u64),
-    /// Ctrl+K was pressed: the next key finishes the chord.
-    pub chord: bool,
     /// Rows a page holds, as last drawn.
     pub page_rows: usize,
     /// The tab width, and how many lines take each number of columns with it (their bytes, each
@@ -412,7 +410,40 @@ pub(crate) struct ViewState {
 }
 
 /// A code editor's document and view (see the module's documentation), owned by the app.
+/// The code editor's actions, with their default bindings, for an app's keymap (`Context::keymap`): an app that
+/// registers them there can change them; until then each editor goes by these.
+pub fn actions() -> Vec<crate::keymap::Action> {
+    use crate::keymap::Action;
+    vec![
+        Action::new("editor.complete", "Suggest", "editor", &["Ctrl+Space"]),
+        Action::new("editor.save", "Save File", "editor", &["Ctrl+S"]),
+        Action::new("editor.selectAll", "Select All", "editor", &["Ctrl+A"]),
+        Action::new("editor.undo", "Undo", "editor", &["Ctrl+Z"]),
+        Action::new("editor.redo", "Redo", "editor", &["Ctrl+Y", "Ctrl+Shift+Z", "Ctrl+Shift+Y"]),
+        Action::new("editor.addNextMatch", "Add Next Match", "editor", &["Ctrl+D"]),
+        Action::new("editor.selectAllMatches", "Select All Matches", "editor", &["Ctrl+Shift+L"]),
+        Action::new("editor.fold", "Fold", "editor", &["Ctrl+Shift+["]),
+        Action::new("editor.unfold", "Unfold", "editor", &["Ctrl+Shift+]"]),
+        Action::new("editor.foldAll", "Fold All", "editor", &["Ctrl+K Ctrl+0"]),
+        Action::new("editor.unfoldAll", "Unfold All", "editor", &["Ctrl+K Ctrl+J"]),
+        Action::new("editor.tabMovesFocus", "Tab Moves Focus", "editor", &["Ctrl+M"]),
+        Action::new("editor.cursorAbove", "Add Cursor Above", "editor", &["Ctrl+Alt+Up", "Alt+Shift+Up"]),
+        Action::new("editor.cursorBelow", "Add Cursor Below", "editor", &["Ctrl+Alt+Down", "Alt+Shift+Down"]),
+    ]
+}
+
+/// A keymap of only the editor's actions, at their defaults.
+fn own_keys() -> crate::keymap::Keymap {
+    let mut keys = crate::keymap::Keymap::default();
+    for action in actions() {
+        keys.register(action);
+    }
+    keys
+}
+
 pub struct CodeEditor {
+    /// The editor's own keymap, used while the app's (`Context::keymap`) has none of its actions; its chord state.
+    keys: crate::keymap::Keymap,
     lines: Vec<String>,
     sels: Vec<Selection>,
     primary: usize,
@@ -478,6 +509,7 @@ impl CodeEditor {
     /// An editor showing `text` (`\r\n` and `\r` read as `\n`), as saved.
     pub fn new(text: &str) -> CodeEditor {
         let mut e = CodeEditor {
+            keys: own_keys(),
             lines: vec![String::new()],
             sels: vec![Selection::default()],
             primary: 0,

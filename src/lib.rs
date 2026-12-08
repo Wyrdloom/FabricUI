@@ -36,6 +36,7 @@ mod geom;
 pub mod harness;
 pub mod images;
 mod input;
+pub mod keymap;
 mod look;
 pub mod offscreen;
 mod paint;
@@ -60,6 +61,7 @@ pub use context::{Context, CursorIcon, FrameOutput, Id, ImageData, ImeOutput, Lo
 pub use harness::Harness;
 pub use geom::{Color, Rect, Vec2, hsv_to_rgb, rgb_to_hsv, vec2};
 pub use input::{AltTap, ButtonState, Ime, ImeChange, ImeFocus, ImeGuard, InputEvent, InputQueue, Key, MAX_ACCESS_REQUESTS, MAX_HELD_FRAMES, MAX_HELD_KEYS, Modifiers, PasteId, UiInput, is_paste_shortcut};
+pub use keymap::{Action, Binding, KeyChord, Keymap, Press};
 pub use offscreen::{FrameRenderer, ImageFormat, OffscreenError, OffscreenRenderer};
 pub use software::SoftwareRenderer;
 pub use paint::{DrawCmd, LayerId, Painter, PopupOutput, Quad, SpanColors, TextureId};

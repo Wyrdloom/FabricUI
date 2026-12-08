@@ -1,0 +1,22 @@
+{
+  "formats": [
+    {
+      "id": "my-app",
+      "name": "My app (ColdFusion, with its forms)",
+      "extends": "coldfusion",
+      "kind": null,
+      "columns": [],
+      "pattern": "",
+      "entryStart": "",
+      "skip": "",
+      "time": [],
+      "timeFormat": "",
+      "derived": [
+        {
+          "from": "message",
+          "pattern": "/forms/(?P<form>\\w+)\\.cfm"
+        }
+      ]
+    }
+  ]
+}
