@@ -96,12 +96,15 @@ pub struct SplitOptions<'a> {
     pub min_second: f32,
     /// The split's height; `f32::INFINITY` is down to the bottom of the UI it's in.
     pub height: f32,
+    /// The pane a collapsing split shows while only one fits, until the user (or the app) shows the
+    /// other: the second by default, as Web UI's split panes show their end pane.
+    pub alone_first: SplitPane,
 }
 
 impl<'a> SplitOptions<'a> {
     /// Panes side by side, the first `initial` points wide.
     pub fn horizontal(label: &'a str, initial: f32) -> SplitOptions<'a> {
-        SplitOptions { direction: SplitDirection::Horizontal, label, initial, min_first: 40.0, min_second: 40.0, height: f32::INFINITY }
+        SplitOptions { direction: SplitDirection::Horizontal, label, initial, min_first: 40.0, min_second: 40.0, height: f32::INFINITY, alone_first: SplitPane::Second }
     }
 
     /// Panes one above the other, the first `initial` points tall.
@@ -119,6 +122,13 @@ impl<'a> SplitOptions<'a> {
     /// The split `height` points tall.
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
+        self
+    }
+
+    /// A collapsing split shows `pane` while only one fits, until another is chosen (an editor's
+    /// text before its preview, say).
+    pub fn alone_first(mut self, pane: SplitPane) -> Self {
+        self.alone_first = pane;
         self
     }
 }
@@ -262,14 +272,15 @@ pub enum SplitPane {
 /// Which pane a collapsing split shows while only one fits, kept by id as the user left it.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct ShownPane {
-    pub pane: SplitPane,
+    /// None: the one the split's options show first.
+    pub pane: Option<SplitPane>,
     /// Focus goes to the strip when it's next drawn (it was pressed from the keyboard).
     pub focus_strip: bool,
 }
 
 impl ShownPane {
     pub(crate) fn at_rest(&self) -> bool {
-        self.pane == SplitPane::default()
+        self.pane.is_none()
     }
 }
 
@@ -289,7 +300,7 @@ impl Ui<'_> {
     /// shown has a strip along its side next to where the other would be, named for the other
     /// pane (`labels`: the first's name, then the second's) and written along it, which shows
     /// that one instead. The pane shown is kept under `id_source` as the user left it; the
-    /// second shows first.
+    /// second shows first, unless `options.alone_first` says the first.
     pub fn split_collapsing<A, B>(&mut self, id_source: impl Hash, options: SplitOptions, labels: (&str, &str), single: bool, first: impl FnOnce(&mut Ui) -> A, second: impl FnOnce(&mut Ui) -> B) -> CollapsingSplitResponse<A, B> {
         let id = self.make_id(("split", &id_source));
         let horizontal = options.direction == SplitDirection::Horizontal;
@@ -303,7 +314,7 @@ impl Ui<'_> {
             return CollapsingSplitResponse { first: Some(r.first), second: Some(r.second), alone: None, changed: r.changed };
         }
         let shown_id = id.with("shown");
-        let mut shown = self.ctx.state::<ShownPane>(shown_id).pane;
+        let mut shown = self.ctx.state::<ShownPane>(shown_id).pane.unwrap_or(options.alone_first);
         let theme = self.theme().clone();
         let start = self.cursor();
         let whole = Rect::from_min_size(start, vec2(w, h));
@@ -362,7 +373,7 @@ impl Ui<'_> {
             shown = other;
             changed = true;
             // Focus goes to the strip that brings this pane back, as Web UI's does
-            *self.ctx.state::<ShownPane>(shown_id) = ShownPane { pane: shown, focus_strip: r.has_focus };
+            *self.ctx.state::<ShownPane>(shown_id) = ShownPane { pane: Some(shown), focus_strip: r.has_focus };
         }
         let (mut a, mut b) = (None, None);
         // (The pane as it is now, switched this frame or not)
@@ -384,7 +395,7 @@ impl Ui<'_> {
     /// Shows `pane` of the collapsing split under `id_source` while only one of its panes fits.
     pub fn show_split_pane(&mut self, id_source: impl Hash, pane: SplitPane) {
         let id = self.make_id(("split", id_source)).with("shown");
-        self.ctx.state::<ShownPane>(id).pane = pane;
+        self.ctx.state::<ShownPane>(id).pane = Some(pane);
     }
 
     /// A chevron `size` across centred on `c`, pointing right (0), down (1), left (2) or up (3).
@@ -793,6 +804,26 @@ mod tests {
         h.steps(2);
         assert_eq!(h.state().1, Some(SplitPane::First));
         assert!(h.query(Role::Label, "A").is_some() && h.query(Role::Button, "Bottom").is_some());
+    }
+
+    /// A split told to show its first pane alone shows it while only one fits, until the other
+    /// is chosen; that choice is kept.
+    #[test]
+    fn a_split_can_show_its_first_pane_while_only_one_fits() {
+        let mut h = Harness::new_state(
+            |ui, alone: &mut Option<SplitPane>| {
+                let opts = SplitOptions::horizontal("Text and preview", 200.0).min(300.0, 300.0).height(200.0).alone_first(SplitPane::First);
+                *alone = ui.split_collapsing("editor", opts, ("Text", "Preview"), false, |ui| ui.label("Typed"), |ui| ui.label("Drawn")).alone;
+            },
+            None,
+        );
+        h.set_size(vec2(400.0, 300.0)).step();
+        assert_eq!(*h.state(), Some(SplitPane::First));
+        assert!(h.query(Role::Label, "Typed").is_some() && h.query(Role::Label, "Drawn").is_none());
+        h.click(Role::Button, "Preview").step();
+        assert_eq!(*h.state(), Some(SplitPane::Second));
+        h.steps(2);
+        assert_eq!(*h.state(), Some(SplitPane::Second), "the choice kept");
     }
 
     /// Least sizes below nothing are none: Home and End keep both panes at least none
