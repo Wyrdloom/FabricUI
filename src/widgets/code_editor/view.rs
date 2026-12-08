@@ -2075,7 +2075,7 @@ mod tests {
         assert!(h.state_mut().show_hover(id, Pos::new(0, 1), "about pri"));
         h.step();
         assert!(h.query(Role::Paragraph, "fn print(a: u8)").is_none(), "no signature help");
-        assert!(h.query(Role::Label, "about pri").is_none(), "no hover");
+        assert!(h.query(Role::Paragraph, "about pri").is_none(), "no hover");
         h.press(Key::Enter);
         assert_eq!(h.state().text(), "pri\n", "Enter is the editor's");
     }
@@ -2118,7 +2118,7 @@ mod tests {
         h.step();
         let items: Vec<Rect> = h.all(Role::ToggleButton).iter().map(|n| n.rect).collect();
         assert_eq!(items.len(), 2, "the list is shown");
-        if let Some(hover) = h.query(Role::Label, "about pri") {
+        if let Some(hover) = h.query(Role::Paragraph, "about pri") {
             for item in &items {
                 assert!(!hover.rect.intersect(item).is_positive(), "hover {:?} over an item {item:?}", hover.rect);
             }
@@ -2138,7 +2138,7 @@ mod tests {
         assert!(h.state_mut().ed.show_hover(id, Pos::new(0, 3), "about pri"));
         h.step();
         let sig = h.query(Role::Paragraph, "fn f(a: u8)").expect("signature help shown").rect;
-        if let Some(hover) = h.query(Role::Label, "about pri") {
+        if let Some(hover) = h.query(Role::Paragraph, "about pri") {
             assert!(!hover.rect.intersect(&sig).is_positive(), "hover {:?} over signature help {sig:?}", hover.rect);
         }
     }
@@ -2228,7 +2228,8 @@ mod tests {
         let id = h.state_mut().ed.request_hover(Pos::new(0, line.len() - 1));
         assert!(h.state_mut().ed.show_hover(id, Pos::new(0, line.len() - 1), long.clone()));
         h.step();
-        let hover = h.get(Role::Label, &long);
+        // (Hover help is markdown: a paragraph of its words)
+        let hover = h.all(Role::Paragraph).into_iter().find(|n| n.label == long.trim()).expect("hover shown");
         assert!(hover.rect.min.x >= -0.5 && hover.rect.max.x <= window.max.x + 0.5, "across: {:?}", hover.rect);
         // Taller than the room: in a scroll area that is in the window
         let views: Vec<Rect> = h.all(Role::ScrollView).into_iter().map(|n| n.rect).filter(|r| r.intersect(&hover.rect).is_positive()).collect();
