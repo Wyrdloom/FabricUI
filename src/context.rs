@@ -548,7 +548,7 @@ impl Context {
     /// The whole window as far as it's known: every root UI begun this frame and last (a modal
     /// dialog drawn in the first of them dims, and is centred over, all of them), and the window
     /// the host gives (`set_window_rect`). None before any is begun or given.
-    pub(crate) fn window_rect(&self) -> Option<Rect> {
+    pub fn window_rect(&self) -> Option<Rect> {
         let (now, prev) = (self.memory.screen_rect, self.memory.screen_rect_prev);
         let r = if prev.is_positive() { now.union(&prev) } else { now };
         let r = match self.host_window {

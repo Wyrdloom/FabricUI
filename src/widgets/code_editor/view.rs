@@ -928,13 +928,16 @@ impl CodeEditor {
             Key::PageUp | Key::PageDown => self.move_rows(if k == Key::PageUp { -page } else { page }, shift),
             Key::Home | Key::End => self.move_carets(k == Key::End, if cmd { Unit::Doc } else { Unit::Line }, shift),
             Key::Escape => {
+                // (What a search found goes too)
+                let marked = !self.marks.is_empty();
+                self.clear_marks();
                 if self.sels.len() > 1 {
                     self.single_selection();
                 } else if !self.primary_selection().is_empty() {
                     let head = self.primary_selection().head;
                     self.set_selections(vec![Selection::caret(head)], None, true);
                 } else {
-                    return false;
+                    return marked;
                 }
             }
             Key::Backspace | Key::Delete => {
@@ -1216,9 +1219,12 @@ impl Ui<'_> {
         }
         let max_x = if wrapped { 0.0 } else { (widest + char_w * 4.0 - text_rect.width()).max(0.0) };
         ed.view.scroll.x = ed.view.scroll.x.clamp(0.0, max_x);
-        if std::mem::take(&mut ed.view.reveal) {
-            let head = ed.primary_selection().head;
-            let top = ed.head_row(&ed.primary_selection()) as f32 * row_h;
+        // (A mark asked to be shown, else the caret)
+        let reveal_at = ed.view.reveal_at.take();
+        if std::mem::take(&mut ed.view.reveal) || reveal_at.is_some() {
+            let at = reveal_at.map_or(ed.primary_selection(), Selection::caret);
+            let head = at.head;
+            let top = ed.head_row(&at) as f32 * row_h;
             if top < ed.view.scroll.y {
                 ed.view.scroll.y = top;
             } else if top + row_h > ed.view.scroll.y + text_rect.height() {
@@ -1691,6 +1697,16 @@ impl Ui<'_> {
                 &ed.sels[a..b.max(a)]
             };
             super::count(super::Count::DrawChecks, near.len());
+            // What a search found on this row, under the selections (in order and apart, found by halving)
+            let first_mark = ed.marks.partition_point(|m| m.1 <= lo);
+            for &(a, b) in ed.marks[first_mark..].iter().take_while(|m| m.0 <= hi) {
+                if (start > 0 && b <= row_from) || (!last && a >= row_to) {
+                    continue;
+                }
+                let x_a = if a > row_from { lv.x_of(a.ch) } else { row_x };
+                let x_b = if b <= row_to { lv.x_of(b.ch) } else if last { lv.end_x() + m.char_w * 0.5 } else { end_x };
+                p.rect(layer, text_clip, Rect::from_min_max(vec2(x0 + x_a, y), vec2(x0 + x_b, y + m.row_h)), ct.found, 0.0);
+            }
             // Selections on this line (past its end when they go on to the next)
             for s in near.iter().filter(|s| !s.is_empty()) {
                 // (Wrapped: only the part on this row)
@@ -2764,6 +2780,34 @@ mod tests {
             let (_, after) = drag_then_click(quick);
             assert!(after[0].is_empty(), "quick {quick}: a caret, not the word: {after:?}");
         }
+    }
+
+    /// Marks of what a search found are kept in order, the first given scrolled into view, and
+    /// go with Escape, an edit, the app clearing them, or new text.
+    #[test]
+    fn marks_show_the_first_given_and_go_with_escape_or_an_edit() {
+        let text = (0..400).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let mut h = harness(&text);
+        h.click(Role::Code, "main.rs");
+        let mark = |line: usize| (Pos::new(line, 0), Pos::new(line, 4));
+        h.state_mut().ed.set_marks(vec![mark(300), mark(5), (Pos::new(7, 2), Pos::new(7, 2))]);
+        h.step();
+        assert_eq!(h.state().ed.marks(), &[mark(5), mark(300)], "in order, the empty one left out");
+        let (row_h, view_h) = (row_height(&mut h), h.get(Role::Code, "main.rs").rect.height());
+        let scroll = h.state().ed.view.scroll.y;
+        assert!(scroll <= 300.0 * row_h && 301.0 * row_h <= scroll + view_h, "line 300 in view: scrolled {scroll}");
+        h.press(Key::Escape);
+        assert!(h.state().ed.marks().is_empty(), "Escape clears them");
+        h.state_mut().ed.set_marks(vec![mark(300)]);
+        h.step();
+        h.type_text("x");
+        assert!(h.state().ed.marks().is_empty(), "an edit clears them");
+        h.state_mut().ed.set_marks(vec![mark(2)]);
+        h.state_mut().ed.clear_marks();
+        assert!(h.state().ed.marks().is_empty());
+        h.state_mut().ed.set_marks(vec![mark(2)]);
+        h.state_mut().ed.set_text("other");
+        assert!(h.state().ed.marks().is_empty(), "new text has none");
     }
 
     /// The scrollbar's thumb let go in the frame after its press, where the pointer moved,

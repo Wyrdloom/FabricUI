@@ -11,8 +11,9 @@
 //! only the blocks near sight, each kept at its height as last drawn (a screen reader still
 //! hears their text), so a long file costs what's in view.
 
+use super::found::Found;
 use super::markdown::{ColumnAlign, ListItem, MarkdownBlock};
-use super::rich_text::RichText;
+use super::rich_text::{RichResponse, RichText};
 use crate::access::Role;
 use crate::context::Id;
 use crate::geom::{Color, Rect, vec2};
@@ -55,6 +56,11 @@ pub struct MarkdownStyle {
     /// Each paragraph selected on its own with the keyboard too (`RichText::selectable`); without
     /// it, text is selected with the mouse across blocks, as a browser's page is.
     pub selectable: bool,
+    /// Text a search found, marked on the theme's `found` tint wherever it shows: in paragraphs,
+    /// headings, list items, quotes, table cells and code blocks (those drawn by `MarkdownHooks`
+    /// are the hook's to mark). The blocks holding it are drawn when out of sight too, so where
+    /// the first is drawn is known (`MarkdownResponse::found`).
+    pub found: Option<Found>,
 }
 
 impl Default for MarkdownStyle {
@@ -77,6 +83,7 @@ impl Default for MarkdownStyle {
             table_head: None,
             front_matter: true,
             selectable: false,
+            found: None,
         }
     }
 }
@@ -115,16 +122,34 @@ struct Heights {
     heights: Vec<Option<f32>>,
 }
 
+/// What a markdown view did this frame (`Ui::markdown_view_response`).
+#[derive(Clone, Debug, Default)]
+pub struct MarkdownResponse {
+    /// A link clicked in it, as written.
+    pub clicked: Option<String>,
+    /// Where the first place `MarkdownStyle::found` is was drawn (on screen), for the app to scroll
+    /// it into sight (`Ui::scroll_to_rect`) once.
+    pub found: Option<Rect>,
+    /// How many places it was marked in, in the blocks drawn.
+    pub found_count: usize,
+}
+
 impl Ui<'_> {
     /// Draws markdown's `blocks` (from `markdown_blocks`) as `style` says, code blocks drawn by
     /// `hooks` when it draws them. A link clicked in it, as written. Blocks far out of sight are
     /// passed over at their height as last drawn, so keep `blocks` where they are (read once,
     /// not every frame) for that to hold.
     pub fn markdown_view(&mut self, blocks: &[MarkdownBlock], style: &MarkdownStyle, hooks: &mut dyn MarkdownHooks) -> Option<String> {
-        let mut draw = Draw { style, hooks, clicked: None, lists: 0, quoted: false, code_id: 0 };
+        self.markdown_view_response(blocks, style, hooks).clicked
+    }
+
+    /// Draws markdown as `markdown_view` does, saying what it did: the link clicked, and where
+    /// what `style.found` marks was drawn.
+    pub fn markdown_view_response(&mut self, blocks: &[MarkdownBlock], style: &MarkdownStyle, hooks: &mut dyn MarkdownHooks) -> MarkdownResponse {
+        let mut draw = Draw { style, hooks, clicked: None, lists: 0, quoted: false, code_id: 0, found: None, found_count: 0 };
         let id = self.next_id();
         draw.top(self, id, blocks);
-        draw.clicked
+        MarkdownResponse { clicked: draw.clicked, found: draw.found, found_count: draw.found_count }
     }
 
     /// Puts `text` on the clipboard, as copying selected text does (`FrameOutput::copied_text`).
@@ -143,6 +168,9 @@ struct Draw<'a> {
     quoted: bool,
     /// Code blocks drawn so far, for their ids.
     code_id: usize,
+    /// Where the first place found was drawn, and how many were.
+    found: Option<Rect>,
+    found_count: usize,
 }
 
 impl Draw<'_> {
@@ -167,7 +195,9 @@ impl Draw<'_> {
             let known = seen.heights[k];
             let height = known.unwrap_or_else(|| estimate(block, text_size, width));
             let away = start.y > clip.max.y + SIGHT_MARGIN || start.y + height < clip.min.y - SIGHT_MARGIN;
-            if away && (known.is_some() || measured >= MEASURED_A_FRAME) {
+            // (One holding what was found is drawn, so where it is is known)
+            let holds_found = self.style.found.as_ref().is_some_and(|f| !f.ranges_in(&block.plain_text()).is_empty());
+            if away && !holds_found && (known.is_some() || measured >= MEASURED_A_FRAME) {
                 let rect = Rect::from_min_size(start, vec2(width, (height - spacing).max(0.0)));
                 ui.reserve(rect);
                 ui.access_node(id.with(("block", k)), rect, Role::Group, &block.plain_text());
@@ -216,7 +246,8 @@ impl Draw<'_> {
                 self.code_id += 1;
                 ui.push_id(("code", self.code_id), |ui| {
                     if !self.hooks.code_block(ui, language, title, code) {
-                        code_box(ui, code);
+                        let r = code_box(ui, code, self.style.found.as_ref());
+                        self.saw(&r);
                     }
                 });
             }
@@ -235,11 +266,28 @@ impl Draw<'_> {
         }
     }
 
+    /// Notes what a label drew of what was found.
+    fn saw(&mut self, r: &RichResponse) {
+        if let Some(rect) = r.found {
+            self.found.get_or_insert(rect);
+            self.found_count += 1;
+        }
+    }
+
+    /// Draws `rich`, noting a link clicked and what it drew of what was found.
+    fn label(&mut self, ui: &mut Ui, rich: &RichText) {
+        let r = ui.rich_label(rich);
+        self.saw(&r);
+        if let Some(url) = r.clicked_link {
+            self.clicked = Some(url);
+        }
+    }
+
     /// `rich` with its links in the text's colour (as the style says), its code on `code`'s
-    /// colours, and selectable as the style says.
+    /// colours, selectable as the style says, and what was found marked.
     fn styled(&self, ui: &Ui, rich: &RichText, code: Option<(Color, Color)>) -> RichText {
         let theme = ui.theme();
-        let mut rich = rich.clone();
+        let mut rich = self.style.found.as_ref().and_then(|f| rich.marked(f)).unwrap_or_else(|| rich.clone());
         rich.selectable = self.style.selectable;
         for span in &mut rich.spans {
             if span.code {
@@ -261,9 +309,7 @@ impl Draw<'_> {
 
     fn text(&mut self, ui: &mut Ui, rich: &RichText, code: Option<(Color, Color)>) {
         let rich = self.styled(ui, rich, code);
-        if let Some(url) = ui.rich_label(&rich).clicked_link {
-            self.clicked = Some(url);
-        }
+        self.label(ui, &rich);
     }
 
     /// A heading: bold, its level's size, in the heading font to `display_headings`, and a line
@@ -287,9 +333,7 @@ impl Draw<'_> {
                 span.color = span.color.or(Some(theme.text));
             }
         }
-        if let Some(url) = ui.rich_label(&rich).clicked_link {
-            self.clicked = Some(url);
-        }
+        self.label(ui, &rich);
         if level <= self.style.heading_rules {
             ui.add_space((theme.text_size * 0.3 - theme.item_spacing.y).max(0.0));
             let w = ui.available_width();
@@ -445,11 +489,7 @@ impl Draw<'_> {
                                     };
                                     ui.horizontal(|ui| {
                                         ui.add_space(pad_x + lead);
-                                        ui.vertical_sized(inner - lead, |ui| {
-                                            if let Some(url) = ui.rich_label(&rich).clicked_link {
-                                                self.clicked = Some(url);
-                                            }
-                                        });
+                                        ui.vertical_sized(inner - lead, |ui| self.label(ui, &rich));
                                     });
                                     ui.add_space(pad_y - item_y);
                                 });
@@ -487,20 +527,22 @@ fn estimate(block: &MarkdownBlock, text_size: f32, width: f32) -> f32 {
 
 /// A code block as `markdown_view` draws one: a rounded box on the theme's code background, all
 /// its lines one text in the code font (selected and read as one), scrolled sideways when wider
-/// than the box, and a Copy button at its top right.
-pub(crate) fn code_box(ui: &mut Ui, code: &str) {
+/// than the box, and a Copy button at its top right; what was `found` in it marked.
+fn code_box(ui: &mut Ui, code: &str, found: Option<&Found>) -> RichResponse {
     let theme = ui.theme().clone();
     let pad = theme.text_size * 0.75;
     let font = theme.code_font;
     let text = if code.is_empty() { " " } else { code };
     let rich = RichText::new().text(text).font(font).color(theme.code.text).no_wrap();
+    let rich = found.and_then(|f| rich.marked(f)).unwrap_or(rich);
     // (Its width from its longest line in the monospaced font, not laid out each frame)
     let advance = ui.layout_text_in("M", font, theme.text_size, None).size.x;
     let longest = code.split('\n').map(|l| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0);
     let content_w = (longest + 1) as f32 * advance;
+    let mut drawn = RichResponse::default();
     let (_, frame) = ui.frame(theme.code.bg, pad, |ui| {
         ui.side_scroll_area("code", content_w, |ui| {
-            ui.rich_label(&rich);
+            drawn = ui.rich_label(&rich);
         });
     });
     // Copy, over its top right corner
@@ -513,6 +555,7 @@ pub(crate) fn code_box(ui: &mut Ui, code: &str) {
         drop(corner);
         ui.copy_text(code);
     }
+    drawn
 }
 
 /// Front matter as a small table: each field with a value, its name in the weak text colour.
@@ -622,6 +665,61 @@ mod tests {
             h.click(Role::Link, name).step();
         }
         assert_eq!(h.state().0, ["https://a.dev", "https://b.dev", "https://c.dev"]);
+    }
+
+    /// What a search found is marked in a heading, a paragraph, a list item, a table cell and a
+    /// code block, in any case, and where the first is drawn is told: the heading it's in.
+    #[test]
+    fn what_was_found_is_marked_in_every_kind_of_block_and_the_first_is_told() {
+        let blocks = read("# Rollout plan\n\nThe rollout starts.\n\n- check the ROLLOUT\n\n| step |\n|---|\n| rollout |\n\n```\nrun rollout\n```\n\nNothing here.");
+        let style = MarkdownStyle { found: Some(Found::new("rollout", false)), ..Default::default() };
+        let mut h = Harness::new_state(move |ui, st: &mut MarkdownResponse| *st = ui.markdown_view_response(&blocks, &style, &mut ()), MarkdownResponse::default());
+        h.step();
+        assert_eq!(h.state().found_count, 5);
+        let first = h.state().found.expect("the first place found");
+        let heading = h.get(Role::Heading, "Rollout plan").rect;
+        assert!(heading.contains(first.center()), "{first:?} in {heading:?}");
+        // Without anything to find, nothing is
+        let blocks = read("The rollout starts.");
+        let mut h = Harness::new_state(move |ui, st: &mut MarkdownResponse| *st = ui.markdown_view_response(&blocks, &MarkdownStyle::default(), &mut ()), MarkdownResponse::default());
+        h.step();
+        assert_eq!((h.state().found, h.state().found_count), (None, 0));
+    }
+
+    /// What was found far down a long document, out of sight, is still drawn, so where it is is
+    /// known and can be scrolled to: asked until it shows (the heights of the blocks above it,
+    /// estimated at first, are learnt as they come into sight), it's in sight.
+    #[test]
+    fn what_was_found_out_of_sight_is_told_and_scrolled_to() {
+        let mut md: String = (0..400).map(|k| format!("Paragraph number {k} of many.\n\n")).collect();
+        md.push_str("The rollout is here.");
+        let blocks = read(&md);
+        let style = MarkdownStyle { found: Some(Found::new("rollout", true)), ..Default::default() };
+        let mut h = Harness::new_state(
+            move |ui, st: &mut (Option<Rect>, bool)| {
+                ui.scroll_area("doc", 400.0, |ui| {
+                    let r = ui.markdown_view_response(&blocks, &style, &mut ());
+                    st.0 = r.found;
+                    st.1 = r.found.is_some_and(|f| { let c = ui.clip_rect().expand(0.5); c.contains(f.min) && c.contains(f.max) });
+                    if let Some(found) = r.found.filter(|_| !st.1) {
+                        ui.scroll_to_rect(found);
+                    }
+                });
+            },
+            (None, false),
+        );
+        h.step();
+        let at_first = h.state().0.expect("told while out of sight");
+        assert!(at_first.min.y > 400.0 && !h.state().1, "{at_first:?}");
+        // (The blocks above are measured a few a frame, moving it down until all are)
+        for _ in 0..100 {
+            if h.state().1 {
+                break;
+            }
+            h.step();
+        }
+        let now = h.state().0.expect("still told");
+        assert!(h.state().1, "in sight: {now:?}");
     }
 
     /// A long document draws only the blocks near sight: the rest are passed over at their

@@ -249,6 +249,8 @@ impl CodeEditor {
     /// took them and the text now, so one change between those two is all it can apply.
     fn push_changed(&mut self, first: usize, last_old: usize, last_new: usize) {
         self.view.edited = true;
+        // (What a search found was in the text before)
+        self.marks.clear();
         let mut change = (first, last_old, last_new);
         if let Some(i) = self.events.iter().position(|e| matches!(e, EditorEvent::Changed { .. })) {
             let EditorEvent::Changed { first, last_old, last_new } = self.events.remove(i) else { unreachable!() };

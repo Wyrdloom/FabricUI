@@ -69,6 +69,9 @@ pub struct Theme {
     pub field_bg_hovered: Color,
     pub field_border_focused: Color,
     pub selection: Color,
+    /// Behind text a search found (`RichSpan::found`, `MarkdownStyle::found`): a warm yellow tint, as browsers' find
+    /// marks what it found, translucent, its text still readable on it.
+    pub found: Color,
     pub scrollbar: Color,
     pub scrollbar_hovered: Color,
     pub tooltip_bg: Color,
@@ -246,6 +249,18 @@ fn highlight_mark(c: Color, text: Color, panels: &[Color]) -> Color {
     (0..=40).map(|step| opaque(c.lerp(away, step as f32 / 40.0))).find(|m| reads(*m)).unwrap_or(away)
 }
 
+/// What a search found is marked with on dark panels, and on light ones.
+pub(crate) const FOUND_DARK: Color = Color::rgba(0.95, 0.74, 0.16, 0.42);
+pub(crate) const FOUND_LIGHT: Color = Color::rgba(1.0, 0.84, 0.18, 0.6);
+
+/// `tint` as translucent as it must be for every one of `texts` to read at 4.5:1 on it laid over each of `panels`
+/// (as it was when they already do), never fainter than a fifth of its strength.
+pub(crate) fn found_tint(tint: Color, texts: &[Color], panels: &[Color]) -> Color {
+    let reads = |a: f32| texts.iter().all(|t| panels.iter().all(|p| contrast(*t, over(*p, tint, a)) >= 4.5));
+    let full = tint.0[3];
+    (0..=16).map(|step| full * (1.0 - step as f32 / 20.0)).find(|a| reads(*a)).map_or(tint.alpha(full * 0.2), |a| tint.alpha(a))
+}
+
 /// Colour `top` laid over `bottom` at `amount` (0 to 1), as CSS's `color-mix(top amount%,
 /// transparent)` over an opaque background.
 fn over(bottom: Color, top: Color, amount: f32) -> Color {
@@ -334,6 +349,7 @@ impl Theme {
             field_bg_hovered: Color::rgb(0.095, 0.095, 0.115),
             field_border_focused: accent,
             selection: accent.alpha(0.45),
+            found: FOUND_DARK,
             scrollbar: Color::rgba(1.0, 1.0, 1.0, 0.16),
             scrollbar_hovered: Color::rgba(1.0, 1.0, 1.0, 0.3),
             tooltip_bg: Color::rgb(0.06, 0.06, 0.075),
@@ -424,6 +440,7 @@ impl Theme {
         code.palette = code.palette.iter().map(|&c| readable(c, &[code.bg], 4.5)).collect();
         code.line_number = readable(code.line_number, &[code.gutter_bg], 4.5);
         code.line_number_active = readable(code.line_number_active, &[code.gutter_bg], 4.5);
+        code.found = found_tint(code.found, &[code.text], &[code.bg]);
         terminal.fg = readable(terminal.fg, &[terminal.bg], 4.5);
         terminal.link = readable(terminal.link, &[terminal.bg], 4.5);
         let message = |bg: Color, text: Color, border: Color| WidgetVisuals { bg, text: readable(text, &[bg], 4.5), border: readable(border, &[bg], 3.0) };
@@ -453,6 +470,7 @@ impl Theme {
             field_bg_hovered: over(field_bg, ink, 0.04),
             field_border_focused: accent,
             selection: accent.alpha(0.4),
+            found: found_tint(if p.dark { FOUND_DARK } else { FOUND_LIGHT }, &[text, strong_text], &[bg, group_bg]),
             scrollbar: ink.alpha(0.18),
             scrollbar_hovered: ink.alpha(0.32),
             tooltip_bg,
@@ -697,6 +715,11 @@ pub(crate) mod tests {
                 check("highlighted heading", t.strong_text, over(bg, t.heading_colors[1], HIGHLIGHT_ALPHA), 4.5);
             }
         }
+        // Text a search found, on its mark over the panels, and code on its mark in an editor
+        for bg in [t.panel_bg, t.group_bg] {
+            check("found text", t.text, over(bg, t.found, t.found.0[3]), 4.5);
+        }
+        check("found code", t.code.text, over(t.code.bg, t.code.found, t.code.found.0[3]), 4.5);
         bad.extend(wrong);
         bad
     }

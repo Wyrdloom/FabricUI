@@ -262,6 +262,8 @@ pub struct CodeTheme {
     /// The caret's line, behind its text.
     pub current_line: Color,
     pub selection: Color,
+    /// Behind text a search found (`CodeEditor::set_marks`), under the selection.
+    pub found: Color,
     pub caret: Color,
     /// Fold markers in the gutter, and the box after a folded line.
     pub fold_marker: Color,
@@ -286,6 +288,7 @@ impl CodeTheme {
             line_number_active: Color::rgb(0.86, 0.86, 0.89),
             current_line: Color::rgba(1.0, 1.0, 1.0, 0.04),
             selection: Color::rgba(0.30, 0.52, 0.90, 0.40),
+            found: crate::theme::FOUND_DARK,
             caret: Color::rgb(0.95, 0.95, 1.0),
             fold_marker: Color::rgb(0.62, 0.62, 0.68),
             error: Color::rgb(0.95, 0.36, 0.36),
@@ -322,6 +325,7 @@ impl CodeTheme {
             line_number_active: text,
             current_line: Color::rgba(0.0, 0.0, 0.0, 0.04),
             selection: Color::rgba(0.30, 0.52, 0.90, 0.30),
+            found: crate::theme::FOUND_LIGHT,
             caret: Color::rgb(0.10, 0.10, 0.12),
             fold_marker: Color::rgb(0.42, 0.42, 0.48),
             error: Color::rgb(0.78, 0.12, 0.12),
@@ -377,6 +381,8 @@ pub(crate) struct ViewState {
     pub scroll: Vec2,
     /// Scroll the primary caret into view next frame.
     pub reveal: bool,
+    /// Scroll this place (a mark's start) into view next frame.
+    pub reveal_at: Option<Pos>,
     pub had_focus: bool,
     /// The focus generation (`Memory::focus_gen`) as it was last drawn: moved on while it had
     /// focus, focus left it and came back meanwhile.
@@ -485,6 +491,9 @@ pub struct CodeEditor {
     diagnostics: Vec<Diagnostic>,
     /// The most lines a diagnostic reaches past the one it starts on.
     diagnostic_span: usize,
+    /// What a search found (`set_marks`), drawn on the theme's found tint: in order, none
+    /// overlapping, each inside the text.
+    marks: Vec<(Pos, Pos)>,
     /// The indent Tab puts in (found from the text: a tab, or spaces).
     indent: String,
     /// Text copied from here last, and whether it was whole lines (copied with no selection).
@@ -577,6 +586,7 @@ impl CodeEditor {
             asked: BTreeSet::new(),
             diagnostics: Vec::new(),
             diagnostic_span: 0,
+            marks: Vec::new(),
             indent: "    ".into(),
             copied: None,
             events: Vec::new(),
@@ -620,6 +630,7 @@ impl CodeEditor {
         self.asked.clear();
         self.diagnostics.clear();
         self.diagnostic_span = 0;
+        self.marks.clear();
         // Events about the text before belong to it, not to this
         self.events.clear();
         self.view = ViewState { page_rows: self.view.page_rows.max(1), ..Default::default() };
@@ -781,6 +792,45 @@ impl CodeEditor {
     /// Line `line`'s highlighting, if it has any.
     pub fn tokens(&self, line: usize) -> Option<&[(u32, u16)]> {
         self.tokens.get(&line).map(Vec::as_slice)
+    }
+
+    // --- Marks -------------------------------------------------------------------------
+
+    /// Marks what a search found (each `(from, to)`, moved into the text) on the theme's found
+    /// tint, under the selection, the first given scrolled into view next frame. They stay until
+    /// the text is edited, Escape is pressed in the editor, or the app sets others or clears
+    /// them. Empty ranges are left out.
+    pub fn set_marks(&mut self, list: Vec<(Pos, Pos)>) {
+        let mut list: Vec<(Pos, Pos)> = list
+            .into_iter()
+            .map(|(a, b)| {
+                let (a, b) = (self.clip(a), self.clip(b));
+                (a.min(b), a.max(b))
+            })
+            .filter(|(a, b)| a != b)
+            .collect();
+        self.view.reveal_at = list.first().map(|m| m.0);
+        list.sort();
+        // (None overlapping: one reaching into the next is joined to it)
+        let mut joined: Vec<(Pos, Pos)> = Vec::with_capacity(list.len());
+        for (a, b) in list {
+            match joined.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => joined.push((a, b)),
+            }
+        }
+        self.marks = joined;
+    }
+
+    /// What a search found, as marked (`set_marks`), in order.
+    pub fn marks(&self) -> &[(Pos, Pos)] {
+        &self.marks
+    }
+
+    /// Takes the marks away.
+    pub fn clear_marks(&mut self) {
+        self.marks.clear();
+        self.view.reveal_at = None;
     }
 
     // --- Diagnostics -------------------------------------------------------------------

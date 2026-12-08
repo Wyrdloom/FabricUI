@@ -69,6 +69,8 @@ pub struct RichSpan {
     pub link_continued: bool,
     /// A heading of this level (from 1), for screen readers.
     pub heading: Option<u32>,
+    /// What a search found (`RichText::marked`): drawn on the theme's `found` tint.
+    pub found: bool,
 }
 
 impl RichSpan {
@@ -101,7 +103,13 @@ impl RichSpan {
             theme.text
         });
         let text = if enabled { text } else { theme.weak_text };
-        SpanColors { text, background: if self.code { self.background.unwrap_or(theme.code_bg) } else { Color::TRANSPARENT } }
+        // (Found inline code on the found tint, which its own box would cover)
+        let background = match (self.code, self.found) {
+            (true, true) => theme.found,
+            (true, false) => self.background.unwrap_or(theme.code_bg),
+            _ => Color::TRANSPARENT,
+        };
+        SpanColors { text, background }
     }
 }
 
@@ -290,6 +298,8 @@ pub struct RichResponse {
     pub hovered_link: Option<String>,
     /// What's selected, in characters of its text (start, end), when anything is.
     pub selection: Option<(usize, usize)>,
+    /// Where the first of its spans marked `found` is drawn (on screen), when it has any.
+    pub found: Option<Rect>,
 }
 
 /// What a rich label keeps between frames: its selection, and the presses that make it.
@@ -484,9 +494,10 @@ fn marks_on(marks: &[Mark], (ra, rb): (usize, usize)) -> std::ops::Range<usize> 
 
 /// Whether two spans are alike but for their text.
 fn same_but_text(a: &RichSpan, b: &RichSpan) -> bool {
-    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, background, color, link, link_continued, heading } = a;
-    (*size, *font, *weight, *italic, *underline, *strikethrough, *code, *background, *color, link, *link_continued, *heading)
-        == (b.size, b.font, b.weight, b.italic, b.underline, b.strikethrough, b.code, b.background, b.color, &b.link, b.link_continued, b.heading)
+    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, background, color, link, link_continued, heading, found } = a;
+    *found == b.found
+        && (*size, *font, *weight, *italic, *underline, *strikethrough, *code, *background, *color, link, *link_continued, *heading)
+            == (b.size, b.font, b.weight, b.italic, b.underline, b.strikethrough, b.code, b.background, b.color, &b.link, b.link_continued, b.heading)
 }
 
 impl RichKept {
@@ -525,6 +536,7 @@ impl RichKept {
                 link: s.link.clone(),
                 link_continued: s.link_continued,
                 heading: s.heading,
+                found: s.found,
             })
             .collect();
         self.plain = Plain::new(text);
@@ -889,6 +901,18 @@ impl Ui<'_> {
                 self.paint_rect(sr.translate(origin), theme.selection, 2.0);
             }
         }
+        // What a search found, on its tint under the text (the first's place told, drawn or not)
+        let mut found = None;
+        for (i, _) in rich.spans.iter().enumerate().filter(|(_, s)| s.found) {
+            let (a, b) = kept.ranges[i];
+            for fr in galley.selection_rects(a, b) {
+                let fr = fr.translate(origin);
+                found.get_or_insert(fr);
+                if !rich.spans[i].code {
+                    self.paint_rect(fr, theme.found, 2.0);
+                }
+            }
+        }
         let colors: Vec<SpanColors> = rich.spans.iter().map(|s| s.colors(&theme, enabled)).collect();
         self.paint_rich_galley(origin, &galley, &colors);
         // A hovered link is underlined, even where links aren't: over the layout, as laying it
@@ -973,7 +997,7 @@ impl Ui<'_> {
             (kept.spoken_from, kept.focused) = (first, focused_link);
             *self.ctx.state::<RichKept>(kept_id) = kept;
         }
-        RichResponse { response: r, clicked_link, hovered_link: hovered_link.and_then(|i| rich.spans[i].link.clone()), selection }
+        RichResponse { response: r, clicked_link, hovered_link: hovered_link.and_then(|i| rich.spans[i].link.clone()), selection, found }
     }
 
     /// Text that wraps to the width available and can be selected and copied (drag, double
