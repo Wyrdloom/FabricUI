@@ -209,8 +209,9 @@ pub enum MarkdownBlock {
     /// many as each row has, which may be more or fewer than the header's).
     Table { header: Vec<RichText>, align: Vec<ColumnAlign>, rows: Vec<Vec<RichText>> },
     /// A code block, fenced or indented: the language its fence names (its info string's first
-    /// word, as written; "" for none), and its lines.
-    Code { language: String, code: String },
+    /// word, as written; "" for none), its title (Web UI's ```` ```pwsh:Deploy the site ````: the
+    /// rest of the info string after the language's `:`; "" for none), and its lines.
+    Code { language: String, title: String, code: String },
     /// A list: numbered from `start`, or bulleted when None; `tight` when no blank line parts
     /// its items or their blocks (drawn closer together); and its items.
     List { start: Option<u64>, tight: bool, items: Vec<ListItem> },
@@ -512,14 +513,14 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
         }
         if let Some((mark, len)) = fence_of(trimmed).filter(|_| indent < 4) {
             out.paragraph(&mut paragraph);
-            let language = trimmed[len * mark.len_utf8()..].split_whitespace().next().unwrap_or_default().to_string();
+            let (language, title) = fence_info(&trimmed[len * mark.len_utf8()..]);
             let mut code = Vec::new();
             i += 1;
             while i < lines.len() && !closes(lines[i], mark, len) {
                 code.push(strip_columns(lines[i], indent));
                 i += 1;
             }
-            out.code_block(language, &code);
+            out.code_block(language, title, &code);
             i += 1;
             continue;
         }
@@ -532,7 +533,7 @@ fn read_at(text: &str, depth: usize, breaks: LineBreaks) -> Vec<MarkdownBlock> {
             while code.last().is_some_and(|l| l.trim().is_empty()) {
                 code.pop();
             }
-            out.code_block(String::new(), &code);
+            out.code_block(String::new(), String::new(), &code);
             continue;
         }
         // HTML: a comment is left out, whatever lines it takes (`<!-- segment -->`), and a block of
@@ -702,8 +703,8 @@ impl Blocks {
         self.text(html);
     }
 
-    fn code_block(&mut self, language: String, lines: &[String]) {
-        self.blocks.push(MarkdownBlock::Code { language, code: lines.join("\n") });
+    fn code_block(&mut self, language: String, title: String, lines: &[String]) {
+        self.blocks.push(MarkdownBlock::Code { language, title, code: lines.join("\n") });
     }
 
     /// The list whose first item is `lines[from]`: its items, each what's indented past its
@@ -800,6 +801,20 @@ fn tag_name(text: &str) -> Option<(&str, &str)> {
     let n = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-').count();
     Some((&rest[..n], &rest[n..]))
 }
+/// A fence's info string read as its language (the first word, CommonMark's) and its title: Web UI writes
+/// ```` ```pwsh:Deploy the site ````, the title after the language's `:`, spaces and all.
+pub fn fence_info(info: &str) -> (String, String) {
+    let info = info.trim();
+    let first = info.split_whitespace().next().unwrap_or_default();
+    match first.split_once(':') {
+        Some((language, _)) if !language.is_empty() && !language.contains("://") => {
+            let title = info[language.len() + 1..].trim().to_string();
+            (language.to_string(), title)
+        }
+        _ => (first.to_string(), String::new()),
+    }
+}
+
 /// A fence opening a code block: its mark and how many of it.
 fn fence_of(line: &str) -> Option<(char, usize)> {
     let mark = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
@@ -1847,6 +1862,15 @@ mod tests {
     /// A fence in a list item is a code block of what it holds, its fence lines not shown, as
     /// install steps are written (2026-12-03: read as indented code, fences and all).
     #[test]
+    fn a_fences_title_follows_its_language_after_a_colon_as_web_ui_writes_it() {
+        assert_eq!(fence_info("pwsh:Variables in a script"), (String::from("pwsh"), String::from("Variables in a script")));
+        assert_eq!(fence_info(" rust ignore"), (String::from("rust"), String::new()));
+        assert_eq!(fence_info(""), (String::new(), String::new()));
+        let blocks = markdown_blocks("````md:A step with a script\nInstall\n````", &MarkdownOptions::default());
+        assert_eq!(blocks[0], MarkdownBlock::Code { language: "md".into(), title: "A step with a script".into(), code: "Install".into() });
+    }
+
+    #[test]
     fn a_fence_in_a_list_item_is_a_code_block() {
         let s = spans("1. Step\n\n    ```bash\n    cmd --flag\n    ```\n2. Next");
         let code: Vec<&str> = s.iter().filter(|s| s.code).map(|s| s.text.as_str()).collect();
@@ -2010,7 +2034,7 @@ mod tests {
     fn code_lists_and_rules_are_read_as_blocks_of_their_own() {
         let blocks = markdown_blocks("Intro\n\n```rust\nfn a() {}\n\nlet b = 1;\n```\n\n---\n\n3. three\n   run on\nlazily\n4. four\n   - [x] done\n   - [ ] todo\n\nAfter\n\n    indented", &MarkdownOptions::default());
         assert!(matches!(&blocks[0], MarkdownBlock::Text(t) if t.plain_text() == "Intro"), "{blocks:?}");
-        assert_eq!(blocks[1], MarkdownBlock::Code { language: "rust".into(), code: "fn a() {}\n\nlet b = 1;".into() });
+        assert_eq!(blocks[1], MarkdownBlock::Code { language: "rust".into(), title: String::new(), code: "fn a() {}\n\nlet b = 1;".into() });
         assert_eq!(blocks[2], MarkdownBlock::Rule);
         let MarkdownBlock::List { start, tight, items } = &blocks[3] else { panic!("{blocks:?}") };
         assert_eq!((*start, *tight, items.len()), (Some(3), true, 2));
@@ -2018,13 +2042,13 @@ mod tests {
         let MarkdownBlock::List { start: None, items: tasks, .. } = &items[1].blocks[1] else { panic!("{items:?}") };
         assert_eq!(tasks.iter().map(|t| t.task).collect::<Vec<_>>(), [Some(true), Some(false)]);
         assert_eq!(tasks[1].blocks[0].plain_text(), "todo");
-        assert_eq!(blocks[5], MarkdownBlock::Code { language: String::new(), code: "indented".into() });
+        assert_eq!(blocks[5], MarkdownBlock::Code { language: String::new(), title: String::new(), code: "indented".into() });
         // A blank line between items makes the list loose
         assert!(matches!(&markdown_blocks("- a\n\n- b", &MarkdownOptions::default())[0], MarkdownBlock::List { tight: false, items, .. } if items.len() == 2));
         // A fence in an item is the item's code, its lines from the item's indent
         let blocks = markdown_blocks("1. Step\n\n   ```sh\n   cmd --flag\n     more\n   ```\n2. Next", &MarkdownOptions::default());
         let MarkdownBlock::List { items, .. } = &blocks[0] else { panic!("{blocks:?}") };
-        assert_eq!(items[0].blocks[1], MarkdownBlock::Code { language: "sh".into(), code: "cmd --flag\n  more".into() });
+        assert_eq!(items[0].blocks[1], MarkdownBlock::Code { language: "sh".into(), title: String::new(), code: "cmd --flag\n  more".into() });
         assert_eq!(items.len(), 2);
     }
 

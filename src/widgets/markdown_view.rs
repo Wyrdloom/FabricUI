@@ -83,9 +83,9 @@ impl Default for MarkdownStyle {
 
 /// What an app draws in markdown its own way.
 pub trait MarkdownHooks {
-    /// Draws a code block (`language` as its fence names it, "" for none) and says true, or
-    /// says false to have it drawn as `markdown_view` draws one.
-    fn code_block(&mut self, _ui: &mut Ui, _language: &str, _code: &str) -> bool {
+    /// Draws a code block (`language` as its fence names it and its `title`, "" for none) and
+    /// says true, or says false to have it drawn as `markdown_view` draws one.
+    fn code_block(&mut self, _ui: &mut Ui, _language: &str, _title: &str, _code: &str) -> bool {
         false
     }
 }
@@ -212,10 +212,10 @@ impl Draw<'_> {
             MarkdownBlock::Quote(inner) => self.quote(ui, inner),
             MarkdownBlock::Alert { kind, blocks } => self.alert(ui, *kind, blocks),
             MarkdownBlock::Table { header, align, rows } => self.table(ui, header, align, rows),
-            MarkdownBlock::Code { language, code } => {
+            MarkdownBlock::Code { language, title, code } => {
                 self.code_id += 1;
                 ui.push_id(("code", self.code_id), |ui| {
-                    if !self.hooks.code_block(ui, language, code) {
+                    if !self.hooks.code_block(ui, language, title, code) {
                         code_box(ui, code);
                     }
                 });
@@ -598,7 +598,7 @@ mod tests {
     fn hooks_draw_code_and_links_are_given_back_from_inside_blocks() {
         struct Mine(usize);
         impl MarkdownHooks for Mine {
-            fn code_block(&mut self, ui: &mut Ui, language: &str, code: &str) -> bool {
+            fn code_block(&mut self, ui: &mut Ui, language: &str, _title: &str, code: &str) -> bool {
                 self.0 += 1;
                 ui.label(&format!("{language}: {code}"));
                 true

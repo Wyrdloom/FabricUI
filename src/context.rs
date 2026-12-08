@@ -486,6 +486,12 @@ impl Context {
         self.host_window = window.filter(|r| r.is_positive() && [r.min.x, r.min.y, r.max.x, r.max.y].iter().all(|v| v.is_finite()));
     }
 
+    /// The whole window in the frame's points when the UI is one part of it (`set_window_rect`), else None: what a
+    /// floating layer (a Help bubble) may be moved within, over the window's other parts.
+    pub fn host_window_rect(&self) -> Option<Rect> {
+        self.host_window
+    }
+
     /// Where a point `local` to popup `id`'s surface (from its top left) is in the frame, as the
     /// popup was last drawn; None when it isn't open.
     pub fn popup_to_frame(&self, id: Id, local: Vec2) -> Option<Vec2> {
@@ -1640,6 +1646,17 @@ mod tests {
 
     /// A UI in one narrow part of a window, its popups shown over the rest of it: a dropdown's
     /// list and a dialog are placed in the window the host gives, not in the UI's own rect.
+    #[test]
+    fn the_window_given_is_said_back_and_one_that_isnt_a_rect_is_none() {
+        let mut ctx = Context::new();
+        assert_eq!(ctx.host_window_rect(), None);
+        let window = Rect::from_min_size(vec2(-200.0, -40.0), vec2(1200.0, 800.0));
+        ctx.set_window_rect(Some(window));
+        assert_eq!(ctx.host_window_rect(), Some(window));
+        ctx.set_window_rect(Some(Rect::from_min_size(vec2(0.0, f32::NAN), vec2(10.0, 10.0))));
+        assert_eq!(ctx.host_window_rect(), None);
+    }
+
     #[test]
     fn popups_are_placed_in_the_window_the_host_gives() {
         const OPTIONS: [&str; 12] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"];
