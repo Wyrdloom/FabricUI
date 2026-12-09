@@ -1,17 +1,20 @@
 ---
-title: "Review"
-subtitle: "Finished work waiting to be checked"
+id: "azsbna1tqw"
+type: "solution"
+name: "Input methods and scaling in the winit and GTK windows"
+tags:
+  - "status:in-review"
+  - "problem:input-methods-and-high-dpi-screens-are-only-checked-headless"
+order: "xh"
+created: "2026-12-09T23:11:16Z"
+updated: "2026-12-09T23:11:16Z"
 ---
 
-# Review
+## Summary
 
-<!-- segment -->
+Built and tested headless: composing text through IME, and GTK typing driven with xdotool.
 
-Work that's done in the code but still needs checking by hand, on another computer, or a step only Erik can take. Once it's checked, take it off this page; if it isn't right, move it back to the [Tasks](/7b70c890-728d-40cd-a8cd-f413f3aefec5) page with what was found.
-
-<!-- segment -->
-
-### Input methods and high-DPI checked on screen
+## Testing
 
 For Task Proxy's move to a native window. Composing text through IME is tested headless, and GTK's typing was driven with xdotool, but a real input method hasn't composed into a field yet.
 

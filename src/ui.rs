@@ -241,6 +241,20 @@ impl<'a> Ui<'a> {
     pub fn available_width(&self) -> f32 {
         (self.layout.max_rect.max.x - self.layout.cursor.x).max(0.0)
     }
+    /// The width something `want` wide (its whole width, unwrapped) is laid out in: what's left of the row, or in a row
+    /// that wraps, the row's whole width when it doesn't fit what's left but fits a row of its own, since it goes onto
+    /// the next row whole rather than wrapping its text in what was left (2026-12-09: a checkbox's label after a long
+    /// heading broke onto two lines beside it).
+    pub(crate) fn room_for(&self, want: f32) -> f32 {
+        let left = self.available_width();
+        let l = &self.layout;
+        let row = l.max_rect.width().max(0.0);
+        match l.dir {
+            Direction::Horizontal { wrap: true } if l.cursor.x > l.max_rect.min.x && want > left => row,
+            _ => left,
+        }
+    }
+
     /// Everything this UI has placed so far.
     pub fn used_rect(&self) -> Rect {
         if self.layout.used.min.x.is_finite() {

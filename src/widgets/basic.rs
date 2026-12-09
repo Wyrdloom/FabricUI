@@ -366,7 +366,9 @@ impl Ui<'_> {
     fn mark_label(&mut self, text: &str, mark: f32) -> (crate::text::Galley, Vec2, f32) {
         let theme = self.theme().clone();
         let h = theme.row_height;
-        let wrap = (self.available_width() - mark).max(theme.text_size * 4.0);
+        // (In a row that wraps, the whole label goes to the next row rather than breaking beside what's before it)
+        let whole = self.layout_text(text, theme.text_size, None).size.x;
+        let wrap = (self.room_for(mark + whole) - mark).max(theme.text_size * 4.0);
         let galley = self.layout_text(text, theme.text_size, Some(wrap));
         let line = self.layout_text("Ag", theme.text_size, None).size.y;
         let top = ((h - line) * 0.5).max(0.0);
@@ -512,6 +514,24 @@ mod tests {
             assert!(r.max.x <= 160.0 + 0.5, "{label} reaches {}", r.max.x);
             assert!(r.height() > crate::Theme::default().row_height, "{label} wraps onto more lines");
         }
+    }
+
+    /// In a row that wraps, a checkbox whose label doesn't fit what's left of the row goes to the next row whole,
+    /// rather than breaking its label beside what's before it (2026-12-09: "Show Full File" after a long file name).
+    #[test]
+    fn a_checkbox_after_a_long_heading_in_a_wrapping_row_moves_down_whole() {
+        use crate::access::Role;
+        let mut h = crate::Harness::new(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(".taskproxy/pages/e806244f-0b2c-4a5e-9d11-7f3a.md");
+                let mut on = false;
+                ui.checkbox(&mut on, "Show Full File");
+            });
+        });
+        h.set_size(vec2(420.0, 300.0)).step();
+        let (name, check) = (h.get_label(".taskproxy/pages/e806244f-0b2c-4a5e-9d11-7f3a.md").rect, h.get(Role::CheckBox, "Show Full File").rect);
+        assert!(check.height() <= crate::Theme::default().row_height + 0.5, "one line: {check:?}");
+        assert!(check.min.y >= name.max.y - 0.5, "on the next row: {check:?} {name:?}");
     }
 
     #[test]

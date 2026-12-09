@@ -28,23 +28,5 @@
     "icon": "globe",
     "url": "/539b7437-d9bb-49c1-a0fb-2ae41965eb68",
     "children": null
-  },
-  {
-    "name": "TODO Tasks",
-    "icon": "list-check",
-    "url": "/7b70c890-728d-40cd-a8cd-f413f3aefec5",
-    "children": null
-  },
-  {
-    "name": "Review",
-    "icon": "clipboard-check",
-    "url": "/2c50823f-1884-4548-9c2b-2984d0a45710",
-    "children": null
-  },
-  {
-    "name": "Bugs",
-    "icon": "bug|theme:danger|fill",
-    "url": "/117ed483-b59b-4932-a1fe-407715aba37f",
-    "children": null
   }
 ]

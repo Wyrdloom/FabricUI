@@ -10,8 +10,7 @@ Fabric UI's docs live in [Task Proxy](https://www.taskproxy.com), as pages in th
 [Fabric UI](https://github.com/Wyrdloom/FabricUI/blob/main/.taskproxy/pages/bc6f87d7-33ba-4613-b771-f3f6304d7fa9.md),
 [Using It](https://github.com/Wyrdloom/FabricUI/blob/main/.taskproxy/pages/027a7cbf-6692-405b-8ce3-9caa56360f3d.md),
 [Development](https://github.com/Wyrdloom/FabricUI/blob/main/.taskproxy/pages/bc32721a-b7c5-4cd5-9213-903b2d29730b.md),
-[Website Docs](https://github.com/Wyrdloom/FabricUI/blob/main/.taskproxy/pages/539b7437-d9bb-49c1-a0fb-2ae41965eb68.md) and
-[TODO Tasks](https://github.com/Wyrdloom/FabricUI/blob/main/.taskproxy/pages/7b70c890-728d-40cd-a8cd-f413f3aefec5.md). Open the repository in Task Proxy to run their steps.
+[Website Docs](https://github.com/Wyrdloom/FabricUI/blob/main/.taskproxy/pages/539b7437-d9bb-49c1-a0fb-2ae41965eb68.md). Open the repository in Task Proxy to run their steps. Planned work is kept as Task Proxy items in [`.taskproxy/data/`](https://github.com/Wyrdloom/FabricUI/tree/main/.taskproxy/data), shown on its Tasks screen.
 
 Each frame the app describes its UI and reads what happened from the widgets' return values:
 
