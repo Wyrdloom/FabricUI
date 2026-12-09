@@ -111,6 +111,10 @@ fn scroll_for(want: Rect, view: Rect, seen: Rect, offset: f32, max_offset: f32) 
     (to, rest)
 }
 
+/// The widths `fitted_boxes`' boxes took, last drawn.
+#[derive(Default)]
+struct FittedWidths(Vec<f32>);
+
 /// The Tab stops a section's or tree row's body placed when it was last drawn open, and the
 /// widget focused in it then when that isn't one (a menu's item, its menu opened from a widget
 /// in it); kept at its id `.with("body")` only while there are any.
@@ -153,6 +157,61 @@ impl Ui<'_> {
         self.allocate(frame.size());
         self.set_access_rect(node, frame);
         (r, frame)
+    }
+
+    /// `count` boxes side by side, each only as wide as what's in it, wrapping onto another row when the next doesn't
+    /// fit (2026-12-09, Erik: Task Proxy's filter boxes took a fixed share of the width each). Each is a padded frame
+    /// of `bg` with a line of `line` round it (none for `None`), a group to a screen reader; `f` draws box `at`. A
+    /// box's width is what it took when last drawn with room to spare; one not measured yet is drawn in the room left
+    /// on its row (a frame is asked for when a width changes, so a box that should move does at once).
+    pub fn fitted_boxes(&mut self, id_source: impl Hash, count: usize, bg: crate::geom::Color, line: Option<crate::geom::Color>, mut f: impl FnMut(usize, &mut Ui)) {
+        let (pad, radius, gap) = (self.theme().group_padding, self.theme().radius, self.theme().item_spacing.x);
+        let id = self.make_id(("fitted-boxes", id_source));
+        let mut widths = std::mem::take(&mut self.ctx.state::<FittedWidths>(id).0);
+        // (Not measured yet: taken as fitting, so it goes beside the others in the room left, as it will once measured)
+        widths.resize(count, 0.0);
+        let origin = self.cursor();
+        let right = origin.x + self.available_width();
+        let (mut x, mut y, mut row_h) = (origin.x, origin.y, 0.0f32);
+        let mut changed = false;
+        for (at, known) in widths.iter_mut().enumerate() {
+            let want = *known + pad * 2.0;
+            if x > origin.x && x + want > right {
+                (x, y, row_h) = (origin.x, y + row_h + gap, 0.0);
+            }
+            let room = (right - x).max(pad * 2.0 + 1.0);
+            let slot = self.ctx.painter.placeholder(self.layer, self.clip);
+            let inner = Rect::from_min_max(vec2(x + pad, y + pad), vec2(x + room - pad, y + pad + 1e5));
+            let node = self.next_id();
+            self.access_node(node, Rect::from_min_size(vec2(x, y), vec2(room, 0.0)), Role::Group, "");
+            let used = {
+                let mut child = self.child_ui(inner, Direction::Vertical);
+                child.access_parent = node;
+                child.push_id(("box", at), |ui| f(at, ui));
+                child.used_rect()
+            };
+            let (w, h) = if used.min.x.is_finite() { (used.max.x - inner.min.x, used.max.y - inner.min.y) } else { (0.0, 0.0) };
+            // With room to spare it took what it needs; filling the room, it needs that at least
+            let measured = if w < inner.width() - 0.5 { w } else { w.max(*known) };
+            if (measured - *known).abs() > 0.5 {
+                *known = measured;
+                changed = true;
+            }
+            let frame = Rect::from_min_size(vec2(x, y), vec2(w + pad * 2.0, h + pad * 2.0));
+            self.ctx.painter.fill_placeholder(self.layer, slot, frame, bg, radius);
+            if let Some(line) = line {
+                self.paint_stroke(frame, line, radius, 1.0);
+            }
+            self.set_access_rect(node, frame);
+            x += frame.width() + gap;
+            row_h = row_h.max(frame.height());
+        }
+        self.ctx.state::<FittedWidths>(id).0 = widths;
+        if changed {
+            self.ctx.request_repaint_after(0.0);
+        }
+        let bottom = if count == 0 { origin.y } else { y + row_h };
+        self.allocate(vec2(right - origin.x, bottom - origin.y));
     }
 
     /// A page's segment, across the available width: framed in the theme's segment look (an angled one's cut corners,
@@ -522,6 +581,37 @@ mod tests {
             h.type_text("abc");
             assert_eq!(h.state(), "abc", "sideways: {side}");
         }
+    }
+
+    /// Fitted boxes are as wide as what's in each, side by side while they fit, and the next goes to a row of its
+    /// own when it doesn't.
+    #[test]
+    fn fitted_boxes_are_as_wide_as_their_content_and_wrap_when_they_dont_fit() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        let draw = |ui: &mut crate::ui::Ui| {
+            let bg = ui.theme().group_bg;
+            ui.fitted_boxes("filters", 3, bg, None, |at, ui| {
+                ui.horizontal_wrapped(|ui| {
+                    match at {
+                        0 => ui.button("Short"),
+                        1 => ui.button("A much longer button than the first"),
+                        _ => ui.button("Third"),
+                    };
+                });
+            });
+            ui.button("After");
+        };
+        let mut h = Harness::new(draw);
+        h.set_size(crate::geom::vec2(1200.0, 400.0)).steps(3);
+        let (short, long, third) = (h.get(Role::Button, "Short").rect, h.get(Role::Button, "A much longer button than the first").rect, h.get(Role::Button, "Third").rect);
+        assert!(short.min.y == long.min.y && long.min.y == third.min.y, "one row: {short:?} {long:?} {third:?}");
+        assert!(long.min.x - short.max.x < 60.0, "the first box only as wide as its button: {short:?} {long:?}");
+        assert!(h.get(Role::Button, "After").rect.min.y > third.max.y, "what follows goes under them");
+        let mut narrow = Harness::new(draw);
+        narrow.set_size(crate::geom::vec2(320.0, 400.0)).steps(3);
+        let (short, third) = (narrow.get(Role::Button, "Short").rect, narrow.get(Role::Button, "Third").rect);
+        assert!(third.min.y > short.max.y, "wrapped onto another row when narrow: {short:?} {third:?}");
     }
 
     /// Content wider than the room scrolls sideways with the wheel's sideways turn (or Shift with
