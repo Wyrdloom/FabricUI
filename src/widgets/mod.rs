@@ -162,6 +162,7 @@ pub use found::Found;
 pub use rich_text::{RichResponse, RichSpan, RichText};
 pub use terminal::{Cell, CellFlags, CursorShape, GridPoint, TermColor, TerminalCursor, TerminalGrid, TerminalInput, TerminalResponse, TerminalTheme, TerminalViewState, is_wide};
 pub use dialog::Dialog;
+pub(crate) use dialog::SETTLE;
 pub use motion::Motion;
 pub use icon::{Icon, IconError, Shade};
 pub(crate) use icon::{svg_color, tag_end};

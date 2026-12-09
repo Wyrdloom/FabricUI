@@ -578,6 +578,7 @@ impl Ui<'_> {
         // by the size it has now, scrolling when it's become too tall)
         let (again, resizes) = super::dialog::settle(st.size, frame.size(), st.resizes);
         self.ctx.output.needs_repaint |= again || super::dialog::scrolls_changed(content, max_h, scrolls);
+        self.ctx.output.settling |= again;
         *self.ctx.state::<LevelState>(level) = LevelState { hi, items: lf.items, width: lf.width, size: frame.size(), want_first: st.want_first, drawn: true, content, resizes, seen: Some(frame_no) };
         r
     }

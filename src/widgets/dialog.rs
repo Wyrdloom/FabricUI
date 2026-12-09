@@ -417,6 +417,7 @@ impl<'a> Dialog<'a> {
         let (again, resizes) = settle(st.size, frame.size(), st.resizes);
         st.resizes = resizes;
         ui.ctx.output.needs_repaint |= again || scrolls_changed(content, max_h, scrolls);
+        ui.ctx.output.settling |= again;
         st.size = frame.size();
         closed |= std::mem::take(&mut st.close);
         // Escape, when it holds focus, or nothing has focus and it's on top (rule 5). (After its
@@ -643,6 +644,38 @@ mod tests {
         h.press(Key::Escape);
         assert!(h.query(Role::Dialog, "Rename file").is_none());
         assert_eq!(focused(&h), "Rename", "focus is back");
+    }
+
+    /// A dialog whose content grows (a list arriving) is placed again by its new size: a click
+    /// on what's under the new rows lands where it settled, as a window draws it again before a
+    /// person can point (2026-12-09: the harness clicked where the frame before had it, a frame
+    /// out of place, and missed).
+    #[test]
+    fn a_click_in_a_dialog_whose_content_grew_lands_where_it_settled() {
+        #[derive(Default)]
+        struct Growing {
+            open: bool,
+            rows: usize,
+            pressed: u32,
+        }
+        let mut h = Harness::new_state(
+            |ui: &mut Ui, s: &mut Growing| {
+                super::Dialog::new("Choose").show(ui, &mut s.open, |ui| {
+                    for i in 0..s.rows {
+                        ui.label(&format!("Row {i}"));
+                    }
+                    if ui.button("Last").clicked() {
+                        s.pressed += 1;
+                    }
+                });
+            },
+            Growing { open: true, ..Default::default() },
+        );
+        h.steps(3);
+        h.state_mut().rows = 12;
+        assert!(h.step().settling, "placed again by its new size");
+        h.click(Role::Button, "Last");
+        assert_eq!(h.state().pressed, 1);
     }
 
     #[test]

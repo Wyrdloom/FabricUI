@@ -237,6 +237,19 @@ impl<'a, S> Harness<'a, S> {
         r.center()
     }
 
+    /// Frames run while the last one said a dialog or menu is being drawn again at its new size
+    /// (`FrameOutput::settling`), as a window draws them before a person can point at anything:
+    /// a widget is pointed at where it settled, not where a list arriving moved it from
+    /// (2026-12-09, clicks in a dialog fitted to its content missed the frame its content grew).
+    fn settle(&mut self) {
+        for _ in 0..crate::widgets::SETTLE {
+            if !self.last.settling {
+                break;
+            }
+            self.step();
+        }
+    }
+
     /// The pointer moved to `p`.
     pub fn hover_at(&mut self, p: Vec2) -> &mut Self {
         self.run(UiInput { pointer: Some(p), ..self.held() });
@@ -246,6 +259,7 @@ impl<'a, S> Harness<'a, S> {
     /// The pointer moved onto the widget with `role` and `label`.
     #[track_caller]
     pub fn hover(&mut self, role: Role, label: &str) -> &mut Self {
+        self.settle();
         let p = self.point_at(&self.get(role, label));
         self.hover_at(p)
     }
@@ -269,6 +283,7 @@ impl<'a, S> Harness<'a, S> {
     /// A click on the widget with `role` and `label`.
     #[track_caller]
     pub fn click(&mut self, role: Role, label: &str) -> &mut Self {
+        self.settle();
         let p = self.point_at(&self.get(role, label));
         self.click_at(p)
     }
@@ -276,6 +291,7 @@ impl<'a, S> Harness<'a, S> {
     /// A click on the widget labelled `label`, whatever its role.
     #[track_caller]
     pub fn click_label(&mut self, label: &str) -> &mut Self {
+        self.settle();
         let p = self.point_at(&self.get_label(label));
         self.click_at(p)
     }
@@ -283,6 +299,7 @@ impl<'a, S> Harness<'a, S> {
     /// Two clicks on the widget in quick succession.
     #[track_caller]
     pub fn double_click(&mut self, role: Role, label: &str) -> &mut Self {
+        self.settle();
         let p = self.point_at(&self.get(role, label));
         self.click_at(p);
         self.click_at(p)
@@ -291,6 +308,7 @@ impl<'a, S> Harness<'a, S> {
     /// A click with the secondary (right) button on the widget: its context menu.
     #[track_caller]
     pub fn right_click(&mut self, role: Role, label: &str) -> &mut Self {
+        self.settle();
         let p = self.point_at(&self.get(role, label));
         self.button_frames(p, true);
         self
@@ -313,6 +331,7 @@ impl<'a, S> Harness<'a, S> {
     /// The wheel turned over the widget with `role` and `label`.
     #[track_caller]
     pub fn scroll(&mut self, role: Role, label: &str, delta: Vec2) -> &mut Self {
+        self.settle();
         let p = self.point_at(&self.get(role, label));
         self.scroll_at(p, delta)
     }
@@ -386,6 +405,7 @@ impl<'a, S> Harness<'a, S> {
     /// The widget with `role` and `label` dragged by `by` points.
     #[track_caller]
     pub fn drag(&mut self, role: Role, label: &str, by: Vec2) -> &mut Self {
+        self.settle();
         let p = self.point_at(&self.get(role, label));
         self.drag_at(p, p + by, 8)
     }

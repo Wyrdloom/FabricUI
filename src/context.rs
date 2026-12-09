@@ -84,6 +84,9 @@ pub struct FrameOutput {
     pub cursor: CursorIcon,
     /// Something is animating (caret blink, a pending tooltip): draw another frame soon.
     pub needs_repaint: bool,
+    /// A dialog or menu changed size this frame and is drawn again at once, placed by its new
+    /// size: what this frame placed in it may be a frame out of place (`dialog::settle`).
+    pub settling: bool,
     /// Draw another frame this many seconds after this one (by `UiInput::time`), even with
     /// nothing happening: glyphs or icons the atlas had no room for are tried again then
     /// (`Fonts::retry_wait`). `repaint_delay` gives it as a `Duration` to wait for.
