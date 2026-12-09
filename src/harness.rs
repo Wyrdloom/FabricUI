@@ -250,6 +250,26 @@ impl<'a, S> Harness<'a, S> {
         }
     }
 
+    /// The pointer moved onto the widget `find` gives, and moved again while that frame drew it elsewhere (as a
+    /// person aims again): where it is once the pointer's over it (2026-12-09: what loaded above a widget between the
+    /// frame read and the click moved it from under the click).
+    #[track_caller]
+    fn aim(&mut self, find: impl Fn(&Self) -> AccessNode) -> Vec2 {
+        self.settle();
+        let mut p = self.point_at(&find(self));
+        self.hover_at(p);
+        for _ in 0..crate::widgets::SETTLE {
+            let n = find(self);
+            let hit = self.ctx.memory.hit_rects.get(&n.id).copied().unwrap_or(n.rect);
+            if hit.contains(p) {
+                break;
+            }
+            p = self.point_at(&n);
+            self.hover_at(p);
+        }
+        p
+    }
+
     /// The pointer moved to `p`.
     pub fn hover_at(&mut self, p: Vec2) -> &mut Self {
         self.run(UiInput { pointer: Some(p), ..self.held() });
@@ -266,6 +286,11 @@ impl<'a, S> Harness<'a, S> {
 
     fn button_frames(&mut self, p: Vec2, secondary: bool) {
         self.hover_at(p);
+        self.press_frames(p, secondary);
+    }
+
+    /// The button pressed and released at `p` (the pointer already there), a frame each, and a frame after.
+    fn press_frames(&mut self, p: Vec2, secondary: bool) {
         let (down, up) = (ButtonState { down: true, pressed: true, released: false }, ButtonState { down: false, pressed: false, released: true });
         let base = self.held();
         let frame = |b: ButtonState| if secondary { UiInput { pointer: Some(p), secondary: b, ..base.clone() } } else { UiInput { pointer: Some(p), primary: b, ..base.clone() } };
@@ -283,17 +308,17 @@ impl<'a, S> Harness<'a, S> {
     /// A click on the widget with `role` and `label`.
     #[track_caller]
     pub fn click(&mut self, role: Role, label: &str) -> &mut Self {
-        self.settle();
-        let p = self.point_at(&self.get(role, label));
-        self.click_at(p)
+        let p = self.aim(|h| h.get(role, label));
+        self.press_frames(p, false);
+        self
     }
 
     /// A click on the widget labelled `label`, whatever its role.
     #[track_caller]
     pub fn click_label(&mut self, label: &str) -> &mut Self {
-        self.settle();
-        let p = self.point_at(&self.get_label(label));
-        self.click_at(p)
+        let p = self.aim(|h| h.get_label(label));
+        self.press_frames(p, false);
+        self
     }
 
     /// Two clicks on the widget in quick succession.
@@ -308,9 +333,8 @@ impl<'a, S> Harness<'a, S> {
     /// A click with the secondary (right) button on the widget: its context menu.
     #[track_caller]
     pub fn right_click(&mut self, role: Role, label: &str) -> &mut Self {
-        self.settle();
-        let p = self.point_at(&self.get(role, label));
-        self.button_frames(p, true);
+        let p = self.aim(|h| h.get(role, label));
+        self.press_frames(p, true);
         self
     }
 
@@ -490,6 +514,34 @@ impl<'a, S> Harness<'a, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A widget moved by what arrives above it as the pointer goes to it is aimed at again, where that frame drew
+    /// it, as a person would (2026-12-09: a status line arriving moved a button from under the click, which missed).
+    #[test]
+    fn a_widget_moved_as_the_pointer_goes_to_it_is_aimed_at_again() {
+        // (frames drawn, the frame the rows above it arrive, presses)
+        let mut h = Harness::new_state(
+            |ui, s: &mut (u32, u32, u32)| {
+                s.0 += 1;
+                if s.1 > 0 && s.0 >= s.1 {
+                    for i in 0..6 {
+                        ui.label(&format!("Arrived {i}"));
+                    }
+                }
+                if ui.button("Save").clicked() {
+                    s.2 += 1;
+                }
+            },
+            (0, 0, 0),
+        );
+        h.step();
+        // (They arrive in the frame the pointer moves there)
+        let next = h.state().0 + 1;
+        h.state_mut().1 = next;
+        h.click(Role::Button, "Save");
+        assert!(h.query(Role::Label, "Arrived 0").is_some(), "the rows arrived");
+        assert_eq!(h.state().2, 1);
+    }
 
     #[test]
     fn a_disabled_widget_can_be_clicked_to_show_nothing_happens() {
