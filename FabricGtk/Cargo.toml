@@ -1,6 +1,6 @@
 [package]
 name = "fabric_gtk"
-version = "0.1.64"
+version = "0.1.65"
 license.workspace = true
 edition = "2024"
 description = "Fabric UI in a GTK 3 window on Linux: frames drawn with wgpu into a drawing area, and GTK's input (IME too) turned into Fabric UI's."
@@ -31,7 +31,7 @@ fabric_ui.workspace = true
 # area asks for a device, and links nothing, so it's here without the `gtk` feature too.)
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
-wgpu = "29.0"
+wgpu = "31.0.1"
 
 [dev-dependencies]
 # The window example fills in what the bundled font lacks (Chinese, Japanese) from the system's

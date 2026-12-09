@@ -144,11 +144,11 @@ impl UiRenderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Quad>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &attributes,
-                }],
+                })],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -178,6 +178,7 @@ impl UiRenderer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let blank = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("FabricUI blank"),
@@ -200,7 +201,7 @@ impl UiRenderer {
             cmds: Vec::new(),
             screen_px: [1, 1],
             ppp: 1.0,
-            srgb_target: format.is_srgb(),
+            srgb_target: format.has_srgb_suffix(),
         }
     }
 
@@ -286,6 +287,7 @@ impl UiRenderer {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             queue.write_texture(texture.as_image_copy(), &image.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(image.width * 4), rows_per_image: Some(image.height) }, size);
             let bg = self.texture_bind_group(device, &texture.create_view(&Default::default()));
@@ -408,6 +410,7 @@ impl UiRenderer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let bind_group = self.texture_bind_group(device, &view);

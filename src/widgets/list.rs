@@ -324,6 +324,17 @@ fn row_height(h: f32, or: f32) -> f32 {
     [h, or].into_iter().find(|v| v.is_finite()).unwrap_or(1.0).clamp(1.0, MAX_ROW_HEIGHT)
 }
 
+/// Content no more than this past its view fits it: a scroll range that short is float rounding (content measured at a
+/// place that moves by a hair from frame to frame, a dialog centred by its own size), never something to scroll to, and
+/// showing a scrollbar for it shows and hides one frame after frame (2026-12-09, the Add Trigger dialog).
+pub(crate) const FITS_WITHIN: f64 = 0.5;
+
+/// How far content `content` long scrolls in a view `view` long: 0 when it fits, within `FITS_WITHIN`.
+pub(crate) fn scroll_range(content: f64, view: f64) -> f64 {
+    let over = content - view;
+    if over > FITS_WITHIN { over } else { 0.0 }
+}
+
 /// `offset` kept to `0..=max` (`max` is never below 0), and back to the top when it isn't a
 /// number.
 pub(crate) fn clamp_offset<T: Into<f64> + Copy>(offset: f64, max: T) -> f64 {
@@ -623,7 +634,7 @@ impl Ui<'_> {
             if bottom > top { ((top - view.min.y) as f64, bottom - top) } else { (0.0, h) }
         };
         let page = ((sight_h / est).floor() as usize).max(1);
-        let max_offset = (content_h - h as f64).max(0.0);
+        let max_offset = scroll_range(content_h, h as f64);
         // A page from row `f` of a measured list, by the heights of the rows in sight: down, the
         // row at the sight's bottom with `f` at its top; up, the row at its top with `f` at its
         // bottom (one row at least), and no further than the rows `seen`. It's found after the
@@ -1034,7 +1045,7 @@ impl Ui<'_> {
         // for the scrollbar, when they no longer fit)
         let (content_h, max_offset) = if measured && remeasured {
             let content_h = top_of(&st, total);
-            let max = (content_h - h as f64).max(0.0);
+            let max = scroll_range(content_h, h as f64);
             if max != max_offset {
                 self.ctx.output.needs_repaint = true;
             }

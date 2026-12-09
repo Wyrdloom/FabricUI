@@ -85,6 +85,23 @@ struct DialogState {
     /// Its content's height changed last frame: scrolling, the widget focused in it is kept in
     /// view when it was in view, never pulled back when scrolled out of it.
     grew: bool,
+    /// Where its top left was placed last frame (None: not since it opened), kept while a new
+    /// placement is less than a pixel from it (`placed`).
+    placed: Option<Vec2>,
+}
+
+/// Where a dialog whose top left would be `centred` goes, on whole pixels of `ppp` per point,
+/// staying at `last` (where it went last frame) while that's less than a pixel away. Its size is
+/// measured from where it's placed, and it's placed by its size, so placed as it is it moved by
+/// a ten-thousandth of a point and back every frame (2026-12-09: the Add Trigger dialog, its
+/// fields' scrollbar showing every other frame).
+fn placed(centred: Vec2, ppp: f32, last: Option<Vec2>) -> Vec2 {
+    let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let snapped = vec2((centred.x * ppp).round() / ppp, (centred.y * ppp).round() / ppp);
+    match last {
+        Some(l) if (l.x - centred.x).abs() * ppp < 1.0 && (l.y - centred.y).abs() * ppp < 1.0 => l,
+        _ => snapped,
+    }
 }
 
 /// Frames in a row a dialog or menu whose size changed is drawn again for, placed by the size it
@@ -321,7 +338,7 @@ impl<'a> Dialog<'a> {
         let theme = ui.theme().clone();
         let screen = ui.ctx.window_rect().unwrap_or_else(|| ui.max_rect());
         let w = self.width.min(screen.width() - 32.0).max(120.0);
-        let pos = (screen.center() - vec2(w, st.size.y) * 0.5).max(screen.min + vec2(16.0, 16.0));
+        let pos = placed((screen.center() - vec2(w, st.size.y) * 0.5).max(screen.min + vec2(16.0, 16.0)), ui.ctx.pixels_per_point(), st.placed);
         let pad = theme.group_padding * 1.5;
         // Its content takes no more than the window has room for below its title bar; taller,
         // it scrolls, so the widgets past the window's bottom can be scrolled to (2026-12-03)
@@ -419,6 +436,7 @@ impl<'a> Dialog<'a> {
         ui.ctx.output.needs_repaint |= again || scrolls_changed(content, max_h, scrolls);
         ui.ctx.output.settling |= again;
         st.size = frame.size();
+        st.placed = Some(pos);
         closed |= std::mem::take(&mut st.close);
         // Escape, when it holds focus, or nothing has focus and it's on top (rule 5). (After its
         // content, so a menu open in it takes Escape first; in its own scope, as a modal dialog
@@ -1607,6 +1625,44 @@ mod tests {
         h.step();
         assert_eq!(h.get(Role::Dialog, "Fill").rect, settled, "where it stays");
         assert!(in_window(settled));
+    }
+
+    /// An idle dialog stays exactly where it settled, frame after frame, at any window size and scale: placed by its
+    /// own size, which is measured from where it was placed, it moved by a ten-thousandth of a point and back every
+    /// frame (2026-12-09: the Add Trigger dialog, whose fields' scroll area then showed its scrollbar every other frame).
+    #[test]
+    fn an_idle_dialog_keeps_the_same_place_frame_after_frame() {
+        use crate::geom::vec2;
+        let mut wobbled = Vec::new();
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for at in 0..60 {
+                let (height, rows) = (500.0 + at as f32 * 7.37, 3 + at % 9);
+                let mut h = Harness::new_state(
+                    move |ui, open: &mut bool| {
+                        super::Dialog::new("Placed").show(ui, open, |ui| {
+                            for i in 0..rows {
+                                ui.label(&format!("Row {i} of what it holds"));
+                            }
+                            ui.add_space(0.37 * rows as f32);
+                            ui.button("Done");
+                        });
+                    },
+                    true,
+                );
+                h.ctx().set_pixels_per_point(ppp);
+                h.set_size(vec2(900.0, height)).steps(2 * super::SETTLE as usize + 4);
+                let settled = h.get(Role::Dialog, "Placed").rect;
+                for _ in 0..12 {
+                    h.step();
+                    let now = h.get(Role::Dialog, "Placed").rect;
+                    if now != settled {
+                        wobbled.push((ppp, height, rows, settled, now));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(wobbled.is_empty(), "moved while idle: {wobbled:?}");
     }
 
     #[test]

@@ -97,6 +97,7 @@ fn register_blue(image: &mut OffscreenRenderer) -> TextureId {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     queue.write_texture(blue.as_image_copy(), &[0, 0, 255, 255], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
     image.renderer(0).register_texture(&device, &blue.create_view(&Default::default()))

@@ -73,6 +73,7 @@ impl Presenter {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: FORMAT,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: 1,
             height: 1,
             present_mode: present_mode(&caps.present_modes),
@@ -159,7 +160,7 @@ impl Presenter {
         queue.submit([encoder.finish()]);
         self.sub.set_buffer_scale(scale);
         before_commit(&self.sub);
-        texture.present();
+        queue.present(texture);
         self.presented = Some((pixels, scale));
         Ok(())
     }

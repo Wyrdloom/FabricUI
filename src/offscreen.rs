@@ -257,11 +257,18 @@ impl OffscreenRenderer {
             target.buffer.unmap();
             return Err(OffscreenError::Readback);
         }
-        {
-            let data = target.buffer.slice(..).get_mapped_range();
-            unpad_rows(&data, stride as usize, size[0] as usize * 4, size[1] as usize, &mut self.pixels);
-        }
+        // (A mapped range that can't be read is a failed read back too)
+        let read = match target.buffer.slice(..).get_mapped_range() {
+            Ok(data) => {
+                unpad_rows(&data, stride as usize, size[0] as usize * 4, size[1] as usize, &mut self.pixels);
+                true
+            }
+            Err(_) => false,
+        };
         target.buffer.unmap();
+        if !read {
+            return Err(OffscreenError::Readback);
+        }
         Ok(&self.pixels)
     }
 }
@@ -363,6 +370,7 @@ fn make_target(device: &wgpu::Device, size: [u32; 2], stride: u32, buffer_size: 
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {

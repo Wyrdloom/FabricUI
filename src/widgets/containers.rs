@@ -420,7 +420,7 @@ impl Ui<'_> {
             (r, child.used_rect())
         };
         st.content_height = if used.height() > 0.0 { used.max.y - content_rect.min.y } else { 0.0 };
-        let max_offset = (st.content_height - h).max(0.0);
+        let max_offset = super::list::scroll_range(st.content_height as f64, h as f64) as f32;
         // Something in it asked to be brought into view (a tree's item moved to with a key);
         // behind an open modal dialog, nothing scrolls, and the request goes to no area round it
         if let Some(want) = self.take_scroll_request(requests).filter(|_| !self.behind_modal()) {
@@ -464,7 +464,7 @@ impl Ui<'_> {
         let start = self.cursor();
         let view_w = self.available_width().max(1.0);
         let content_w = if content_w.is_finite() { content_w.max(0.0) } else { view_w };
-        let max_offset = (content_w - view_w).max(0.0);
+        let max_offset = super::list::scroll_range(content_w as f64, view_w as f64) as f32;
         let mut st = *self.ctx.state::<SideScrollState>(id);
         if !st.offset.is_finite() {
             st.offset = 0.0;
@@ -581,6 +581,39 @@ mod tests {
             h.type_text("abc");
             assert_eq!(h.state(), "abc", "sideways: {side}");
         }
+    }
+
+    /// A fitted scroll area whose content fits, but measures a hair taller or shorter from frame to frame (float
+    /// rounding, as in a dialog centred by its own size), never scrolls: the wheel over it goes to the area round it
+    /// every frame, and nothing asks for frames while idle (2026-12-09: the Add Trigger dialog's scrollbar showed and
+    /// hid frame after frame, the area scrolling a thousandth of a point whenever its content measured that taller).
+    #[test]
+    fn a_fitted_area_whose_content_differs_only_by_rounding_never_scrolls() {
+        use crate::harness::Harness;
+        use crate::input::UiInput;
+        let mut h = Harness::new_state(
+            |ui, frame: &mut u32| {
+                *frame += 1;
+                ui.scroll_area("outer", 200.0, |ui| {
+                    ui.label("Top");
+                    ui.scroll_area_fitted("fields", 150.0, |ui| {
+                        ui.allocate(crate::geom::vec2(10.0, if frame.is_multiple_of(2) { 100.001 } else { 100.0 }));
+                    });
+                    ui.allocate(crate::geom::vec2(10.0, 600.0));
+                });
+            },
+            0,
+        );
+        h.set_size(crate::geom::vec2(400.0, 300.0)).steps(4);
+        assert!(!h.step().needs_repaint && !h.step().needs_repaint, "idle, it asks for no frames");
+        let top = h.get_label("Top").rect.min.y;
+        let over = top + h.get_label("Top").rect.height() + 50.0;
+        for _ in 0..8 {
+            h.run(UiInput { pointer: Some(crate::geom::vec2(100.0, over)), wheel: crate::geom::vec2(0.0, -10.0), ..Default::default() });
+        }
+        h.step();
+        let moved = top - h.get_label("Top").rect.min.y;
+        assert!((moved - 80.0).abs() < 0.5, "every turn of the wheel scrolled the area round it: {moved}");
     }
 
     /// Fitted boxes are as wide as what's in each, side by side while they fit, and the next goes to a row of its

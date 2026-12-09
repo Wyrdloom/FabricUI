@@ -416,7 +416,7 @@ impl App {
             gpu.renderer.paint(&mut pass, [gpu.config.width, gpu.config.height]);
         }
         gpu.queue.submit([enc.finish()]);
-        frame.present();
+        gpu.queue.present(frame);
         // (Keys pressed with other modifiers, or after Tab, wait for a frame of their own)
         if out.needs_repaint || self.input.has_events() {
             gpu.window.request_redraw();
@@ -530,6 +530,7 @@ impl ApplicationHandler for App {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: caps.formats[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,

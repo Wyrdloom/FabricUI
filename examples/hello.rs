@@ -92,7 +92,7 @@ impl App {
             gpu.renderer.paint(&mut pass, target);
         }
         gpu.queue.submit([encoder.finish()]);
-        frame.present();
+        gpu.queue.present(frame);
         // A caret blinking or a tooltip waiting, or input waiting for a frame of its own (a key
         // after Tab, or pressed with other modifiers): draw again soon
         if out.needs_repaint || self.input.has_events() {
@@ -130,6 +130,7 @@ impl ApplicationHandler for App {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: caps.formats[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,

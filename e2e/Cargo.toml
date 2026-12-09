@@ -17,8 +17,8 @@ path = "src/lib.rs"
 [dev-dependencies]
 fabric_text = { workspace = true, features = ["system-fonts"] }
 fabric_ui = { workspace = true, features = ["winit"] }
-pollster = "0.4"
-wgpu = "29.0"
+pollster = "1.0.3"
+wgpu = "31.0.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 fabric_gtk = { path = "../FabricGtk", features = ["e2e"] }

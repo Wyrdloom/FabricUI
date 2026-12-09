@@ -1,6 +1,6 @@
 [package]
 name = "fabric_ui"
-version = "0.1.90"
+version = "0.1.91"
 # Its tests' font, in the package, is under the SIL Open Font License 1.1 (tests/fonts/OFL-1.1.txt)
 license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
@@ -33,7 +33,7 @@ fabric_jpeg = { path = "FabricJpeg", version = "0.1.56" }
 fabric_png = { path = "FabricPng", version = "0.1.57" }
 fabric_shape = { path = "FabricShape", version = "0.1.58" }
 fabric_text = { path = "FabricText", version = "0.1.62" }
-fabric_ui = { path = ".", version = "0.1.90", default-features = false }
+fabric_ui = { path = ".", version = "0.1.91", default-features = false }
 fabric_unicode = { path = "FabricUnicode", version = "0.1.57" }
 fabric_webp = { path = "FabricWebp", version = "0.1.57" }
 
@@ -80,7 +80,7 @@ bytemuck = { version = "1.13", features = ["derive"] }
 fabric_font.workspace = true
 fabric_geom.workspace = true
 fabric_text.workspace = true
-wgpu = "29.0"
+wgpu = "31.0.1"
 winit = { version = "0.30", optional = true }
 
 # On macOS, to tell AppKit's input method to drop what it's composing when focus moves between
@@ -89,7 +89,7 @@ winit = { version = "0.30", optional = true }
 objc2 = { version = "0.5", optional = true }
 
 [dev-dependencies]
-pollster = "0.4"
+pollster = "1.0.3"
 winit = "0.30"
 
 # docs.rs documents every feature
