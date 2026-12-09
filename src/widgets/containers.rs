@@ -420,6 +420,10 @@ impl Ui<'_> {
             (r, child.used_rect())
         };
         st.content_height = if used.height() > 0.0 { used.max.y - content_rect.min.y } else { 0.0 };
+        // (Room at its end for what's covered at its bottom, so its last lines scroll up clear of it)
+        if let Some(y) = self.ctx.covered_below().filter(|y| view.max.y > *y && st.content_height > 0.0) {
+            st.content_height += view.max.y - y;
+        }
         let max_offset = super::list::scroll_range(st.content_height as f64, h as f64) as f32;
         // Something in it asked to be brought into view (a tree's item moved to with a key);
         // behind an open modal dialog, nothing scrolls, and the request goes to no area round it
@@ -614,6 +618,40 @@ mod tests {
         h.step();
         let moved = top - h.get_label("Top").rect.min.y;
         assert!((moved - 80.0).abs() < 0.5, "every turn of the wheel scrolled the area round it: {moved}");
+    }
+
+    /// With something over the bottom of the UI (`Context::set_covered_below`), a scroll area reaching under it has as
+    /// much more room at its end, so its last line scrolls up clear of what covers it; scrolled all the way, it ends
+    /// above that line rather than under it.
+    #[test]
+    fn a_scroll_area_under_a_covered_bottom_scrolls_its_end_clear_of_it() {
+        use crate::harness::Harness;
+        use crate::input::UiInput;
+        let mut h = Harness::new_state(
+            |ui, covered: &mut bool| {
+                let below = ui.max_rect().max.y - 50.0;
+                ui.ctx().set_covered_below(covered.then_some(below));
+                ui.scroll_area("page", f32::INFINITY, |ui| {
+                    for n in 0..60 {
+                        ui.label(&format!("Line {n}"));
+                    }
+                });
+                ui.ctx().set_covered_below(None);
+            },
+            true,
+        );
+        h.set_size(crate::geom::vec2(400.0, 300.0)).steps(2);
+        for _ in 0..40 {
+            h.run(UiInput { pointer: Some(crate::geom::vec2(100.0, 100.0)), wheel: crate::geom::vec2(0.0, -400.0), ..Default::default() });
+        }
+        h.step();
+        let last = h.get_label("Line 59").rect;
+        assert!(last.max.y <= 250.0 + 0.5, "the last line clear of what covers the bottom: {last:?}");
+        // Uncovered, it scrolls only to its end, at the bottom
+        *h.state_mut() = false;
+        h.steps(2);
+        let last = h.get_label("Line 59").rect;
+        assert!(last.max.y > 250.0, "no room added: {last:?}");
     }
 
     /// Fitted boxes are as wide as what's in each, side by side while they fit, and the next goes to a row of its

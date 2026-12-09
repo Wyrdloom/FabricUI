@@ -1,6 +1,6 @@
 [package]
 name = "fabric_gtk"
-version = "0.1.65"
+version = "0.1.66"
 license.workspace = true
 edition = "2024"
 description = "Fabric UI in a GTK 3 window on Linux: frames drawn with wgpu into a drawing area, and GTK's input (IME too) turned into Fabric UI's."
@@ -30,7 +30,7 @@ fabric_ui.workspace = true
 # there still works; apps add the crate on Linux alone. (wgpu loads the GPU's drivers only when an
 # area asks for a device, and links nothing, so it's here without the `gtk` feature too.)
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = { version = "0.18", optional = true }
+gtk = { version = "0.19.0", optional = true }
 wgpu = "31.0.1"
 
 [dev-dependencies]

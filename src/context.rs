@@ -379,6 +379,8 @@ pub struct Context {
     heading_family_found: Option<(&'static [&'static str], Option<crate::text::FontId>, u64)>,
     /// Popups are drawn on their own (`FrameOutput::popups`), not in the frame.
     separate_popups: bool,
+    /// Where something drawn over the UI covers it from, down (`set_covered_below`).
+    covered_below: Option<f32>,
     /// The whole window, in the frame's points, as the host gives it (`set_window_rect`).
     host_window: Option<Rect>,
     /// Input events given for a frame that wait for the frames after it (see `begin_frame`).
@@ -449,6 +451,7 @@ impl Context {
             tab_wraps: true,
             heading_family_found: None,
             separate_popups: false,
+            covered_below: None,
             host_window: None,
             held_input: crate::input::InputQueue::new(),
             images: LoadedImages::default(),
@@ -503,6 +506,18 @@ impl Context {
     /// pointer over one comes back as `UiInput::popup_pointer`.
     pub fn set_separate_popups(&mut self, on: bool) {
         self.separate_popups = on;
+    }
+
+    /// Something over the UI (a logo standing up out of a bar under it) covers it from `y` (in the frame's points)
+    /// down, until set to None: a scroll area whose view reaches below `y` has that much more room at its end, so what's
+    /// at its bottom can be scrolled up clear of it. Set it before drawing what it covers, and None after.
+    pub fn set_covered_below(&mut self, y: Option<f32>) {
+        self.covered_below = y.filter(|y| y.is_finite());
+    }
+
+    /// Where something over the UI covers it from (`set_covered_below`).
+    pub fn covered_below(&self) -> Option<f32> {
+        self.covered_below
     }
 
     /// Whether popups are drawn on their own (`set_separate_popups`).
