@@ -457,6 +457,7 @@ impl Draw<'_> {
         let (head_bg, head_ink) = self.style.table_head.unwrap_or((theme.text.alpha(0.08), theme.strong_text));
         let code = self.style.table_code;
         let item_y = theme.item_spacing.y;
+        let mut whole: Option<Rect> = None;
         for (r, row) in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).enumerate() {
             let bg = match r {
                 0 => head_bg,
@@ -498,9 +499,20 @@ impl Draw<'_> {
                     })
                 })
             });
-            // (A line under each row)
+            // (A line under each row, and between its cells)
             ui.paint_rect(Rect::from_min_size(vec2(rect.min.x, rect.max.y - 1.0), vec2(rect.width(), 1.0)), theme.separator, 0.0);
+            let mut x = rect.min.x;
+            for width in widths.iter().take(cols - 1) {
+                x += width + spacing / 2.0;
+                ui.paint_rect(Rect::from_min_max(vec2(x - 0.5, rect.min.y), vec2(x + 0.5, rect.max.y)), theme.separator, 0.0);
+                x += spacing / 2.0;
+            }
+            whole = Some(whole.map_or(rect, |w| w.union(&rect)));
             ui.add_space(-item_y);
+        }
+        // (And round the whole table)
+        if let Some(whole) = whole {
+            ui.paint_stroke(whole, theme.separator, 0.0, 1.0);
         }
         ui.add_space(item_y);
     }

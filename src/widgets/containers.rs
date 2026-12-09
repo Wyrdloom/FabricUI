@@ -71,6 +71,8 @@ pub(crate) struct ScrollState {
     offset: f32,
     content_height: f32,
     drag_start_offset: f32,
+    /// Its content has been drawn and measured once (`scroll_area_fitted` sizes itself to it from then).
+    measured: bool,
 }
 
 /// A scroll area `view` whose content was drawn scrolled to `offset` (of `max_offset`: past it
@@ -300,6 +302,24 @@ impl Ui<'_> {
         // widgets after it)
         let body = self.section_body(id, id, open, |ui| ui.with_access_parent(id, |ui| ui.push_id(id, |ui| ui.indent(f))));
         CollapsingResponse { header, body, open }
+    }
+
+    /// `scroll_area`, but only as tall as its content (measured when last drawn), at most
+    /// `most` points (`f32::INFINITY`: down to the bottom of this UI), scrolling past that: a
+    /// dialog's fields that need a few rows take a few rows. Content that grows or shrinks asks
+    /// for a frame, so the area follows it at once.
+    pub fn scroll_area_fitted<R>(&mut self, id_source: impl Hash, most: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let id = self.make_id(("scroll", &id_source));
+        let most = if most.is_finite() { most.max(0.0) } else { self.fill_height() };
+        let before = *self.ctx.state::<ScrollState>(id);
+        let height = if before.measured && before.content_height.is_finite() { before.content_height.min(most) } else { most };
+        let r = self.scroll_area(id_source, height, f);
+        let after = *self.ctx.state::<ScrollState>(id);
+        if !before.measured || (after.content_height.min(most) - height).abs() > 0.5 {
+            self.request_repaint();
+        }
+        self.ctx.state::<ScrollState>(id).measured = true;
+        r
     }
 
     /// A region `height` points tall (`f32::INFINITY` = down to the bottom of this UI) whose
@@ -1119,6 +1139,33 @@ mod tests {
 
     /// A scroll area filling the height left inside another is as tall as the outer one shows
     /// (not the million points its content goes down), so it scrolls its own content.
+    /// A fitted scroll area is as tall as its content, up to its most, then scrolls; it follows its content as it
+    /// grows and shrinks.
+    #[test]
+    fn a_fitted_scroll_area_is_as_tall_as_its_content_up_to_its_most() {
+        let rows = std::rc::Rc::new(std::cell::Cell::new(3usize));
+        let n = rows.clone();
+        let mut h = crate::Harness::new(move |ui| {
+            ui.scroll_area_fitted("fitted", 400.0, |ui| {
+                for i in 0..n.get() {
+                    ui.label(&format!("Row {i}"));
+                }
+            });
+            ui.label("After");
+        });
+        h.set_size(vec2(400.0, 1000.0)).steps(3);
+        let last = h.get_label("Row 2").rect;
+        let after = h.get_label("After").rect;
+        assert!(after.min.y >= last.max.y && after.min.y - last.max.y < 30.0, "just below its content: {last:?} {after:?}");
+        rows.set(100);
+        h.steps(3);
+        let after = h.get_label("After").rect;
+        assert!(after.min.y > 400.0 && after.min.y < 440.0, "no taller than its most: {after:?}");
+        rows.set(1);
+        h.steps(3);
+        assert!(h.get_label("After").rect.min.y < 60.0, "shrinks with its content");
+    }
+
     #[test]
     fn a_scroll_area_filling_another_scrolls_its_own_content() {
         let mut h = crate::harness::Harness::new(|ui| {

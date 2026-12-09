@@ -530,6 +530,11 @@ impl Ui<'_> {
                 let top = ui.cursor();
                 // (Column 0's left)
                 let left = row.rect.min.x - side_offset;
+                // Every other row a shade apart, under its cells (a row chosen keeps the list's highlight)
+                let rows_rect = Rect::from_min_max(row.rect.min, vec2(rows_right, row.rect.max.y));
+                if row.index % 2 == 1 && !row.selected {
+                    ui.paint_rect(rows_rect, stripe(&theme), 0.0);
+                }
                 // Lays out cell `k` at `x`, drawn when `seen` (otherwise only measured), and
                 // returns its bottom (none when it has nothing in it)
                 let mut lay = |ui: &mut Ui, k: usize, x: f32, seen: bool| -> Option<f32> {
@@ -635,6 +640,16 @@ impl Ui<'_> {
                     };
                     bottom = bottom.max(used.max.y + 4.0);
                 }
+                // Its cells' borders: a line between each column, and one under the row
+                let line = theme.separator;
+                let mut x = left + (first_x - (start.x - side_offset));
+                for &cw in widths.iter().take(end_col).skip(first_col) {
+                    x += cw;
+                    if x < rows_right - 0.5 {
+                        ui.paint_rect(Rect::from_min_max(vec2(x - 0.5, rows_rect.min.y), vec2(x + 0.5, rows_rect.max.y)), line, 0.0);
+                    }
+                }
+                ui.paint_rect(Rect::from_min_max(vec2(rows_rect.min.x, rows_rect.max.y - 1.0), rows_rect.max), line, 0.0);
                 ui.reserve(Rect::from_min_max(top, vec2(top.x + 1.0, bottom)));
             })
         });
@@ -668,9 +683,17 @@ impl Ui<'_> {
         }
         *self.ctx.state::<SideScroll>(side_id) = side;
         let used = self.used_rect();
+        // The table's border, round its header and rows
+        let rows_bottom = out.list.response.rect.max.y.max(header.max.y);
+        self.paint_stroke(Rect::from_min_max(start, vec2(rows_right, rows_bottom)), theme.separator, theme.radius, 1.0);
         self.set_access_rect(id, Rect::from_min_max(start, vec2(start.x + w, used.max.y)));
         out
     }
+}
+
+/// The shade every other row of a table is drawn on: the text's colour over the rows, faintly.
+pub(crate) fn stripe(theme: &crate::theme::Theme) -> crate::geom::Color {
+    theme.text.alpha(0.05)
 }
 
 #[cfg(test)]
