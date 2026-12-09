@@ -462,6 +462,8 @@ pub struct EditorView {
 }
 
 pub struct CodeEditor {
+    /// The text's revision (`revision`): taken afresh from `REVISIONS` whenever the text changes.
+    revision: u64,
     /// The editor's own keymap, used while the app's (`Context::keymap`) has none of its actions; its chord state.
     keys: crate::keymap::Keymap,
     lines: Vec<String>,
@@ -560,6 +562,10 @@ impl CodeEditor {
     }
 }
 
+/// Revisions handed out, by every editor: one is never handed out twice, so two editors' (or an editor's before
+/// `set_text`) never match.
+static REVISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Default for CodeEditor {
     fn default() -> Self {
         CodeEditor::new("")
@@ -567,9 +573,22 @@ impl Default for CodeEditor {
 }
 
 impl CodeEditor {
+    /// The text's revision: a number that changes whenever the text does (an edit, undo, redo or `set_text`) and
+    /// never otherwise, and that no other editor's text ever has. What an app keeps from the text (matches found,
+    /// an outline) is kept until it changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The text changed: a revision no editor had before.
+    fn revised(&mut self) {
+        self.revision = REVISIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// An editor showing `text` (`\r\n` and `\r` read as `\n`), as saved.
     pub fn new(text: &str) -> CodeEditor {
         let mut e = CodeEditor {
+            revision: 0,
             keys: own_keys(),
             lines: vec![String::new()],
             sels: vec![Selection::default()],
@@ -611,6 +630,7 @@ impl CodeEditor {
     pub fn set_text(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         self.lines = text.split('\n').map(String::from).collect();
+        self.revised();
         self.indent = text::detect_indent(&self.lines);
         self.sels = vec![Selection::default()];
         self.primary = 0;

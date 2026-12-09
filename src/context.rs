@@ -388,10 +388,31 @@ pub struct Context {
     /// The selection of text outside fields (labels, headings, rich text), shared by them all.
     pub(crate) text_select: crate::widgets::TextSelect,
     next_image: u32,
+    /// Images let go of where no frame is drawn (`image_freer`), freed as the next frame begins.
+    let_go: ImageFreer,
     /// Each frame takes all the events it's given (for tests of a widget's own handling of
     /// several keys in one frame).
     #[cfg(test)]
     pub(crate) whole_input: bool,
+}
+
+/// Frees images of the context it came from (`Context::image_freer`) from where no frame is drawn, such as an
+/// owner of images being dropped: each is freed as that context's next frame begins. Kept by an owner, freeing
+/// through it never reaches another context's images, and freeing one twice, or one already freed, does nothing.
+#[derive(Clone, Default)]
+pub struct ImageFreer(Arc<std::sync::Mutex<Vec<crate::paint::TextureId>>>);
+
+impl ImageFreer {
+    /// Frees `id` as its context's next frame begins.
+    pub fn free(&self, id: crate::paint::TextureId) {
+        if let Ok(mut ids) = self.0.lock() {
+            ids.push(id);
+        }
+    }
+
+    fn take(&self) -> Vec<crate::paint::TextureId> {
+        self.0.lock().map(|mut ids| std::mem::take(&mut *ids)).unwrap_or_default()
+    }
 }
 
 impl Default for Context {
@@ -433,6 +454,7 @@ impl Context {
             images: LoadedImages::default(),
             text_select: Default::default(),
             next_image: LOADED_IMAGE_IDS,
+            let_go: ImageFreer::default(),
             #[cfg(test)]
             whole_input: false,
         }
@@ -461,6 +483,11 @@ impl Context {
         self.next_image = after(id);
         Arc::make_mut(&mut self.images).insert(id, Arc::new(ImageData { width, height, rgba }));
         Some(crate::paint::TextureId(id))
+    }
+
+    /// Frees this context's images from where no frame is drawn (`ImageFreer`).
+    pub fn image_freer(&self) -> ImageFreer {
+        self.let_go.clone()
     }
 
     /// Drops an image `load_image` gave: renderers drop its texture with the next frame.
@@ -593,6 +620,10 @@ impl Context {
     /// movement that waited: it sees the pointer where that was, and its clicks are timed by
     /// the frame they were given in (`UiInput::button_time`), while its time stays this frame's.
     pub fn begin_frame(&mut self, input: UiInput) {
+        // (Images let go of since the last frame: still loaded until now, so no image loaded meanwhile took an id)
+        for id in self.let_go.take() {
+            self.free_image(id);
+        }
         self.memory.frame += 1;
         self.memory.in_frame = true;
         self.input = self.frame_input(input);
@@ -2356,6 +2387,25 @@ mod tests {
         ctx.free_image(a);
         let out = ctx.run(UiInput::default(), screen, |_| {});
         assert_eq!(out.images.keys().copied().collect::<Vec<_>>(), vec![b.0]);
+    }
+
+    /// An owner of images dropped where no frame is drawn frees them through the freer it kept: gone with the next
+    /// frame, and never another context's image of the same id.
+    #[test]
+    fn images_let_go_of_outside_a_frame_go_with_the_next() {
+        let (mut ctx, mut other) = (Context::new(), Context::new());
+        let a = ctx.load_image(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let b = ctx.load_image(1, 1, vec![5, 6, 7, 8]).unwrap();
+        let theirs = other.load_image(1, 1, vec![0; 4]).unwrap();
+        assert_eq!(theirs, a, "the same id in another context");
+        let freer = ctx.image_freer();
+        freer.free(a);
+        freer.free(a);
+        let screen = Rect::from_min_size(Vec2::ZERO, crate::geom::vec2(10.0, 10.0));
+        let out = ctx.run(UiInput::default(), screen, |_| {});
+        assert_eq!(out.images.keys().copied().collect::<Vec<_>>(), vec![b.0]);
+        let out = other.run(UiInput::default(), screen, |_| {});
+        assert_eq!(out.images.keys().copied().collect::<Vec<_>>(), vec![theirs.0], "another context's kept");
     }
 
     /// A drag source A and a drop target below it, logging what's dropped.

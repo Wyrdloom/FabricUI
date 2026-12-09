@@ -142,6 +142,7 @@ impl CodeEditor {
         let old_lens: Vec<usize> = if self.wrapping.is_some() { in_place.iter().map(|&(old, ..)| self.lines[old].len()).collect() } else { Vec::new() };
         self.count_widths(changes, false);
         let (first, last_old, last_new) = text::apply_changes(&mut self.lines, changes);
+        self.revised();
         self.shift_columns(first, last_old, last_new, &in_place);
         self.count_widths(&inverse, true);
         super::count(super::Count::DiagnosticMoves, self.diagnostics.len() * 2);
@@ -1021,6 +1022,29 @@ mod tests {
 
     fn heads(e: &CodeEditor) -> Vec<(usize, usize)> {
         e.selections().iter().map(|s| (s.head.line, s.head.ch)).collect()
+    }
+
+    /// An app keeps what it reads from the text (matches found) until the revision changes: it changes with every
+    /// edit, undo, redo and new text, never with the carets, and two editors never share one.
+    #[test]
+    fn the_revision_changes_with_the_text_only() {
+        let mut e = ed("ab\ncd");
+        let mut seen = vec![e.revision()];
+        let changed = |seen: &mut Vec<u64>, e: &CodeEditor, what: &str| {
+            assert!(!seen.contains(&e.revision()), "{what} gives a new revision");
+            seen.push(e.revision());
+        };
+        carets(&mut e, &[(1, 1)]);
+        assert_eq!(Some(&e.revision()), seen.last(), "carets moving leave it");
+        e.type_text("x", 0.0);
+        changed(&mut seen, &e, "typing");
+        e.undo();
+        changed(&mut seen, &e, "undo");
+        e.redo();
+        changed(&mut seen, &e, "redo");
+        e.set_text("ab\ncd");
+        changed(&mut seen, &e, "new text, even the same");
+        assert_ne!(ed("ab\ncd").revision(), ed("ab\ncd").revision(), "two editors never share one");
     }
 
     #[test]
