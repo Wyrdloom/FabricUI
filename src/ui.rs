@@ -542,6 +542,19 @@ impl<'a> Ui<'a> {
             self.ctx.memory.active_dragged = false;
         }
         self.note_scope(id);
+        // A press held on a widget whose id changed while held (something new drawn before it between press and
+        // release) stays with it: the widget drawn where it was pressed, under the pointer, before its old id is
+        // (2026-12-09: a video's first picture coming in between the press and release of Play lost the click)
+        if (sense.click || sense.drag) && !blocked {
+            let mem = &mut self.ctx.memory;
+            // (Its old id taken by another widget elsewhere, it isn't seen: only where it was pressed)
+            if mem.active == Some(id) && mem.active_rect == rect {
+                mem.active_seen = true;
+            } else if mem.active != Some(id) && mem.active.is_some() && !mem.active_seen && mem.active_rect == rect && self.enabled && self.ctx.input.pointer.is_some_and(|p| rect.contains(p) && self.clip.contains(p)) {
+                mem.active = Some(id);
+                mem.active_seen = true;
+            }
+        }
         let input = &self.ctx.input;
         let mem = &mut self.ctx.memory;
         let mut r = Response { id, rect, enabled: self.enabled, ..Default::default() };
@@ -596,6 +609,8 @@ impl<'a> Ui<'a> {
             mem.active_secondary = false;
             mem.active_dragged = false;
             mem.drag_origin = pointer.unwrap_or_default();
+            mem.active_rect = rect;
+            mem.active_seen = true;
             mem.press_time = input.click_time();
             mem.press_number = mem.presses;
             r.pressed = true;
@@ -613,6 +628,8 @@ impl<'a> Ui<'a> {
             mem.active_secondary = true;
             mem.active_dragged = false;
             mem.drag_origin = pointer.unwrap_or_default();
+            mem.active_rect = rect;
+            mem.active_seen = true;
         }
         // A secondary press held on a drag widget is a drag once the pointer goes past the
         // threshold from where it was pressed (a slider's fine adjustment), in a frame it's held
@@ -1344,6 +1361,44 @@ mod tests {
         assert!(d.min.x > c.max.x);
         let next = ui.allocate(vec2(10.0, 10.0));
         assert!(next.min.y >= d.max.y, "the row's height is reserved");
+    }
+
+    #[test]
+    fn a_click_stays_with_its_widget_when_something_drawn_before_it_changes_its_id() {
+        let mut ctx = Context::new();
+        let other = Rect::from_min_size(vec2(10.0, 100.0), vec2(50.0, 20.0));
+        let r = Rect::from_min_size(vec2(10.0, 10.0), vec2(50.0, 20.0));
+        let (mut clicked, mut other_clicked) = (false, false);
+        // Pressed on it
+        frame(&mut ctx, vec2(20.0, 15.0), true, false, |ui| {
+            let id = ui.next_id();
+            clicked |= ui.interact(r, id, Sense::CLICK).clicked;
+            let id = ui.next_id();
+            other_clicked |= ui.interact(other, id, Sense::CLICK).clicked;
+        });
+        // Let go on it, with another button now drawn before it under the id it had (a picture or line come in)
+        frame(&mut ctx, vec2(20.0, 15.0), false, true, |ui| {
+            let id = ui.next_id();
+            other_clicked |= ui.interact(other, id, Sense::CLICK).clicked;
+            let id = ui.next_id();
+            clicked |= ui.interact(r, id, Sense::CLICK).clicked;
+        });
+        assert!(clicked, "the widget pressed is clicked");
+        assert!(!other_clicked);
+        // Pressed on it, then let go where another widget was drawn in its place: nothing moves the press there
+        let (mut clicked, mut moved) = (false, false);
+        let elsewhere = Rect::from_min_size(vec2(10.0, 200.0), vec2(50.0, 20.0));
+        frame(&mut ctx, vec2(20.0, 15.0), true, false, |ui| {
+            let id = ui.next_id();
+            clicked |= ui.interact(r, id, Sense::CLICK).clicked;
+        });
+        frame(&mut ctx, vec2(20.0, 15.0), false, true, |ui| {
+            let id = ui.make_id("in its place");
+            moved |= ui.interact(Rect::from_min_size(vec2(10.0, 10.0), vec2(80.0, 20.0)), id, Sense::CLICK).clicked;
+            let id = ui.next_id();
+            clicked |= ui.interact(elsewhere, id, Sense::CLICK).clicked;
+        });
+        assert!(!clicked && !moved, "a widget of another size where it was is another widget");
     }
 
     #[test]

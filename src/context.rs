@@ -161,6 +161,11 @@ pub(crate) struct Memory {
     /// Frames begun so far.
     pub frame: u64,
     pub active: Option<Id>,
+    /// Where the active widget was when pressed: a widget drawn just there in a later frame under another id is the same
+    /// one, its id moved by something drawn before it (a picture or a line that came in between press and release).
+    pub active_rect: Rect,
+    /// The active widget was drawn this frame under its own id (so no other takes its press).
+    pub active_seen: bool,
     pub focus: Option<Id>,
     /// What had focus as this frame's widgets began to be drawn (a field given Escape gives up
     /// focus and leaves the key to the dialog it was in).
@@ -673,6 +678,7 @@ impl Context {
         self.output = FrameOutput::default();
         self.memory.focus_claimed = false;
         self.memory.hovered_this_frame = None;
+        self.memory.active_seen = false;
         self.memory.popup_rects_prev = std::mem::take(&mut self.memory.popup_rects);
         self.memory.popup_hits_prev = std::mem::take(&mut self.memory.popup_hits);
         if self.memory.screen_rect.is_positive() {
