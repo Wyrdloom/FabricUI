@@ -1,20 +1,35 @@
 ---
-id: "azsbna1tqw"
-type: "solution"
-name: "Input methods and scaling in the winit and GTK windows"
+id: "1wpszy9t58"
+type: "story"
+name: "Input methods and high-DPI screens are only checked headless"
 tags:
-  - "status:in-review"
   - "problem:input-methods-and-high-dpi-screens-are-only-checked-headless"
-order: "xh"
-created: "2026-12-09T23:11:16Z"
-updated: "2026-12-09T23:11:16Z"
+order: "v2"
+created: "2026-12-10T01:27:14Z"
+updated: "2026-12-10T01:27:14Z"
+problem: "rzc3mwyqf1"
+solutions: ["azsbna1tqw"]
 ---
 
-## Summary
+## Problem
+
+### Summary
+
+Composing text through an input method is tested headless, but a real input method hasn't composed into a field yet, nor at a scale above 1.
+
+### Who
+
+People typing Chinese, Japanese or other composed text, and anyone on a scaled screen.
+
+## Implemented
+
+### Input methods and scaling in the winit and GTK windows
+
+#### Summary
 
 Built and tested headless: composing text through IME, and GTK typing driven with xdotool.
 
-## Testing
+#### Testing
 
 For Task Proxy's move to a native window. Composing text through IME is tested headless, and GTK's typing was driven with xdotool, but a real input method hasn't composed into a field yet.
 

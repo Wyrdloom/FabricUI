@@ -359,6 +359,16 @@ impl Ui<'_> {
         r
     }
 
+    /// Text placed by `f` is selected in the region `id`, which the app makes (`make_id` outside
+    /// a list): text in every row of a list's column, say, selected apart from the other column's.
+    pub fn text_region_id<R>(&mut self, id: Id, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let saved = self.text_region;
+        self.text_region = Some(id);
+        let r = f(self);
+        self.text_region = saved;
+        r
+    }
+
     /// Text placed by `f` can't be selected (text that's part of a control the app drew).
     pub fn unselectable_text<R>(&mut self, f: impl FnOnce(&mut Ui) -> R) -> R {
         let saved = self.text_region.take();
@@ -375,6 +385,26 @@ impl Ui<'_> {
         if s.recording && self.ctx.input.primary.pressed {
             s.through.push(id);
         }
+    }
+
+    /// Text an app draws itself over widget `r` taking part in the selection as a label's does:
+    /// called before `galley` is painted at `origin` (its selected part is drawn highlighted
+    /// under it), it returns the part selected, for `r`'s screen reader node.
+    pub fn select_painted(&mut self, r: &Response, origin: Vec2, galley: &Galley, text: &str) -> Option<(usize, usize)> {
+        self.selectable_text(r, origin, galley, || Arc::new(galley.clone()), || text.to_string())
+    }
+
+    /// Text an app lays out and places itself (as `paint_galley` draws it), selected and copied
+    /// as a label's is: `galley` is drawn at `origin` in `color`, and its screen reader node is a
+    /// `role` saying `text`. Text drawn as part of a control belongs in `paint_galley`.
+    pub fn selectable_galley(&mut self, origin: Vec2, galley: &Galley, color: crate::geom::Color, role: crate::access::Role, text: &str) -> Response {
+        let rect = Rect::from_min_size(origin, galley.size);
+        let id = self.next_id();
+        let r = self.interact(rect, id, crate::ui::Sense::HOVER);
+        let selected = self.select_painted(&r, origin, galley, text);
+        self.paint_galley(origin, galley, color);
+        self.access(&r, role, text).text_selection = selected;
+        r
     }
 
     /// A text widget's part in the selection, before its text is drawn: its selected part drawn
@@ -582,6 +612,43 @@ mod tests {
         assert_eq!(*h.state(), 1);
         assert_eq!(copy(&mut h), None);
         assert_eq!(h.get(Role::Label, "Some text here").text_selection, None);
+    }
+
+    #[test]
+    fn text_an_app_places_itself_is_selected_and_copied_as_a_labels_is() {
+        let mut h = Harness::new(|ui| {
+            let galley = ui.layout_text("Push rejected by remote", 16.0, None);
+            let place = ui.cursor() + vec2(30.0, 4.0);
+            let color = ui.theme().text;
+            ui.selectable_galley(place, &galley, color, Role::Label, "Push rejected by remote");
+        });
+        let r = h.get(Role::Label, "Push rejected by remote").rect;
+        h.drag_at(at(r, 0.5), vec2(r.max.x - 0.5, r.center().y), 4);
+        assert_eq!(copy(&mut h).as_deref(), Some("Push rejected by remote"));
+        assert!(h.get(Role::Label, "Push rejected by remote").text_selection.is_some());
+    }
+
+    #[test]
+    fn a_region_made_by_the_app_keeps_a_column_apart_across_a_lists_rows() {
+        use crate::widgets::{ListOptions, Selection};
+        let mut h = Harness::new_state(
+            |ui, s: &mut Selection| {
+                let sides = [ui.make_id("left"), ui.make_id("right")];
+                ui.virtual_list("rows", ListOptions::new("Rows", 2).not_selectable(), s, |ui, row| {
+                    for (k, side) in sides.iter().enumerate() {
+                        let text = format!("{} {}", ["Left", "Right"][k], row.index);
+                        let galley = ui.layout_text(&text, 16.0, None);
+                        let place = vec2(row.rect.min.x + 150.0 * k as f32, row.rect.min.y);
+                        let color = ui.theme().text;
+                        ui.text_region_id(*side, |ui| ui.selectable_galley(place, &galley, color, Role::Label, &text));
+                    }
+                });
+            },
+            Selection::default(),
+        );
+        let (a, b) = (h.get(Role::Label, "Left 0").rect, h.get(Role::Label, "Left 1").rect);
+        h.drag_at(at(a, 0.5), vec2(b.max.x - 0.5, b.center().y), 4);
+        assert_eq!(copy(&mut h).as_deref(), Some("Left 0\nLeft 1"), "the right column wasn't taken along");
     }
 
     #[test]
