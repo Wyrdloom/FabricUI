@@ -5,7 +5,8 @@
 use super::fold::FoldRange;
 use super::history::{Edit, Group};
 use super::text::{self, Change, Pos, Selection, Unit};
-use super::{CodeEditor, EditorEvent, line_width};
+use super::{CodeEditor, EditorEvent, LineTone, line_width};
+use std::collections::BTreeMap;
 
 /// The most matches Ctrl+Shift+L selects, so a common letter in a large file stays quick.
 const MOST_MATCHES: usize = 10_000;
@@ -141,7 +142,10 @@ impl CodeEditor {
         // (Each line changed in place's length before, for breaking it again from its edit on)
         let old_lens: Vec<usize> = if self.wrapping.is_some() { in_place.iter().map(|&(old, ..)| self.lines[old].len()).collect() } else { Vec::new() };
         self.count_widths(changes, false);
+        // (The text of each toned line an edit reaches, to tell after it whether that line was kept)
+        let toned = self.toned_lines_reached(&edits);
         let (first, last_old, last_new) = text::apply_changes(&mut self.lines, changes);
+        self.shift_line_tones(&edits, toned);
         self.revised();
         self.shift_columns(first, last_old, last_new, &in_place);
         self.count_widths(&inverse, true);
@@ -213,6 +217,54 @@ impl CodeEditor {
             }
         }
         self.view.widths = Some((tab, widths));
+    }
+
+    /// The toned lines `edits` (as `make_changes` has them) reach, with their text before them.
+    fn toned_lines_reached(&self, edits: &[(usize, usize, isize)]) -> Vec<(usize, LineTone, String)> {
+        if self.line_tones.is_empty() {
+            return Vec::new();
+        }
+        let shifts = super::fold::LineShifts::new(edits);
+        let mut out: Vec<(usize, LineTone, String)> = Vec::new();
+        for &(first, last, _) in edits {
+            for (&line, &tone) in self.line_tones.range(first..=last) {
+                if shifts.touches(line, line) && !out.iter().any(|(l, ..)| *l == line) {
+                    out.push((line, tone, self.lines[line].clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The lines' tones after `edits` (as `(first, last, delta)`), `toned` being those the edits
+    /// reached with their text before: those after an edit move with it; one an edit reached
+    /// keeps its tone where its text is still whole (a line put in above or below it), and loses
+    /// it where its text changed.
+    fn shift_line_tones(&mut self, edits: &[(usize, usize, isize)], toned: Vec<(usize, LineTone, String)>) {
+        if self.line_tones.is_empty() {
+            return;
+        }
+        let shifts = super::fold::LineShifts::new(edits);
+        let count = self.lines.len();
+        let mut moved = BTreeMap::new();
+        for (&line, &tone) in &self.line_tones {
+            if shifts.touches(line, line) {
+                continue;
+            }
+            if let Some(now) = line.checked_add_signed(shifts.delta_before(line)).filter(|l| *l < count) {
+                moved.insert(now, tone);
+            }
+        }
+        for (line, tone, was) in toned {
+            // (Where it starts the edit's new lines, or where it ends them)
+            let before = shifts.delta_before(line);
+            let reaching: isize = edits.iter().filter(|e| e.0 <= line && line <= e.1).map(|e| e.2).sum();
+            let kept = [before, before + reaching].into_iter().filter_map(|d| line.checked_add_signed(d)).find(|l| self.lines.get(*l) == Some(&was));
+            if let Some(now) = kept {
+                moved.insert(now, tone);
+            }
+        }
+        self.line_tones = moved;
     }
 
     /// A language server's ranges after `edits` (as `(first, last, delta)`: lines `first..=last`
@@ -1374,6 +1426,45 @@ mod tests {
         assert_eq!((e.fold_end(0), e.fold_end(1)), (None, Some(2)));
     }
 
+    /// Lines' tones move with lines put in or taken out above them; a line kept whole (a line
+    /// put in above or below it) keeps its tone; a line whose text changed loses it; undo moves
+    /// them back; lines past the end aren't toned; new text has none.
+    #[test]
+    fn line_tones_move_with_their_lines_and_go_from_lines_changed() {
+        use super::super::LineTone::{Danger, Success, Warning};
+        let mut e = ed("fn a() {\n    one();\n    two();\n}");
+        e.set_line_tones([(0, Success), (1, Danger), (2, Warning), (9, Success)]);
+        let tones = |e: &CodeEditor| e.line_tones().iter().map(|(l, t)| (*l, *t)).collect::<Vec<_>>();
+        assert_eq!(tones(&e), vec![(0, Success), (1, Danger), (2, Warning)], "line 9 isn't in the text");
+        // A line put in above moves those after it
+        carets(&mut e, &[(0, 0)]);
+        e.type_text("// a\n", 0.0);
+        assert_eq!(tones(&e), vec![(1, Success), (2, Danger), (3, Warning)]);
+        // Enter at a line's end and at its start: the line itself is still whole, where it went
+        carets(&mut e, &[(2, 10)]);
+        e.new_line(1.0);
+        assert_eq!(tones(&e), vec![(1, Success), (2, Danger), (4, Warning)]);
+        carets(&mut e, &[(4, 0)]);
+        e.new_line(2.0);
+        assert_eq!(tones(&e), vec![(1, Success), (2, Danger), (5, Warning)]);
+        // Its own text changed: what the tone said was of the text before
+        carets(&mut e, &[(2, 4)]);
+        e.type_text("x", 3.0);
+        assert_eq!(tones(&e), vec![(1, Success), (5, Warning)]);
+        // A line taken out above moves those after it back up
+        e.set_selections(vec![Selection::range(Pos::new(0, 0), Pos::new(1, 0))], None, false);
+        e.delete(false, Unit::Char, 4.0);
+        assert_eq!(tones(&e), vec![(0, Success), (4, Warning)]);
+        e.undo();
+        assert_eq!(tones(&e), vec![(1, Success), (5, Warning)], "undone, they're where they were");
+        e.set_text("other");
+        assert!(e.line_tones().is_empty(), "new text has none");
+        e.set_line_tones([(0, Success)]);
+        assert_eq!(e.line_tone(0), Some(Success));
+        e.clear_line_tones();
+        assert_eq!(e.line_tone(0), None);
+    }
+
     #[test]
     fn diagnostics_move_with_the_text() {
         let mut e = ed("let x = 1;\nlet y = z;");
@@ -1794,7 +1885,9 @@ mod tests {
         );
         h.click_at(crate::geom::vec2(200.0, 150.0));
         let size = h.ctx().theme.text_size;
-        let char_w = h.ctx().fonts.measure("M", crate::text::FontId::DEFAULT, size).x.max(1.0);
+        // (In the font the editor draws in: the theme's code font)
+        let font = h.ctx().theme.code_font;
+        let char_w = h.ctx().fonts.measure("M", font, size).x.max(1.0);
         for round in 0..1200 {
             let mut s = String::new();
             for _ in 0..rng.r(30) {
@@ -2078,7 +2171,7 @@ mod tests {
                     let longest = (0..e.line_count()).max_by_key(|&l| e.lines()[l].len()).unwrap_or(0);
                     let scroll = e.view.scroll.x;
                     for line in [head, longest] {
-                        if let Err(why) = e.check_line_view(&mut h.ctx().fonts, line, char_w, size, scroll) {
+                        if let Err(why) = e.check_line_view(&mut h.ctx().fonts, line, font, char_w, size, scroll) {
                             panic!("{at}: {why}");
                         }
                     }

@@ -16,7 +16,8 @@
 //! - structure: `separator`, `group`, `panel`, `collapsing`, `tree_node`, `scroll_area`,
 //!   `tabs`, `tooltip`, `image`
 //! - lists: `virtual_list` (tens of thousands of rows, only those in view drawn), `table`
-//!   (columns that sort and resize), `tree` (with `tree_node`s, moved among with the keys),
+//!   (columns that sort, resize and move), `tree` (with `tree_node`s, moved among with the keys,
+//!   names typed quickly going to their item),
 //!   `split` (panes with a splitter between), `tab_bar` (tabs that wrap, move and close)
 //! - text tools: `terminal` (a terminal's grid of cells), `code_editor` (see [`code_editor`])
 //! - menus: `context_menu`, `menu_bar`, `menu`, `submenu`, `menu_item`, `menu_item_shortcut`,
@@ -26,7 +27,8 @@
 //!   `with_opacity` (what a closure draws, faded); popups, dialogs, tooltips and floating areas
 //!   come and go as a desktop's windows do (`motion`: `Motion`, `area_motion`, `transformed`)
 //! - messages: `Toasts` (`show_toasts`), `action_row`, `action_note`, `clear_action_note`
-//! - drag and drop: `drag_source`, `drop_target`
+//! - drag and drop: `drag_source`, `drop_target` (from the keyboard too: Ctrl+Shift+Space on the
+//!   focused widget picks it up, Tab or the arrows move it, Enter drops it)
 //! - `badge`, `icon`, `icon_button` (`Icon`, from SVG path data or Web UI's icons)
 
 pub mod animate;
@@ -88,6 +90,7 @@ pub(crate) fn kept_state(t: std::any::TypeId) -> bool {
         TypeId::of::<list::ListMemory>(),
         TypeId::of::<tree::TreeMemory>(),
         TypeId::of::<table::SideScroll>(),
+        TypeId::of::<table::ColumnOrder>(),
         TypeId::of::<toast::Toasts>(),
         TypeId::of::<note::Notes>(),
         TypeId::of::<icon::IconCache>(),
@@ -122,6 +125,9 @@ pub(crate) fn at_rest(v: &dyn std::any::Any) -> bool {
     if let Some(s) = v.downcast_ref::<table::SideScroll>() {
         return s.at_rest();
     }
+    if let Some(s) = v.downcast_ref::<table::ColumnOrder>() {
+        return s.at_rest();
+    }
     false
 }
 
@@ -147,7 +153,7 @@ pub(crate) fn forget_within(v: &mut dyn std::any::Any, now: u64, after: u64) {
 pub(crate) use menu::end_frame as menu_end_frame;
 pub(crate) use motion::end_frame as motion_end_frame;
 
-pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, EditorView, CodeTheme, Completion, CompletionRequest, Diagnostic, EditorEvent, FoldRange, Severity, Signature, TokenUnits, code_class};
+pub use code_editor::{CODE_CLASSES, CodeEditor, CodeEditorResponse, EditorView, CodeTheme, Completion, CompletionRequest, Diagnostic, EditorEvent, FoldRange, LineTone, Severity, ToneArea, Signature, TokenUnits, code_class};
 pub use containers::CollapsingResponse;
 pub use popup::ChoicePopup;
 pub use tile_select::{TilePart, TileSelect};

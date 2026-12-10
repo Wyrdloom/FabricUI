@@ -30,9 +30,10 @@ renderer.paint(&mut render_pass, target_size_px);
   offsets, open sections).
 - `Ui` places widgets (vertical, horizontal, wrapped, columns) and hit-tests them.
 - `UiRenderer` draws a frame's `FrameOutput` in one render pass.
-- Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default (`FabricText/fonts/`,
-  SIL Open Font License). Text is shaped (kerning, ligatures, marks), and a character Noto Sans
-  lacks comes from another font added with `Fonts::add_font`.
+- Text uses real fonts from a glyph atlas; Noto Sans is bundled as the default, and with
+  `mono-font` a subset of Noto Sans Mono for code (`FabricText/fonts/`, SIL Open Font License).
+  Text is shaped (kerning, ligatures, marks), and a character Noto Sans lacks comes from another
+  font added with `Fonts::add_font`.
 - `svg::rasterize` draws an SVG picture in its own colours (gradients, opacity, transforms, clips,
   masks, blur filters, text in Noto Sans), as a browser's `<img>` does; `widgets::Icon` draws an
   SVG's shapes in one colour.
@@ -55,9 +56,10 @@ adds itself.
 | `color-emoji` | Emoji in colour (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji) |
 | `system-fonts` | The system's fonts fill in characters the loaded fonts lack (CJK, symbols, emoji), read the first time one is needed; `Fonts::set_system_fonts(false)` turns them off, and `Fonts::set_system_font_source` reads them from elsewhere (fonts held in memory, `MemoryFontFiles`, for tests) |
 | `intl` | All four above |
+| `mono-font` | A monospaced font of its own, bundled: a subset of Noto Sans Mono's Regular and Bold (Latin, punctuation, arrows, box drawing and blocks; `FabricText/fonts/README.md`), as `FontId::MONO` and every theme's `code_font`, so terminals, code editors and inline code are monospaced, their bold its own face, with nothing added |
 | `png`, `jpeg`, `gif`, `webp` | Decoding that image format (`fabric_ui::images`), each by a crate of our own; `images` is all four |
-| `themes` | Task Proxy's 48 themes (`Theme::named`, `themes::ALL`) |
-| `accesskit` | The accessibility tree as AccessKit's (`AccessTree::to_accesskit`) |
+| `themes` | Task Proxy's 48 themes (`Theme::named`, `themes::ALL`), with their glows, textures (confetti in four colours), segment looks (glass blurring the page under it, angled filled with a gradient) and headings in spaced capitals |
+| `accesskit` | The accessibility tree as AccessKit's (`AccessTree::to_accesskit`), and `access_bridge::AccessBridge` for a window's own adapter (`fabric_gtk`'s `accesskit` feature uses it) |
 | `accesskit-winit` | Screen readers on a winit window, through AccessKit's adapter (`winit_input::AccessKitWinit`) |
 
 ## Crates
@@ -114,8 +116,9 @@ Every crate here is licensed under either of, at your option:
 - the MIT License (`LICENSE-MIT`)
 - the Apache License, Version 2.0 (`LICENSE-APACHE`)
 
-Some hold others' work under their own licences as well: `fabric_text` bundles Noto Sans (SIL Open
-Font License 1.1, `FabricText/fonts/OFL-1.1.txt`); `fabric_ui`, `fabric_text`, `fabric_font` and
+Some hold others' work under their own licences as well: `fabric_text` bundles Noto Sans and, with
+its `mono` feature, a subset of Noto Sans Mono (SIL Open Font License 1.1,
+`FabricText/fonts/OFL-1.1.txt`); `fabric_ui`, `fabric_text`, `fabric_font` and
 `fabric_shape` ship test fonts under the same licence (`OFL-1.1.txt` beside them);
 `fabric_unicode`'s and `fabric_bidi`'s tables are made from the Unicode Character Database (Unicode
 License v3, their `LICENSE-UNICODE`); and `fabric_shape`'s Indic, Khmer, Myanmar and Universal

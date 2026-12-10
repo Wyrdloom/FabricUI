@@ -2,7 +2,7 @@
 //! laid out and drawn, so a million lines scroll as quickly as ten.
 
 use super::text::{self, Change, Pos, Selection, Unit};
-use super::{CodeEditor, CodeEditorResponse, TokenUnits};
+use super::{CodeEditor, CodeEditorResponse, Severity, TokenUnits};
 use crate::access::{AccessAction, Role};
 use crate::context::{CursorIcon, Id, ImeOutput};
 use crate::geom::{Rect, Vec2, vec2};
@@ -23,6 +23,129 @@ pub(crate) const INDEX_STRIDE: usize = 1024;
 const COLUMN_CACHE: usize = 256;
 /// Rows beyond those in view the app is asked to highlight, so scrolling a little shows colour.
 const TOKEN_MARGIN: usize = 20;
+
+/// The fewest pixels a mark beside the scrollbar is tall, so a lone error is seen.
+const MARK_PIXELS: usize = 3;
+
+/// A pixel row of the scrollbar holding errors or warnings: the most serious there, and where
+/// the first of those starts (a click on the mark goes there).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollMark {
+    pub px: usize,
+    pub severity: Severity,
+    pub at: Pos,
+}
+
+/// The marks beside the scrollbar, and how many errors and warnings there are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ScrollMarks {
+    pub marks: Vec<ScrollMark>,
+    pub errors: usize,
+    pub warnings: usize,
+}
+
+/// The errors and warnings put on the scrollbar's `px` pixel rows, a text of `rows` rows over
+/// its height: one mark for each pixel row holding any (never one for each), so thousands cost
+/// what a few do to draw and to keep. Info and hints aren't marked.
+pub(crate) fn scroll_marks(ed: &CodeEditor, rows: usize, px: usize) -> ScrollMarks {
+    let mut out = ScrollMarks::default();
+    let mut cells: Vec<Option<(Severity, Pos)>> = Vec::new();
+    for d in &ed.diagnostics {
+        match d.severity {
+            Severity::Error => out.errors += 1,
+            Severity::Warning => out.warnings += 1,
+            Severity::Info | Severity::Hint => continue,
+        }
+        if px == 0 || rows == 0 {
+            continue;
+        }
+        if cells.is_empty() {
+            cells = vec![None; px];
+        }
+        let row = ed.row_of_pos(d.from).min(rows - 1);
+        let k = ((row as u128 * px as u128) / rows as u128) as usize;
+        let cell = &mut cells[k.min(px - 1)];
+        // (The diagnostics are in order of where they start: the first of the most serious kept)
+        match cell {
+            Some((Severity::Warning, _)) if d.severity == Severity::Error => *cell = Some((d.severity, d.from)),
+            None => *cell = Some((d.severity, d.from)),
+            _ => {}
+        }
+    }
+    out.marks = cells.into_iter().enumerate().filter_map(|(px, c)| c.map(|(severity, at)| ScrollMark { px, severity, at })).collect();
+    out
+}
+
+/// The part of the scrollbar `bar` marks are drawn in: its right half, so the thumb shows beside them.
+fn mark_strip(bar: Rect) -> Rect {
+    Rect::from_min_max(vec2(bar.min.x + bar.width() * 0.5, bar.min.y), vec2(bar.max.x - 1.0, bar.max.y))
+}
+
+/// The marks' rectangles in `bar` at `ppp` pixels a point: marks next to each other of one
+/// severity drawn as one, each at least `MARK_PIXELS` tall.
+fn mark_rects(marks: &[ScrollMark], bar: Rect, ppp: f32) -> Vec<(Rect, Severity)> {
+    let strip = mark_strip(bar);
+    let mut runs: Vec<(usize, usize, Severity)> = Vec::new();
+    for m in marks {
+        match runs.last_mut() {
+            Some((_, end, s)) if *s == m.severity && *end == m.px => *end = m.px + 1,
+            _ => runs.push((m.px, m.px + 1, m.severity)),
+        }
+    }
+    runs.into_iter()
+        .map(|(a, b, s)| {
+            let top = bar.min.y + a as f32 / ppp;
+            let h = (b - a).max(MARK_PIXELS) as f32 / ppp;
+            // (Kept in the bar at its bottom)
+            let top = top.min(bar.max.y - h).max(bar.min.y);
+            (Rect::from_min_max(vec2(strip.min.x, top), vec2(strip.max.x, top + h)), s)
+        })
+        .collect()
+}
+
+/// The mark under point `p` in `bar` (`ppp` pixels a point), the nearest when it's between two
+/// a point or so apart.
+fn mark_at(marks: &[ScrollMark], bar: Rect, ppp: f32, p: Vec2) -> Option<&ScrollMark> {
+    let strip = mark_strip(bar).expand(1.0);
+    if marks.is_empty() || !strip.contains(p) {
+        return None;
+    }
+    let at = (p.y - bar.min.y) * ppp;
+    let near = MARK_PIXELS as f32 + ppp;
+    let i = marks.partition_point(|m| (m.px as f32) < at);
+    // (A mark's drawn from its pixel row down, kept in the bar at its bottom)
+    let last = (bar.height() * ppp - MARK_PIXELS as f32).max(0.0);
+    let dist = |m: &ScrollMark| {
+        let top = (m.px as f32).min(last);
+        if at < top { top - at } else { (at - top - MARK_PIXELS as f32).max(0.0) }
+    };
+    [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| marks.get(i)).filter(|m| dist(m) <= near).min_by(|a, b| dist(a).total_cmp(&dist(b)))
+}
+
+/// What the scrollbar's marks are, for a screen reader: how many errors and warnings.
+pub(crate) fn problems_label(errors: usize, warnings: usize) -> String {
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    match (errors, warnings) {
+        (0, 0) => "No errors or warnings".to_string(),
+        (e, 0) => count(e, "error", "errors"),
+        (0, w) => count(w, "warning", "warnings"),
+        (e, w) => format!("{}, {}", count(e, "error", "errors"), count(w, "warning", "warnings")),
+    }
+}
+
+/// The first error or warning starting after `after`, else the first of all.
+fn next_problem(ed: &CodeEditor, after: Pos) -> Option<Pos> {
+    let serious = |d: &&super::Diagnostic| matches!(d.severity, Severity::Error | Severity::Warning);
+    let from = ed.diagnostics.partition_point(|d| d.from <= after);
+    ed.diagnostics[from..].iter().find(serious).or_else(|| ed.diagnostics[..from].iter().find(serious)).map(|d| d.from)
+}
+
+/// Puts the caret at `at`, its row scrolled to the middle of a view `view_h` tall.
+fn go_to_problem(ed: &mut CodeEditor, at: Pos, row_h: f32, view_h: f32) {
+    ed.set_selections(vec![Selection::caret(at)], None, true);
+    let top = ed.row_of_pos(at) as f32 * row_h;
+    ed.view.scroll.y = (top + row_h * 0.5 - view_h * 0.5).max(0.0);
+}
 
 /// What a press with the pointer started, followed while it's held.
 #[derive(Clone, Debug)]
@@ -394,11 +517,11 @@ impl CodeEditor {
 
     /// Checks line `line` is drawn, scrolled `from_x` across, with each cluster in the column
     /// `text::column_of` counts on the grid, and a click there finding it, and each glyph given
-    /// the cluster it's drawn over (in right-to-left text too).
-    pub(crate) fn check_line_view(&self, fonts: &mut Fonts, line: usize, char_w: f32, size: f32, from_x: f32) -> Result<(), String> {
+    /// the cluster it's drawn over (in right-to-left text too). In `font`, the one it's drawn in.
+    pub(crate) fn check_line_view(&self, fonts: &mut Fonts, line: usize, font: FontId, char_w: f32, size: f32, from_x: f32) -> Result<(), String> {
         let tab = self.shown_tab();
         let s = &self.lines[line];
-        let look = Look { font: FontId::DEFAULT, size, char_w, tab, grid: self.wrapping.is_some() };
+        let look = Look { font, size, char_w, tab, grid: self.wrapping.is_some() };
         let lv = LineView::new(fonts, s, column_index(&mut BTreeMap::new(), line, s, tab), look, from_x);
         // Each cluster's start and column, read along the line once
         let mut places: Vec<(usize, usize)> = Vec::new();
@@ -1014,6 +1137,8 @@ impl Ui<'_> {
 
         let mut r = self.interact(content, id, Sense::FOCUS);
         let bar = Rect::from_min_max(vec2(rect.max.x - bar_w, rect.min.y), rect.max);
+        // (A screen reader's click on the bar's marks, taken first: the bar would take it as a click)
+        let asked_next = self.enabled && self.take_access_request(id.with("scrollbar"), |a| matches!(a, AccessAction::Click)).is_some();
         let br = self.interact(bar, id.with("scrollbar"), Sense::DRAG);
 
         // A disabled editor takes no edits or carets: it lets focus go, and what an input method
@@ -1171,10 +1296,28 @@ impl Ui<'_> {
         let max_y = (content_h - text_rect.height()).max(0.0);
         let thumb_h = if content_h > 0.0 { (bar.height() * text_rect.height() / content_h).clamp(20.0_f32.min(bar.height()), bar.height()) } else { bar.height() };
         let thumb_room = (bar.height() - thumb_h).max(1.0);
+        // The errors and warnings marked beside the scrollbar, a mark for each pixel row holding any
+        let marks = scroll_marks(ed, rows, (bar.height() * ppp).floor().max(0.0) as usize);
+        let on_mark = self.ctx.input.pointer.and_then(|p| mark_at(&marks.marks, bar, ppp, p)).copied();
+        if br.hovered && on_mark.is_some() {
+            self.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        // A screen reader's click on them goes to the next one after the caret
+        if asked_next
+            && let Some(at) = next_problem(ed, ed.primary_selection().head) {
+                go_to_problem(ed, at, row_h, text_rect.height());
+                self.ctx.request_focus(id);
+            }
         if br.pressed
             && let Some(p) = self.ctx.input.pointer {
-                let top = bar.min.y + ed.view.scroll.y / max_y.max(1.0) * thumb_room;
-                ed.view.thumb_grab = Some(if p.y >= top && p.y <= top + thumb_h { p.y - top } else { thumb_h * 0.5 });
+                if let Some(mark) = on_mark {
+                    // A click on a mark goes to its line
+                    go_to_problem(ed, mark.at, row_h, text_rect.height());
+                    self.ctx.request_focus(id);
+                } else {
+                    let top = bar.min.y + ed.view.scroll.y / max_y.max(1.0) * thumb_room;
+                    ed.view.thumb_grab = Some(if p.y >= top && p.y <= top + thumb_h { p.y - top } else { thumb_h * 0.5 });
+                }
             }
         // (Let go too: the pointer can move in the frame it's let go. Only the primary button's
         // drag moves it: one cut off unseen, the editor not drawn as it was let go, is over, and
@@ -1256,6 +1399,25 @@ impl Ui<'_> {
         }
 
         self.draw_code(ed, rect, &m, fs, first_row..last_row, focused, now, bar, thumb_h, thumb_room, max_y);
+        // The marks, over the thumb's right half
+        {
+            let clip = self.clip.intersect(&rect);
+            let ct = &theme.code;
+            for (mr, s) in mark_rects(&marks.marks, bar, ppp) {
+                super::count(super::Count::ScrollMarks, 1);
+                self.ctx.painter.rect(self.layer, clip, mr, ct.severity_color(s), 0.0);
+            }
+        }
+        if marks.errors + marks.warnings > 0 {
+            let node = self.access(&br, Role::Button, &problems_label(marks.errors, marks.warnings));
+            node.description = Some("Go to the next error or warning".to_string());
+            // (The message of the one under the pointer, shown once it rests there)
+            if let Some(mark) = on_mark
+                && let Some(d) = ed.diagnostics.iter().find(|d| d.from == mark.at && d.severity == mark.severity) {
+                    let message = d.message.clone();
+                    self.tooltip(&br, &message);
+                }
+        }
         ed.keep_assist();
         // Focus gone elsewhere, or drawn disabled: its list closes, and a request waiting is
         // dropped, so an answer coming after opens nothing (2026-12-03: the list stayed over
@@ -1680,6 +1842,12 @@ impl Ui<'_> {
             let end_x = if last { lv.end_x() } else { lv.x_of(end) };
             let (row_from, row_to) = (Pos::new(line, start), Pos::new(line, end));
             let p = &mut self.ctx.painter;
+            // The line's tone across its code, when the app asked for whole lines
+            if ed.tone_area == super::ToneArea::Line
+                && let Some(tone) = ed.line_tones.get(&line)
+            {
+                p.rect(layer, text_clip, Rect::from_min_size(vec2(m.text.min.x - 6.0, y), vec2(m.text.width() + 6.0, m.row_h)), ct.line_tone_color(*tone), 0.0);
+            }
             if line == primary.head.line {
                 p.rect(layer, text_clip, Rect::from_min_size(vec2(m.text.min.x, y), vec2(m.text.width(), m.row_h)), ct.current_line, 0.0);
             }
@@ -1798,6 +1966,12 @@ impl Ui<'_> {
                     }
                 }
             }
+            // The line's tone behind its number (on each of a wrapped line's rows): the number column only, or
+            // across the gutter to meet the code when it tints the whole line
+            if let Some(tone) = ed.line_tones.get(&line) {
+                let width = if ed.tone_area == super::ToneArea::Line { m.gutter.width() } else { m.gutter.width() - m.fold_w };
+                self.ctx.painter.rect(layer, gutter_clip, Rect::from_min_size(vec2(m.gutter.min.x, y), vec2(width, m.row_h)), ct.line_tone_color(*tone), 0.0);
+            }
             // The gutter: the line's number, and a marker where a block folds (on a wrapped line's
             // first row)
             if seg > 0 {
@@ -1851,6 +2025,11 @@ impl Ui<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The font the theme draws code in (the bundled monospaced font with `mono-font`), as the widget draws in it.
+    fn code_font() -> FontId {
+        crate::theme::Theme::default().code_font
+    }
 
     /// An editor left on the default font draws in the theme's code font; one given a font keeps it.
     #[test]
@@ -2501,8 +2680,8 @@ mod tests {
         // A click at the start of the second row
         let n = h.get(Role::Code, "main.rs");
         let fs = h.ctx().theme.text_size;
-        let row_h = ((h.ctx().fonts.line_height(FontId::DEFAULT, fs) * h.ctx().pixels_per_point()).round() / h.ctx().pixels_per_point()).max(1.0);
-        let char_w = h.ctx().fonts.measure("M", FontId::DEFAULT, fs).x;
+        let row_h = ((h.ctx().fonts.line_height(code_font(), fs) * h.ctx().pixels_per_point()).round() / h.ctx().pixels_per_point()).max(1.0);
+        let char_w = h.ctx().fonts.measure("M", code_font(), fs).x;
         let text_x = n.rect.min.x + 2.0 * char_w + (row_h * 0.8).round() + 12.0 + 6.0;
         h.click_at(vec2(text_x + 1.0, n.rect.min.y + row_h * 1.5));
         assert_eq!(h.state().primary_selection().head, Pos::new(0, starts[0]));
@@ -2614,7 +2793,7 @@ mod tests {
         // Where each line is: the rows from the top of the text, in the middle of the rect's width
         let row_h = {
             let fs = h.ctx().theme.text_size;
-            h.ctx().fonts.line_height(FontId::DEFAULT, fs).round()
+            h.ctx().fonts.line_height(code_font(), fs).round()
         };
         let x = n.rect.max.x - 40.0;
         h.click_at(vec2(x, n.rect.min.y + row_h * 0.5));
@@ -2644,7 +2823,7 @@ mod tests {
 
     fn row_height(h: &mut Harness<'_, App>) -> f32 {
         let fs = h.ctx().theme.text_size;
-        h.ctx().fonts.line_height(FontId::DEFAULT, fs).round()
+        h.ctx().fonts.line_height(code_font(), fs).round()
     }
 
     #[test]
@@ -2724,7 +2903,7 @@ mod tests {
         h.click(Role::Code, "main.rs");
         let n = h.get(Role::Code, "main.rs");
         let fs = h.ctx().theme.text_size;
-        let row_h = h.ctx().fonts.line_height(FontId::DEFAULT, fs).round();
+        let row_h = h.ctx().fonts.line_height(code_font(), fs).round();
         // A drag from line 0 to line 2, let go of over a modal dialog the app opened meanwhile
         let a = vec2(n.rect.max.x - 60.0, n.rect.min.y + row_h * 0.5);
         h.drag_hold(a, a + vec2(0.0, row_h * 2.0));
@@ -2957,7 +3136,7 @@ mod tests {
         let fs = h.ctx().theme.text_size;
         let (m3, m4, char_w) = {
             let f = &mut h.ctx().fonts;
-            (f.measure("hel", FontId::DEFAULT, fs).x, f.measure("hell", FontId::DEFAULT, fs).x, f.measure("M", FontId::DEFAULT, fs).x)
+            (f.measure("hel", code_font(), fs).x, f.measure("hell", code_font(), fs).x, f.measure("M", code_font(), fs).x)
         };
         let text_x = n.rect.min.x + 2.0 * char_w + (row_h * 0.8).round() + 12.0 + 6.0;
         let mid = text_x + (m3 + m4) * 0.5;
@@ -3011,11 +3190,11 @@ mod tests {
         let n = h.get(Role::Code, "main.rs");
         let fs = h.ctx().theme.text_size;
         let row_h = row_height(h);
-        let char_w = h.ctx().fonts.measure("M", FontId::DEFAULT, fs).x;
+        let char_w = h.ctx().fonts.measure("M", code_font(), fs).x;
         let digits = h.state().ed.line_count().to_string().len().max(2) as f32;
         let text_x = n.rect.min.x + digits * char_w + (row_h * 0.8).round() + 12.0 + 6.0;
         let before = h.state().ed.lines[at.line][..at.ch].to_string();
-        let x = h.ctx().fonts.measure(&before, FontId::DEFAULT, fs).x;
+        let x = h.ctx().fonts.measure(&before, code_font(), fs).x;
         vec2(text_x + x + 1.0, n.rect.min.y + row_h * (at.line as f32 + 0.5))
     }
 
@@ -3170,13 +3349,13 @@ mod tests {
         let n = h.get(Role::Code, "main.rs");
         let row_h = {
             let fs = h.ctx().theme.text_size;
-            h.ctx().fonts.line_height(FontId::DEFAULT, fs).round()
+            h.ctx().fonts.line_height(code_font(), fs).round()
         };
         // Somewhere in "world": its middle, from the text's start past the gutter
         let fs = h.ctx().theme.text_size;
-        let w = h.ctx().fonts.measure(" wor", FontId::DEFAULT, fs).x;
+        let w = h.ctx().fonts.measure(" wor", code_font(), fs).x;
         let gutter_end = {
-            let char_w = h.ctx().fonts.measure("M", FontId::DEFAULT, fs).x;
+            let char_w = h.ctx().fonts.measure("M", code_font(), fs).x;
             n.rect.min.x + 2.0 * char_w + (row_h * 0.8).round() + 12.0 + 6.0
         };
         let p = vec2(gutter_end + w, n.rect.min.y + row_h * 0.5);
@@ -3210,13 +3389,58 @@ mod tests {
         assert_eq!(n.position, Some((1_000_001, 1_000_001)));
     }
 
+    /// A line's tone (coverage's, say) is drawn behind its number across the gutter, never over its code.
+    #[test]
+    fn a_lines_tone_is_drawn_behind_its_number_in_the_gutter() {
+        let mut h = harness("fn a() {\n    x();\n}");
+        h.state_mut().ed.set_line_tones([(1, super::super::LineTone::Danger)]);
+        h.step();
+        let n = h.get(Role::Code, "main.rs");
+        let danger = h.ctx().theme.code.line_danger.0;
+        let toned: Vec<[f32; 4]> = h.output().quads.iter().filter(|q| q.color == danger).map(|q| q.rect).collect();
+        assert_eq!(toned.len(), 1, "{toned:?}");
+        let [x0, y0, x1, y1] = toned[0];
+        let row_h = {
+            let fs = h.ctx().theme.text_size;
+            h.ctx().fonts.line_height(code_font(), fs).round()
+        };
+        // From the editor's left edge to the number column's end (not the fold markers' column, nor the code), on
+        // the second row
+        assert_eq!(x0, n.rect.min.x);
+        let fold_w = (row_h * 0.8).round();
+        let number_column_end = {
+            // (The last gutter quad drawn is its background, the whole gutter wide)
+            let gutter_bg = h.ctx().theme.code.gutter_bg.0;
+            let gutter = h.output().quads.iter().find(|q| q.color == gutter_bg).map(|q| q.rect).unwrap();
+            gutter[2] - fold_w
+        };
+        assert!((x1 - number_column_end).abs() < 0.5, "{toned:?}, the number column ends at {number_column_end}");
+        assert!((y0 - (n.rect.min.y + row_h)).abs() < 1.0 && (y1 - y0 - row_h).abs() < 1.0, "{toned:?}");
+    }
+
+    /// An app that asks for whole lines (`ToneArea::Line`) has a line's tone behind its code as well as its number.
+    #[test]
+    fn a_lines_tone_covers_its_code_when_the_app_asks_for_whole_lines() {
+        let mut h = harness("fn a() {\n    x();\n}");
+        assert_eq!(h.state().ed.tone_area(), super::super::ToneArea::Gutter, "the number column unless asked");
+        h.state_mut().ed.set_tone_area(super::super::ToneArea::Line);
+        h.state_mut().ed.set_line_tones([(1, super::super::LineTone::Warning)]);
+        h.step();
+        let n = h.get(Role::Code, "main.rs");
+        let warning = h.ctx().theme.code.line_warning.0;
+        let toned: Vec<[f32; 4]> = h.output().quads.iter().filter(|q| q.color == warning).map(|q| q.rect).collect();
+        assert_eq!(toned.len(), 2, "the gutter's and the code's: {toned:?}");
+        assert!(toned.iter().any(|r| r[0] == n.rect.min.x), "{toned:?}");
+        assert!(toned.iter().any(|r| r[2] > n.rect.min.x + n.rect.width() * 0.5), "across the code: {toned:?}");
+    }
+
     #[test]
     fn a_click_in_the_gutter_folds_the_block_and_another_opens_it() {
         let mut h = harness("fn a() {\n    x();\n    y();\n}\nz");
         let n = h.get(Role::Code, "main.rs");
         let row_h = {
             let fs = h.ctx().theme.text_size;
-            h.ctx().fonts.line_height(FontId::DEFAULT, fs).round()
+            h.ctx().fonts.line_height(code_font(), fs).round()
         };
         let gutter = vec2(n.rect.min.x + 4.0, n.rect.min.y + row_h * 0.5);
         h.click_at(gutter);
@@ -3267,7 +3491,7 @@ mod tests {
         let fs = h.ctx().theme.text_size;
         let (row_h, char_w) = {
             let f = &mut h.ctx().fonts;
-            (f.line_height(FontId::DEFAULT, fs).round(), f.measure("M", FontId::DEFAULT, fs).x)
+            (f.line_height(code_font(), fs).round(), f.measure("M", code_font(), fs).x)
         };
         let text_x = n.rect.min.x + 2.0 * char_w + (row_h * 0.8).round() + 12.0 + 6.0;
         h.drag_at(vec2(text_x + 1.0, n.rect.min.y + row_h * 0.5), vec2(n.rect.max.x - 40.0, n.rect.min.y + row_h * 1.5), 4);
@@ -3568,7 +3792,7 @@ mod tests {
         // The column selection reaches from far down to the top
         h.state_mut().ed.set_selections(vec![Selection::caret(Pos::new(4_000, 4))], None, false);
         let fs = h.ctx().theme.text_size;
-        let row_h = h.ctx().fonts.line_height(FontId::DEFAULT, fs).round();
+        let row_h = h.ctx().fonts.line_height(code_font(), fs).round();
         let p = vec2(n.rect.max.x - 40.0, n.rect.min.y + row_h * 0.5);
         h.hold(Modifiers { alt: true, shift: true, ..Default::default() }).drag_hold(p, p + vec2(0.0, row_h));
         assert_eq!(h.state().ed.selections().len(), 4_000);
@@ -3768,6 +3992,111 @@ mod tests {
         h.step();
         assert!(take_count(Count::DrawChecks) < 5_000, "a screen's worth, not every selection and diagnostic for every row");
         assert_eq!(h.state().ed.selections().len(), n);
+    }
+
+    fn problem(line: usize, severity: super::super::Severity) -> super::super::Diagnostic {
+        super::super::Diagnostic { from: Pos::new(line, 0), to: Pos::new(line, 1), severity, message: format!("problem on {line}") }
+    }
+
+    /// Errors and warnings go on a mark for each pixel row holding any, the most serious there,
+    /// whatever their number; info and hints aren't marked.
+    #[test]
+    fn scroll_marks_are_one_for_each_pixel_row_holding_errors_or_warnings() {
+        use super::super::Severity::*;
+        let mut ed = CodeEditor::new(&"x\n".repeat(9_999));
+        let mut list: Vec<_> = (0..10_000).map(|l| problem(l, if l % 3 == 0 { Warning } else { Info })).collect();
+        // (A warning first then an error in one pixel row: the error's marked, at its line)
+        list[4_998] = problem(4_998, Warning);
+        list[4_999] = problem(4_999, Error);
+        ed.set_diagnostics(list);
+        let marks = scroll_marks(&ed, ed.row_count(), 200);
+        assert_eq!(marks.marks.len(), 200, "a mark for each pixel row, not each of thousands");
+        assert_eq!((marks.errors, marks.warnings), (1, 3_334));
+        let mid = marks.marks.iter().find(|m| m.severity == Error).expect("the error marked");
+        assert_eq!(mid.at, Pos::new(4_999, 0));
+        assert_eq!(mid.px, 99);
+        // Info alone isn't marked
+        ed.set_diagnostics(vec![problem(5, Info), problem(6, Hint)]);
+        assert_eq!(scroll_marks(&ed, ed.row_count(), 200), ScrollMarks::default());
+        // A folded block's problems are marked at the row it's folded on
+        let mut ed = CodeEditor::new("fn a() {\n    x();\n    y();\n}\nz");
+        ed.set_diagnostics(vec![problem(2, Error)]);
+        ed.set_selections(vec![Selection::caret(Pos::new(4, 0))], None, false);
+        ed.fold_all();
+        let rows = ed.row_count();
+        assert!(rows < 5, "folded");
+        assert_eq!(scroll_marks(&ed, rows, rows).marks[0].px, 0);
+    }
+
+    #[test]
+    fn problems_are_counted_for_a_screen_reader() {
+        assert_eq!(problems_label(1, 0), "1 error");
+        assert_eq!(problems_label(0, 3), "3 warnings");
+        assert_eq!(problems_label(2, 1), "2 errors, 1 warning");
+    }
+
+    /// Where the scrollbar's mark for `line` of `lines` is, from the bar's node.
+    fn mark_point(h: &Harness<'_, App>, label: &str, line: usize, lines: usize) -> Vec2 {
+        let bar = h.get(Role::Button, label).rect;
+        vec2(bar.max.x - bar.width() * 0.25, bar.min.y + line as f32 / lines as f32 * bar.height() + 1.0)
+    }
+
+    #[test]
+    fn errors_and_warnings_are_marked_beside_the_scrollbar_and_a_click_on_one_goes_to_its_line() {
+        use super::super::Severity::*;
+        let mut h = harness(&"line\n".repeat(399));
+        h.state_mut().ed.set_diagnostics(vec![problem(100, Warning), problem(350, Error), problem(360, Info)]);
+        h.step();
+        take_count(Count::ScrollMarks);
+        h.step();
+        assert_eq!(take_count(Count::ScrollMarks), 2, "an error and a warning drawn, not the info");
+        let p = mark_point(&h, "1 error, 1 warning", 350, 400);
+        h.click_at(p);
+        h.step();
+        let ed = &h.state().ed;
+        assert_eq!(ed.primary_selection().head, Pos::new(350, 0));
+        assert!(ed.view.scroll.y > 0.0, "scrolled to it");
+        assert_eq!(h.focused().map(|n| n.role), Some(Role::Code), "the editor focused, to type there");
+        // A click on the bar away from the marks scrolls as before, the caret left where it is
+        let thumb_drags = h.get(Role::Button, "1 error, 1 warning").rect;
+        h.click_at(vec2(thumb_drags.min.x + 1.0, thumb_drags.max.y - 2.0));
+        assert_eq!(h.state().ed.primary_selection().head, Pos::new(350, 0));
+    }
+
+    #[test]
+    fn a_screen_readers_click_on_the_marks_goes_to_the_next_problem_after_the_caret() {
+        use super::super::Severity::*;
+        let mut h = harness(&"line\n".repeat(399));
+        h.state_mut().ed.set_diagnostics(vec![problem(100, Warning), problem(200, Info), problem(350, Error)]);
+        h.step();
+        let label = "1 error, 1 warning";
+        assert_eq!(h.get(Role::Button, label).description.as_deref(), Some("Go to the next error or warning"));
+        h.request(Role::Button, label, AccessAction::Click);
+        assert_eq!(h.state().ed.primary_selection().head, Pos::new(100, 0));
+        h.request(Role::Button, label, AccessAction::Click);
+        assert_eq!(h.state().ed.primary_selection().head, Pos::new(350, 0), "past the info");
+        h.request(Role::Button, label, AccessAction::Click);
+        assert_eq!(h.state().ed.primary_selection().head, Pos::new(100, 0), "round to the first");
+        // With none, nothing is said
+        h.state_mut().ed.set_diagnostics(vec![problem(5, Info)]);
+        h.step();
+        assert!(h.all(Role::Button).is_empty());
+    }
+
+    /// Thousands of problems draw as many marks as a few: one for each pixel row at most.
+    #[test]
+    fn thousands_of_problems_draw_no_more_marks_than_the_bar_has_pixel_rows() {
+        use super::super::Severity::*;
+        let n = 100_000;
+        let mut h = harness(&"ab\n".repeat(n));
+        let list = (0..n).map(|l| problem(l, if l % 2 == 0 { Error } else { Warning })).collect();
+        h.state_mut().ed.set_diagnostics(list);
+        h.step();
+        take_count(Count::ScrollMarks);
+        h.step();
+        let bar = h.query(Role::Button, "10000 errors").expect("the most serious kept, counted").rect;
+        let drawn = take_count(Count::ScrollMarks);
+        assert!(drawn >= 1 && drawn as f32 <= bar.height() * h.ctx().pixels_per_point(), "{drawn} marks");
     }
 
     #[test]

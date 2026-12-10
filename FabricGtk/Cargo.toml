@@ -18,6 +18,9 @@ default = ["gtk"]
 # only what needs no GTK (its conversions, `GtkInput`, and the decisions the area makes), so its
 # unit tests build and run with no GTK installed: `cargo test -p fabric_gtk --no-default-features`.
 gtk = ["dep:gtk"]
+# Screen readers (`FabricArea::enable_screen_readers`): each frame's accessibility tree goes to
+# AT-SPI through AccessKit's Unix adapter, as fabric_ui's `accesskit-winit` does for winit.
+accesskit = ["gtk", "fabric_ui/accesskit", "dep:accesskit", "dep:accesskit_unix"]
 # For Fabric UI's end-to-end tests only (the fabric_ui_e2e crate): runs the area's checks that need
 # its insides in real GTK windows (`fabric_gtk::e2e`). Not part of the API.
 e2e = ["gtk"]
@@ -32,6 +35,9 @@ fabric_ui.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.19.0", optional = true }
 wgpu = "31.0.1"
+# The versions fabric_ui's accesskit and accesskit_winit use
+accesskit = { version = "0.25", optional = true }
+accesskit_unix = { version = "0.24", optional = true }
 
 [dev-dependencies]
 # The window example fills in what the bundled font lacks (Chinese, Japanese) from the system's

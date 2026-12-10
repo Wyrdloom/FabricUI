@@ -34,7 +34,7 @@ fabric_png = { path = "FabricPng", version = "0.1.57" }
 fabric_shape = { path = "FabricShape", version = "0.1.58" }
 fabric_text = { path = "FabricText", version = "0.1.62" }
 fabric_ui = { path = ".", version = "0.1.95", default-features = false }
-fabric_unicode = { path = "FabricUnicode", version = "0.1.57" }
+fabric_unicode = { path = "FabricUnicode", version = "0.1.58" }
 fabric_webp = { path = "FabricWebp", version = "0.1.57" }
 
 [lib]
@@ -55,6 +55,9 @@ color-emoji = ["fabric_text/color"]
 system-fonts = ["fabric_text/system-fonts"]
 # Text in any language: all of the above.
 intl = ["bidi", "arabic", "color-emoji", "system-fonts"]
+# A monospaced font of its own for terminals, code editors and inline code: a subset of Noto Sans
+# Mono's Regular and Bold, bundled (`FontId::MONO`, every theme's `code_font`).
+mono-font = ["fabric_text/mono"]
 # Decoding images for file previews (`fabric_ui::images`): PNG, JPEG, GIF and WebP, each its own.
 png = ["dep:fabric_png"]
 jpeg = ["dep:fabric_jpeg"]

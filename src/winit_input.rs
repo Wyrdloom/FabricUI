@@ -511,77 +511,16 @@ impl WinitInput {
 #[cfg(feature = "accesskit-winit")]
 pub struct AccessKitWinit {
     adapter: accesskit_winit::Adapter,
-    shared: std::sync::Arc<AccessShared>,
-}
-
-#[cfg(feature = "accesskit-winit")]
-#[derive(Default)]
-struct AccessShared {
-    requests: std::sync::Mutex<Vec<crate::access::AccessRequest>>,
-    /// The text runs of the tree last sent, to read text selections back in.
-    runs: std::sync::Mutex<crate::access::TextRuns>,
-    active: std::sync::atomic::AtomicBool,
-    wake: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
-}
-
-#[cfg(feature = "accesskit-winit")]
-impl AccessShared {
-    fn wake(&self) {
-        if let Some(w) = self.wake.get() {
-            w();
-        }
-    }
-}
-
-/// Adds a screen reader's request to those waiting for a frame. They keep coming while no frame
-/// runs (the window minimised, or hidden on macOS, where it isn't asked to redraw), so at most
-/// `MAX_ACCESS_REQUESTS` wait: the oldest go.
-#[cfg_attr(not(feature = "accesskit-winit"), allow(dead_code))]
-fn push_request(waiting: &mut Vec<crate::access::AccessRequest>, r: crate::access::AccessRequest) {
-    waiting.push(r);
-    let over = waiting.len().saturating_sub(crate::input::MAX_ACCESS_REQUESTS);
-    waiting.drain(..over);
-}
-
-#[cfg(feature = "accesskit-winit")]
-struct Handler(std::sync::Arc<AccessShared>);
-
-#[cfg(feature = "accesskit-winit")]
-impl accesskit::ActivationHandler for Handler {
-    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        // The next frame sends it
-        self.0.active.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.0.wake();
-        None
-    }
-}
-
-#[cfg(feature = "accesskit-winit")]
-impl accesskit::ActionHandler for Handler {
-    fn do_action(&mut self, request: accesskit::ActionRequest) {
-        let r = self.0.runs.lock().unwrap_or_else(|e| e.into_inner()).request(&request);
-        if let Some(r) = r {
-            push_request(&mut self.0.requests.lock().unwrap_or_else(|e| e.into_inner()), r);
-            self.0.wake();
-        }
-    }
-}
-
-#[cfg(feature = "accesskit-winit")]
-impl accesskit::DeactivationHandler for Handler {
-    fn deactivate_accessibility(&mut self) {
-        self.0.active.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
+    bridge: crate::access_bridge::AccessBridge,
 }
 
 #[cfg(feature = "accesskit-winit")]
 impl AccessKitWinit {
     /// The adapter for `window`, which must not have been shown yet.
     pub fn new(event_loop: &winit::event_loop::ActiveEventLoop, window: &winit::window::Window, wake: impl Fn() + Send + Sync + 'static) -> AccessKitWinit {
-        let shared = std::sync::Arc::new(AccessShared::default());
-        let _ = shared.wake.set(Box::new(wake));
-        let adapter = accesskit_winit::Adapter::with_direct_handlers(event_loop, window, Handler(shared.clone()), Handler(shared.clone()), Handler(shared.clone()));
-        AccessKitWinit { adapter, shared }
+        let bridge = crate::access_bridge::AccessBridge::new(wake);
+        let adapter = accesskit_winit::Adapter::with_direct_handlers(event_loop, window, bridge.handler(), bridge.handler(), bridge.handler());
+        AccessKitWinit { adapter, bridge }
     }
 
     /// Passes a window event on (focus changes, the window moving).
@@ -591,25 +530,21 @@ impl AccessKitWinit {
 
     /// Screen readers' requests since the last frame, into the input.
     pub fn add_requests(&self, input: &mut WinitInput) {
-        let taken = std::mem::take(&mut *self.shared.requests.lock().unwrap_or_else(|e| e.into_inner()));
-        for r in taken {
+        for r in self.bridge.take_requests() {
             input.access_request(r);
         }
     }
 
     /// Whether a screen reader (or other assistive technology) is listening.
     pub fn is_active(&self) -> bool {
-        self.shared.active.load(std::sync::atomic::Ordering::SeqCst)
+        self.bridge.is_active()
     }
 
     /// Sends a frame's tree, when something is listening. `origin` is where the UI is drawn in
     /// the window, in points.
     pub fn update(&mut self, out: &FrameOutput, pixels_per_point: f32, origin: crate::geom::Vec2) {
-        let shared = &self.shared;
-        self.adapter.update_if_active(|| {
-            *shared.runs.lock().unwrap_or_else(|e| e.into_inner()) = out.access.text_runs();
-            out.access.to_accesskit(pixels_per_point, origin)
-        });
+        let bridge = &self.bridge;
+        self.adapter.update_if_active(|| bridge.tree(out, pixels_per_point, origin));
     }
 }
 
@@ -1285,16 +1220,9 @@ mod tests {
     }
 
     #[test]
-    fn screen_reader_requests_waiting_for_a_frame_are_capped() {
+    fn screen_reader_requests_waiting_for_frames_in_the_input_are_capped() {
         use crate::access::{AccessAction, AccessRequest};
         let req = |n: usize| AccessRequest { target: Id::new(n), action: AccessAction::Focus };
-        // On AccessKit's thread, while no frame runs
-        let mut waiting = Vec::new();
-        for n in 0..1000 {
-            push_request(&mut waiting, req(n));
-        }
-        assert_eq!(waiting, (1000 - crate::input::MAX_ACCESS_REQUESTS..1000).map(req).collect::<Vec<_>>(), "the newest");
-        // And in the input, waiting for frames
         let mut w = WinitInput::new(1.0);
         for n in 0..1000 {
             w.access_request(req(n));

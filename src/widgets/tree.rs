@@ -31,6 +31,33 @@ pub(crate) struct TreeMemory {
     height: f32,
     /// Keys pressed after one that opened or closed an item, for the next frame.
     held: Vec<InputEvent>,
+    /// What's been typed for type-ahead, and when the last of it was.
+    typed: String,
+    typed_at: f64,
+}
+
+/// How long after a letter typed the next is part of the same type-ahead (as in Web UI and
+/// file managers); after it, typing starts afresh.
+pub const TYPE_AHEAD_SECONDS: f64 = 1.0;
+
+/// Type-ahead: `c` typed at `now` onto what `typed` holds from `typed_at`, and the item of
+/// `labels` it goes to, `cur` the item the keyboard is on. Letters typed close together make one
+/// prefix, matched from the item the keyboard is on (so "ca" stays on "cat"); the same letter
+/// again and again goes on through the items starting with it; a pause starts afresh.
+fn type_ahead(typed: &mut String, typed_at: &mut f64, c: char, now: f64, labels: &[&str], cur: Option<usize>) -> Option<usize> {
+    if now - *typed_at > TYPE_AHEAD_SECONDS || now < *typed_at {
+        typed.clear();
+    }
+    *typed_at = now;
+    typed.extend(c.to_lowercase());
+    let n = labels.len();
+    if n == 0 {
+        return None;
+    }
+    let first = typed.chars().next().unwrap_or(c);
+    // (One letter, or one letter again and again: the next item starting with it)
+    let (prefix, from) = if typed.chars().all(|t| t == first) { (first.to_string(), cur.map_or(0, |a| a + 1)) } else { (typed.clone(), cur.unwrap_or(0)) };
+    (0..n).map(|k| (from + k) % n).find(|&k| labels[k].to_lowercase().starts_with(&prefix))
 }
 
 impl TreeMemory {
@@ -45,6 +72,7 @@ impl TreeMemory {
         self.last = Vec::new();
         self.height = 0.0;
         self.held = Vec::new();
+        self.typed = String::new();
     }
 }
 
@@ -72,6 +100,12 @@ struct TreeStack(Vec<TreeFrame>);
 /// Where the `TreeStack` is kept.
 const TREE_STACK: Id = Id(0x00fa_b51c_7233_0001);
 
+/// Whether the keyboard is on item `id` of the tree being drawn: the tree has focus and its
+/// keyboard is on that item (as focus is on a widget outside a tree).
+pub(crate) fn keyboard_on_item(ctx: &mut crate::context::Context, id: Id) -> bool {
+    ctx.state::<TreeStack>(TREE_STACK).0.last().is_some_and(|f| f.focused && f.cursor == Some(id))
+}
+
 /// What `tree` returns.
 pub struct TreeResponse<R> {
     /// The tree as one widget: it has focus while the keyboard moves among its items.
@@ -88,7 +122,9 @@ impl Ui<'_> {
     /// A tree of `tree_node`s drawn by `f`, as one stop in the Tab order. While it has focus,
     /// Up and Down move among the items shown, Right opens an item (or moves to its first
     /// child), Left closes it (or moves to its parent), Home and End go to the first and last,
-    /// a letter goes to the next item starting with it, and Enter activates the item. The item
+    /// letters typed go to the item starting with them (letters typed within
+    /// `TYPE_AHEAD_SECONDS` of each other make one name, the same letter again goes on to the
+    /// next item starting with it), and Enter activates the item. The item
     /// moved to is chosen: its `tree_node` says it was clicked (`clicked()`), so an app that
     /// chooses items on a click chooses them from the keyboard too, and an activated item's
     /// says it was double-clicked. The item is scrolled into view in the scroll area the tree is in.
@@ -119,6 +155,7 @@ impl Ui<'_> {
             };
             let m = self.modifiers();
             let plain = !(m.command || m.ctrl || m.alt);
+            let now = self.ctx.input.time;
             // Each press in the order made, moving on from the last (two in one frame move two
             // items), the keys held from last frame first. Once one opens or closes an item, the
             // rest wait for the next frame, when its items are drawn as they are now.
@@ -146,6 +183,10 @@ impl Ui<'_> {
                     continue;
                 }
                 let cur = to.or(at);
+                // (Any other key ends what's typed for type-ahead)
+                if typed.is_none() {
+                    mem.typed.clear();
+                }
                 match e {
                     InputEvent::Key(Key::Down) => to = Some(cur.map_or(0, |a| (a + 1).min(n - 1))),
                     InputEvent::Key(Key::Up) => to = Some(cur.map_or(0, |a| a.saturating_sub(1))),
@@ -170,12 +211,11 @@ impl Ui<'_> {
                     },
                     InputEvent::Key(Key::Space) => select_here = true,
                     InputEvent::Key(Key::Enter) => activate = cur.map(|a| items[a].id).or(mem.cursor),
-                    // Type-ahead: the next item whose name starts with the letter typed
+                    // Type-ahead: the item whose name starts with what's typed
                     _ => {
                         let Some(c) = typed else { continue };
-                        let from = cur.map_or(0, |a| a + 1);
-                        let lower: String = c.to_lowercase().collect();
-                        if let Some(k) = (0..n).map(|k| (from + k) % n).find(|&k| items[k].label.to_lowercase().starts_with(&lower)) {
+                        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+                        if let Some(k) = type_ahead(&mut mem.typed, &mut mem.typed_at, c, now, &labels, cur) {
                             to = Some(k);
                         }
                     }
@@ -475,6 +515,8 @@ mod tests {
         assert_eq!(h.focused().map(|n| n.role), Some(Role::Tree), "a click gives the tree focus");
         h.type_text("r");
         assert_eq!(sel(&h), "README.md");
+        // (After a pause, or "rs" is the name typed)
+        h.pass_time(TYPE_AHEAD_SECONDS + 0.5);
         h.type_text("s");
         assert_eq!(sel(&h), "src", "round from the end");
         h.press(Key::Enter);
@@ -737,6 +779,60 @@ mod tests {
         h.events(vec![InputEvent::Text("r".into()), InputEvent::Key(Key::Enter), InputEvent::Key(Key::Home)], Modifiers::NONE);
         assert_eq!(h.state().opened.as_deref(), Some("README.md"));
         assert_eq!(sel(&h), "src");
+    }
+
+    #[test]
+    fn type_ahead_joins_letters_typed_close_together_and_cycles_one_letter_again() {
+        let labels = ["Cargo.toml", "cat", "car", "Cow", "dog"];
+        let (mut typed, mut at) = (String::new(), f64::NEG_INFINITY);
+        let mut go = |c: char, now: f64, cur: Option<usize>| type_ahead(&mut typed, &mut at, c, now, &labels, cur);
+        // One letter: the next item after the keyboard's starting with it
+        assert_eq!(go('c', 0.0, Some(4)), Some(0));
+        // A second letter soon after: the name typed, from the item the keyboard is on
+        assert_eq!(go('a', 0.2, Some(0)), Some(0));
+        assert_eq!(go('t', 0.4, Some(0)), Some(1), "\"cat\"");
+        // After a pause, afresh
+        assert_eq!(go('d', 0.4 + TYPE_AHEAD_SECONDS + 0.1, Some(1)), Some(4));
+        // The same letter again and again goes on through the items starting with it
+        let t = 10.0;
+        assert_eq!(go('c', t, Some(4)), Some(0));
+        assert_eq!(go('c', t + 0.1, Some(0)), Some(1));
+        assert_eq!(go('c', t + 0.2, Some(1)), Some(2));
+        assert_eq!(go('c', t + 0.3, Some(2)), Some(3), "case is ignored");
+        // A name nothing starts with goes nowhere; a clock gone back starts afresh
+        assert_eq!(go('x', t + 0.4, Some(3)), None);
+        assert_eq!(go('d', t - 5.0, Some(3)), Some(4));
+    }
+
+    #[test]
+    fn letters_typed_quickly_in_a_tree_go_to_the_item_named_by_them() {
+        let mut h = Harness::new_state(
+            |ui, sel: &mut String| {
+                ui.tree("pets", "Pets", |ui| {
+                    for name in ["cat", "car", "cow", "dog"] {
+                        if ui.tree_node(name, name, *sel == name, false, false, |_| {}).clicked() {
+                            *sel = name.to_string();
+                        }
+                    }
+                });
+            },
+            String::new(),
+        );
+        h.click(Role::TreeItem, "dog");
+        h.type_text("co");
+        assert_eq!(h.state(), "cow", "both letters, not \"o\" alone");
+        // A pause, then a letter on its own
+        h.pass_time(TYPE_AHEAD_SECONDS + 0.5);
+        h.type_text("d");
+        assert_eq!(h.state(), "dog");
+        // Another key between ends the name typed
+        h.pass_time(TYPE_AHEAD_SECONDS + 0.5);
+        h.type_text("c");
+        assert_eq!(h.state(), "cat");
+        h.press(Key::Down);
+        assert_eq!(h.state(), "car");
+        h.type_text("o");
+        assert_eq!(h.state(), "car", "\"o\" on its own, not \"co\"");
     }
 
     /// Trees with ids made from data (`.1`, changing) and one the keyboard moved in, all

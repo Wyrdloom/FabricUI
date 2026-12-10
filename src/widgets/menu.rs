@@ -49,6 +49,8 @@ struct LevelState {
     /// The frame it was last drawn: not drawn last frame (opened again), its items start from
     /// their top, not where the wheel left them.
     seen: Option<u64>,
+    /// Where it was last drawn (a submenu's: the pointer heading there leaves it open).
+    rect: Rect,
 }
 
 /// An open menu and its submenus.
@@ -67,6 +69,26 @@ struct MenuRoot {
     /// Its levels' rects, this frame and last: a press outside them closes it.
     rects: Vec<Rect>,
     rects_prev: Vec<Rect>,
+    /// The item the pointer came to, and when, waiting for it to rest there
+    /// (`Theme::submenu_delay`) before its submenu opens, or before it's highlighted when the
+    /// pointer came to it heading for another's submenu.
+    pending: Option<(Id, f64)>,
+}
+
+/// Whether the pointer moving from `from` to `to` heads for submenu `sub`: `to` is in the
+/// triangle between `from` and the submenu's near side, so the items it crosses on the way don't
+/// close it.
+fn aims_at(from: Vec2, to: Vec2, sub: Rect) -> bool {
+    if !sub.is_positive() || sub.contains(from) || from == to {
+        return false;
+    }
+    let x = if sub.min.x >= from.x { sub.min.x } else if sub.max.x <= from.x { sub.max.x } else { return false };
+    let (a, b, c) = (from, vec2(x, sub.min.y), vec2(x, sub.max.y));
+    let cross = |p: Vec2, q: Vec2, r: Vec2| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    let (d1, d2, d3) = (cross(a, b, to), cross(b, c, to), cross(c, a, to));
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
 }
 
 /// A level being drawn.
@@ -579,7 +601,7 @@ impl Ui<'_> {
         let (again, resizes) = super::dialog::settle(st.size, frame.size(), st.resizes);
         self.ctx.output.needs_repaint |= again || super::dialog::scrolls_changed(content, max_h, scrolls);
         self.ctx.output.settling |= again;
-        *self.ctx.state::<LevelState>(level) = LevelState { hi, items: lf.items, width: lf.width, size: frame.size(), want_first: st.want_first, drawn: true, content, resizes, seen: Some(frame_no) };
+        *self.ctx.state::<LevelState>(level) = LevelState { hi, items: lf.items, width: lf.width, size: frame.size(), want_first: st.want_first, drawn: true, content, resizes, seen: Some(frame_no), rect: frame };
         r
     }
 
@@ -762,20 +784,61 @@ impl Ui<'_> {
         }
         let mut sub_open = in_menu && kind == ItemKind::Sub && root(self.ctx, root_id).chain.get(depth) == Some(&id);
         if in_menu && r.enabled {
-            // The pointer moving onto an item highlights it, opening its submenu or closing
-            // another's
+            // The pointer moving onto an item highlights it, closing another's submenu, and its
+            // own submenu opens once the pointer rests on it a moment. Heading for the submenu open
+            // from another item, the items crossed on the way leave it open (unless the pointer
+            // rests on one).
+            let (now, delay) = (self.ctx.input.time, self.ctx.theme.submenu_delay);
             let moved = self.ctx.prev_pointer != self.ctx.input.pointer || self.ctx.input.primary.pressed;
             if r.hovered && moved {
-                hi = Some(id);
+                let other = root(self.ctx, root_id).chain.get(depth).copied().filter(|&o| o != id);
+                let sub = other.map_or(Rect::NOTHING, |o| self.ctx.state::<LevelState>(o.with("menu")).rect);
+                let aiming = matches!((self.ctx.prev_pointer, self.ctx.input.pointer), (Some(a), Some(b)) if aims_at(a, b, sub));
                 let rs = root(self.ctx, root_id);
-                rs.key_depth = depth;
-                rs.chain.truncate(depth);
-                if kind == ItemKind::Sub {
-                    rs.chain.push(id);
-                    sub_open = true;
+                if aiming || (kind == ItemKind::Sub && !sub_open) {
+                    if rs.pending.is_none_or(|(p, _)| p != id) {
+                        rs.pending = Some((id, now));
+                    }
+                } else {
+                    rs.pending = None;
                 }
-                self.ctx.memory.set_focus(Some(id));
-                self.ctx.memory.focus_claimed = true;
+                if !aiming {
+                    hi = Some(id);
+                    rs.key_depth = depth;
+                    if other.is_some() {
+                        rs.chain.truncate(depth);
+                        // (The submenu was drawn open this frame, before this item: drawn again closed)
+                        self.ctx.output.needs_repaint = true;
+                    }
+                    self.ctx.memory.set_focus(Some(id));
+                    self.ctx.memory.focus_claimed = true;
+                }
+            }
+            // Rested on: highlighted, and its submenu opened
+            if r.hovered
+                && let Some((p, since)) = root(self.ctx, root_id).pending
+                && p == id
+            {
+                let waited = now - since;
+                if waited >= delay || waited < 0.0 {
+                    let rs = root(self.ctx, root_id);
+                    rs.pending = None;
+                    rs.key_depth = depth;
+                    let closed = rs.chain.get(depth).is_some_and(|&o| o != id);
+                    if closed {
+                        rs.chain.truncate(depth);
+                    }
+                    if kind == ItemKind::Sub && rs.chain.get(depth) != Some(&id) {
+                        rs.chain.push(id);
+                    }
+                    self.ctx.output.needs_repaint |= closed;
+                    sub_open = kind == ItemKind::Sub;
+                    hi = Some(id);
+                    self.ctx.memory.set_focus(Some(id));
+                    self.ctx.memory.focus_claimed = true;
+                } else {
+                    self.ctx.request_repaint_after(delay - waited);
+                }
             }
             if kind == ItemKind::Sub {
                 let expand = self.take_access_request(id, |a| *a == AccessAction::Expand).is_some();
@@ -1186,6 +1249,8 @@ mod tests {
     use crate::input::{InputEvent, Key, Modifiers};
     use crate::ui::Ui;
     use crate::vec2;
+    use super::aims_at;
+    use crate::geom::Rect;
 
     #[derive(Default)]
     struct Doc {
@@ -1224,6 +1289,13 @@ mod tests {
 
     fn focused<S: 'static>(h: &Harness<S>) -> String {
         h.focused().map(|n| n.label).unwrap_or_default()
+    }
+
+    /// The pointer rests where it is long enough for a submenu under it to open.
+    fn rest<S: 'static>(h: &mut Harness<S>) {
+        let d = h.ctx().theme.submenu_delay;
+        h.pass_time(d);
+        h.step();
     }
 
     #[test]
@@ -1325,6 +1397,8 @@ mod tests {
         let mut h = Harness::new_state(app, Doc::default());
         h.right_click(Role::Button, "Document");
         h.hover(Role::MenuItem, "Share");
+        assert_eq!(h.get(Role::MenuItem, "Share").expanded, Some(false), "not until the pointer rests on it");
+        rest(&mut h);
         assert_eq!(h.get(Role::MenuItem, "Share").expanded, Some(true));
         h.get(Role::Menu, "Share");
         h.click(Role::MenuItem, "Link");
@@ -1351,6 +1425,50 @@ mod tests {
         h.press(Key::Escape);
         assert!(h.query(Role::Menu, "").is_none());
         assert_eq!(focused(&h), "Document");
+    }
+
+    #[test]
+    fn the_pointer_aims_at_a_submenu_inside_the_triangle_toward_its_near_side() {
+        let sub = Rect::from_min_max(vec2(100.0, 0.0), vec2(200.0, 100.0));
+        assert!(aims_at(vec2(50.0, 20.0), vec2(80.0, 60.0), sub), "down and across, toward it");
+        assert!(!aims_at(vec2(50.0, 20.0), vec2(50.0, 44.0), sub), "straight down");
+        assert!(!aims_at(vec2(50.0, 20.0), vec2(30.0, 30.0), sub), "away from it");
+        assert!(!aims_at(vec2(50.0, 20.0), vec2(50.0, 20.0), sub), "not moving");
+        // On the left of its menu: toward its right side
+        let left = Rect::from_min_max(vec2(0.0, 0.0), vec2(40.0, 100.0));
+        assert!(aims_at(vec2(90.0, 20.0), vec2(60.0, 50.0), left));
+        assert!(!aims_at(vec2(90.0, 20.0), vec2(60.0, 50.0), Rect::NOTHING), "no submenu");
+    }
+
+    /// Heading from a submenu's item toward the submenu across the item below leaves it open;
+    /// resting on that item, or moving straight onto it, highlights it and closes the submenu.
+    #[test]
+    fn items_crossed_on_the_way_to_a_submenu_leave_it_open() {
+        let mut h = Harness::new_state(app, Doc::default());
+        h.right_click(Role::Button, "Document");
+        h.hover(Role::MenuItem, "Share");
+        rest(&mut h);
+        assert_eq!(h.get(Role::MenuItem, "Share").expanded, Some(true));
+        let delete = h.get(Role::MenuItem, "Delete").rect;
+        let toward = vec2(delete.max.x - 3.0, delete.center().y);
+        h.hover_at(toward);
+        assert_eq!(h.get(Role::MenuItem, "Share").expanded, Some(true), "still open on the way");
+        assert_eq!(focused(&h), "Share");
+        rest(&mut h);
+        assert_eq!(focused(&h), "Delete", "rested on, it's highlighted");
+        // (Its submenu was drawn before the item rested on: closed from the frame asked for next)
+        assert!(h.output().needs_repaint);
+        h.step();
+        assert_eq!(h.get(Role::MenuItem, "Share").expanded, Some(false));
+        // Straight down from the item: closed at once
+        h.hover(Role::MenuItem, "Share");
+        rest(&mut h);
+        let share = h.get(Role::MenuItem, "Share").rect;
+        h.hover_at(vec2(share.min.x + 10.0, share.center().y));
+        h.hover_at(vec2(share.min.x + 10.0, delete.center().y));
+        h.step();
+        assert_eq!(h.get(Role::MenuItem, "Share").expanded, Some(false));
+        assert_eq!(focused(&h), "Delete");
     }
 
     #[test]
@@ -2494,6 +2612,7 @@ mod tests {
             h.right_click(Role::Button, "Item");
             h.steps(3);
             h.hover(Role::MenuItem, "More");
+            rest(&mut h);
             h.steps(4);
             let menu = h.get(Role::Menu, "").rect;
             let sub = h.get(Role::Menu, "More").rect;
@@ -2526,6 +2645,7 @@ mod tests {
         h.steps(3);
         let item = h.all(Role::MenuItem).into_iter().find(|it| it.rect.min.y < 8.0 && it.rect.max.y > 10.0).expect("an item partly out of view");
         h.hover_at(vec2(item.rect.center().x, item.rect.max.y - 1.0));
+        rest(&mut h);
         h.steps(4);
         let sub = h.get(Role::Menu, &item.label).rect;
         assert!(in_window(sub), "{:?}", sub);
@@ -2777,6 +2897,7 @@ mod tests {
         h.right_click(Role::Button, "Item");
         h.steps(2);
         h.hover(Role::MenuItem, "More");
+        rest(&mut h);
         h.steps(3);
         assert!(!h.get(Role::MenuItem, "s0").offscreen, "opens at its top");
         let over = h.get(Role::Menu, "More").rect.center();
@@ -2788,6 +2909,7 @@ mod tests {
         h.steps(2);
         assert!(h.query(Role::Menu, "More").is_none(), "closed");
         h.hover(Role::MenuItem, "More");
+        rest(&mut h);
         h.steps(3);
         assert!(!h.get(Role::MenuItem, "s0").offscreen, "opened again at its top");
     }

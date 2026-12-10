@@ -7,7 +7,7 @@
 //! as `InputEvent::Access`. The test harness (`Harness`) finds widgets in the same tree.
 
 use crate::context::Id;
-use crate::geom::Rect;
+use crate::geom::{Rect, Vec2};
 use std::collections::HashMap;
 
 /// What a widget is.
@@ -136,6 +136,9 @@ pub struct AccessNode {
     pub disabled: bool,
     /// Can take keyboard focus (in the Tab order).
     pub focusable: bool,
+    /// Responds to a click, though it may not be in the Tab order (a tab bar's tabs and a list's
+    /// rows are one stop, arrows moving among them): a screen reader may click it.
+    pub clickable: bool,
     pub focused: bool,
     pub toggled: Option<Toggled>,
     pub expanded: Option<bool>,
@@ -285,6 +288,14 @@ impl AccessTree {
     /// How many nodes there are this frame so far (to drop those made after, with `truncate`).
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Moves the nodes made after the first `len` by `by` (what a dialog drew, moved before it's
+    /// seen, as its painting is).
+    pub(crate) fn shift_since(&mut self, len: usize, by: Vec2) {
+        for node in self.nodes.iter_mut().skip(len.max(1)) {
+            node.rect = Rect::from_min_size(node.rect.min + by, node.rect.size());
+        }
     }
 
     /// Drops the nodes made after the first `len` (widgets laid out only to be measured, which
@@ -639,6 +650,10 @@ mod accesskit_bridge {
                     }
                     if let Some(v) = &n.value {
                         a.set_value(v.clone());
+                    } else if n.role == Role::Label && !n.label.is_empty() {
+                        // AccessKit reads a label's text from its value: with only a label, screen readers had its
+                        // name empty (2026-12-10, found reading the demo over AT-SPI)
+                        a.set_value(n.label.clone());
                     }
                     if let Some(d) = &n.description {
                         a.set_description(d.clone());
@@ -717,6 +732,10 @@ mod accesskit_bridge {
                     }
                     if n.focusable && !n.disabled {
                         a.add_action(ak::Action::Focus);
+                    }
+                    // (Anything that responds to a click, a Tab stop or not: a screen reader couldn't press a tab
+                    // not shown, a list's row or a menu's item, which aren't, 2026-12-10)
+                    if (n.focusable || n.clickable) && !n.disabled {
                         a.add_action(ak::Action::Click);
                     }
                     if matches!(n.role, Role::TextInput | Role::MultilineTextInput) && !n.read_only {
@@ -831,6 +850,42 @@ mod accesskit_bridge {
             assert_eq!(check.bounds(), Some(ak::Rect { x0: 30.0, y0: 20.0, x1: 70.0, y1: 40.0 }), "in the window's pixels");
             let (_, region) = u.nodes.iter().find(|(id, _)| *id == ak::NodeId(g.0)).unwrap();
             assert_eq!(region.children(), &[ak::NodeId(Id::new("c").0)]);
+        }
+
+        /// What responds to a click can be clicked by a screen reader, a Tab stop or not; only Tab stops are
+        /// offered focus.
+        #[test]
+        fn what_responds_to_a_click_offers_it_to_accesskit_tab_stop_or_not() {
+            let mut h = crate::Harness::new_state(|ui, tab: &mut usize| {
+                ui.tabs(tab, &["Widgets", "Lists"]);
+            }, 0);
+            h.step();
+            let u = h.output().access.to_accesskit(1.0, Vec2::ZERO);
+            let get = |label: &str| u.nodes.iter().find(|(_, n)| n.label() == Some(label)).map(|(_, n)| n.clone()).unwrap();
+            let (shown, other) = (get("Widgets"), get("Lists"));
+            assert!(shown.supports_action(ak::Action::Click) && other.supports_action(ak::Action::Click), "both pressed");
+            assert!(shown.supports_action(ak::Action::Focus) && !other.supports_action(ak::Action::Focus), "one Tab stop");
+            // And clicking the one not shown shows it
+            h.request(Role::Tab, "Lists", AccessAction::Click);
+            h.step();
+            assert_eq!(*h.state(), 1);
+        }
+
+        /// A label's text is its value to AccessKit, which names a label by its value (a screen reader read every
+        /// label of the demo as nothing, given only their AccessKit labels).
+        #[test]
+        fn a_labels_text_goes_to_accesskit_as_its_value() {
+            let mut t = AccessTree::new();
+            let (l, v) = (Id::new("l"), Id::new("v"));
+            t.node(l, AccessTree::ROOT, Role::Label, Rect::default()).label = "Clicked 1 times".into();
+            // (One given a value of its own keeps it)
+            let n = t.node(v, AccessTree::ROOT, Role::Label, Rect::default());
+            n.label = "Size".into();
+            n.value = Some("12 KB".into());
+            let u = t.to_accesskit(1.0, Vec2::ZERO);
+            let get = |id: Id| &u.nodes.iter().find(|(i, _)| *i == ak::NodeId(id.0)).unwrap().1;
+            assert_eq!(get(l).value(), Some("Clicked 1 times"));
+            assert_eq!(get(v).value(), Some("12 KB"));
         }
 
         #[test]

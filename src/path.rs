@@ -431,6 +431,80 @@ pub(crate) fn stroke(lines: &[Polyline], width: f32, tolerance: f32, budget: &mu
     Some(out)
 }
 
+/// How far a miter join may reach past its corner, in stroke widths, before it's cut off flat
+/// (a bevel): SVG's `stroke-miterlimit` as it starts.
+pub(crate) const MITER_LIMIT: f32 = 4.0;
+
+/// The outline of `lines` stroked `width` wide with sharp corners: square ends cut off at each
+/// end (butt caps) and pointed joins (miters, beveled past `MITER_LIMIT`), as Web UI's `sharp`
+/// icons are stroked. Polygons all turning the same way, whose union (non-zero) is the stroke;
+/// each point made is taken from `budget`, and None, having made nothing, when it's too small.
+pub(crate) fn stroke_sharp(lines: &[Polyline], width: f32, budget: &mut usize) -> Option<Vec<Vec<Vec2>>> {
+    let r = width * 0.5;
+    if r <= 0.0 || !r.is_finite() {
+        return Some(Vec::new());
+    }
+    // A quad on every piece and at most four points at every corner
+    let points: usize = lines.iter().map(|l| l.points.len()).sum();
+    let need = points * 8;
+    if need > *budget {
+        return None;
+    }
+    *budget -= need;
+    let mut out = Vec::new();
+    for l in lines {
+        // (Points on top of the one before make no piece, nor a corner)
+        let mut p: Vec<Vec2> = Vec::with_capacity(l.points.len());
+        for &q in &l.points {
+            if p.last().is_none_or(|&last: &Vec2| (q - last).length() > 1e-6) {
+                p.push(q);
+            }
+        }
+        let closed = l.closed && p.len() > 2;
+        if closed && (p[0] - p[p.len() - 1]).length() <= 1e-6 {
+            p.pop();
+        }
+        if p.len() < 2 {
+            continue;
+        }
+        let n = if closed { p.len() } else { p.len() - 1 };
+        let unit = |i: usize| {
+            let d = p[(i + 1) % p.len()] - p[i];
+            d * (1.0 / d.length())
+        };
+        for i in 0..n {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            let side = {
+                let u = unit(i);
+                vec2(-u.y, u.x) * r
+            };
+            out.push(ccw(vec![a + side, b + side, b - side, a - side]));
+        }
+        // The corners: on the outside of each turn, a point where the sides meet (or cut off)
+        let corners = if closed { 0..p.len() } else { 1..p.len() - 1 };
+        for k in corners {
+            let (u1, u2) = (unit((k + p.len() - 1) % p.len()), unit(k));
+            let cross = u1.x * u2.y - u1.y * u2.x;
+            let dot = u1.x * u2.x + u1.y * u2.y;
+            if cross.abs() < 1e-6 && dot > 0.0 {
+                continue;
+            }
+            let s = if cross > 0.0 { -1.0 } else { 1.0 };
+            let (n1, n2) = (vec2(-u1.y, u1.x) * (r * s), vec2(-u2.y, u2.x) * (r * s));
+            let b = p[k];
+            // (The miter's length over the stroke's width is 1 / sin(half the angle between the pieces))
+            let reach = (2.0 / (1.0 + dot).max(1e-9)).sqrt();
+            if reach <= MITER_LIMIT {
+                let tip = b + (n1 + n2) * (1.0 / (1.0 + dot));
+                out.push(ccw(vec![b, b + n1, tip, b + n2]));
+            } else {
+                out.push(ccw(vec![b, b + n1, b + n2]));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// `poly` cut to the box `[x0, y0, x1, y1]` (one side at a time, Sutherland and Hodgman's way).
 /// Inside the box it winds as `poly` does, so a non-zero fill there is the same; outside, it's
 /// along the box's edges at most, however far `poly` reached.
@@ -557,6 +631,40 @@ mod tests {
         let xs: Vec<f32> = polys.iter().flatten().map(|p| p.x).collect();
         let (lo, hi) = (xs.iter().cloned().fold(f32::MAX, f32::min), xs.iter().cloned().fold(f32::MIN, f32::max));
         assert!((lo + 1.0).abs() < 0.01 && (hi - 11.0).abs() < 0.01, "{lo} {hi}");
+    }
+
+    /// Whether point `q` is inside polygon `poly` (crossings).
+    fn inside(poly: &[Vec2], q: Vec2) -> bool {
+        let mut c = false;
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            if (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+                c = !c;
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn a_sharp_stroke_ends_flat_and_meets_in_a_point_at_its_corners() {
+        let covered = |polys: &[Vec<Vec2>], q: Vec2| polys.iter().any(|p| inside(p, q));
+        let lines = flatten(&parse("M0 0 L10 0 L10 10").unwrap(), |p| p, 0.1, &mut { usize::MAX }).unwrap();
+        let polys = stroke_sharp(&lines, 2.0, &mut { usize::MAX }).unwrap();
+        assert!(polys.iter().all(|p| signed_area(p) > 0.0), "every piece turns the same way");
+        // Flat ends: nothing past the start
+        assert!(covered(&polys, vec2(0.5, 0.5)) && !covered(&polys, vec2(-0.5, 0.0)));
+        // A pointed corner: the outside corner covered, as round joins don't
+        assert!(covered(&polys, vec2(10.9, -0.9)), "the miter's point");
+        let round = stroke(&lines, 2.0, 0.05, &mut { usize::MAX }).unwrap();
+        assert!(!covered(&round, vec2(10.9, -0.9)) && covered(&round, vec2(-0.5, 0.0)));
+        // A corner too sharp for a miter is cut off flat
+        let spike = flatten(&parse("M0 0 L10 0 L0 0.5").unwrap(), |p| p, 0.1, &mut { usize::MAX }).unwrap();
+        let polys = stroke_sharp(&spike, 2.0, &mut { usize::MAX }).unwrap();
+        assert!(!covered(&polys, vec2(14.0, 0.0)), "no spike far past its corner");
+        // Too little room: nothing made, nothing taken
+        let mut budget = 4;
+        assert_eq!(stroke_sharp(&lines, 2.0, &mut budget), None);
+        assert_eq!(budget, 4);
     }
 
     #[test]

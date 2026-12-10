@@ -6,7 +6,7 @@ use crate::access::Role;
 use crate::context::{Context, CursorIcon, Id};
 use crate::geom::{Color, Rect, Vec2, vec2};
 use crate::paint::{Quad, TextureId, kind};
-use crate::path::{PathError, Seg, clip_polygon, flatten, parse, stroke};
+use crate::path::{PathError, Seg, clip_polygon, flatten, parse, stroke, stroke_sharp};
 use crate::ui::{Response, Sense, Ui};
 use fabric_font::{FillRule, Outline, Segment, rasterize_filled};
 use std::collections::HashMap;
@@ -73,6 +73,9 @@ struct IconPath {
     even_odd: bool,
     /// Stroked this wide (in the view box's units), round.
     stroke: Option<f32>,
+    /// Stroked with sharp corners (pointed joins, flat ends: Web UI's `sharp`, an SVG's
+    /// `stroke-linejoin="miter"`) rather than round.
+    sharp: bool,
     /// Its shade (a `.webui` line's `bi`/`duo` or `tri`), for `Icon::shade`.
     shade: Shade,
     /// Its width was its own (a `.webui` line's), which `Icon::default_stroke` leaves.
@@ -103,6 +106,8 @@ struct SvgStyle {
     stroke: Option<String>,
     width: Option<f32>,
     even_odd: bool,
+    /// `stroke-linejoin="miter"`: sharp corners.
+    sharp: bool,
     /// `visibility="hidden"`: a child may show itself again with `visible`.
     hidden: bool,
     /// `fill-opacity` and `stroke-opacity` of 0.
@@ -178,13 +183,19 @@ pub(crate) fn svg_color(v: &str) -> Option<[u8; 4]> {
 
 impl Default for SvgStyle {
     fn default() -> Self {
-        SvgStyle { fill: None, stroke: None, width: None, even_odd: false, hidden: false, fill_clear: false, stroke_clear: false, gone: false, fill_alpha: 1.0, stroke_alpha: 1.0, alpha: 1.0 }
+        SvgStyle { fill: None, stroke: None, width: None, even_odd: false, sharp: false, hidden: false, fill_clear: false, stroke_clear: false, gone: false, fill_alpha: 1.0, stroke_alpha: 1.0, alpha: 1.0 }
     }
 }
 
 /// A paint that draws nothing.
 fn no_paint(v: &str) -> bool {
     matches!(v.trim(), "none" | "transparent")
+}
+
+/// Property `name`'s value in a `style` attribute's declarations (`fill-rule: evenodd; fill: red`),
+/// the last given winning, without `!important`.
+fn style_property(style: &str, name: &str) -> Option<String> {
+    style.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().trim_end_matches("!important").trim().to_string()).next_back()
 }
 
 /// A number as an SVG attribute has it (`px` after it allowed).
@@ -195,7 +206,9 @@ fn svg_number(v: Option<String>) -> Option<f32> {
 impl SvgStyle {
     /// The style of an element, `tag`, inside this one.
     fn inside(&self, tag: &str) -> SvgStyle {
-        let attr = |n: &str| svg_attr(tag, n);
+        // (A property in its `style` comes before the attribute of the same name, as CSS has it)
+        let style = svg_attr(tag, "style");
+        let attr = |n: &str| style.as_deref().and_then(|s| style_property(s, n)).or_else(|| svg_attr(tag, n));
         let mut s = self.clone();
         if let Some(f) = attr("fill") {
             s.fill = Some(f);
@@ -211,6 +224,11 @@ impl SvgStyle {
         match attr("fill-rule").as_deref().map(str::trim) {
             Some("evenodd") => s.even_odd = true,
             Some("nonzero") => s.even_odd = false,
+            _ => {}
+        }
+        match attr("stroke-linejoin").as_deref().map(str::trim) {
+            Some("miter" | "miter-clip") => s.sharp = true,
+            Some("round" | "bevel" | "arcs") => s.sharp = false,
             _ => {}
         }
         match attr("visibility").as_deref().map(str::trim) {
@@ -261,7 +279,7 @@ impl Icon {
         }
         let paths = paths.iter().enumerate().map(|(i, d)| {
             let segs = parse(d).map_err(|error| IconError::BadPath { path: i, error })?;
-            Ok(IconPath { d: d.to_string(), segs, fill: true, even_odd: false, stroke: None, shade: Shade::Primary, own_width: false, fill_color: None, stroke_color: None })
+            Ok(IconPath { d: d.to_string(), segs, fill: true, even_odd: false, stroke: None, shade: Shade::Primary, own_width: false, sharp: false, fill_color: None, stroke_color: None })
         }).collect::<Result<Vec<_>, IconError>>()?;
         Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
@@ -289,7 +307,7 @@ impl Icon {
                 _ => None,
             }).next_back().unwrap_or_default();
             let segs = parse(d).map_err(|error| IconError::BadPath { path: paths.len(), error })?;
-            paths.push(IconPath { d: d.to_string(), segs, fill: false, even_odd: false, stroke: Some(width), shade, own_width: own.is_some(), fill_color: None, stroke_color: None });
+            paths.push(IconPath { d: d.to_string(), segs, fill: false, even_odd: false, stroke: Some(width), shade, own_width: own.is_some(), sharp: false, fill_color: None, stroke_color: None });
         }
         Ok(Icon { viewbox: WEBUI_VIEWBOX, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
@@ -453,7 +471,7 @@ impl Icon {
             };
             let fill_color = paint(style.fill.as_deref(), Some([0, 0, 0, 255]), style.fill_alpha * style.alpha);
             let stroke_color = paint(style.stroke.as_deref(), None, style.stroke_alpha * style.alpha);
-            paths.push(IconPath { d, segs, fill, even_odd: style.even_odd, stroke, shade: Shade::Primary, own_width: false, fill_color, stroke_color });
+            paths.push(IconPath { d, segs, fill, even_odd: style.even_odd, stroke, sharp: style.sharp, shade: Shade::Primary, own_width: false, fill_color, stroke_color });
         }
         Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
     }
@@ -485,6 +503,31 @@ impl Icon {
             p.stroke = Some(width);
         }
         self.keyed()
+    }
+
+    /// Every path stroked with sharp corners (pointed joins, flat ends), or round, as
+    /// `webui-icon`'s `sharp` attribute does.
+    pub fn sharp(mut self, on: bool) -> Icon {
+        for p in &mut self.paths {
+            p.sharp = on;
+        }
+        self.keyed()
+    }
+
+    /// Its paths in runs of one shade, in their order: drawn one after another, each in its
+    /// shade's colour, they paint over each other as `webui-icon`'s paths do, each in its own tone.
+    pub fn shade_runs(&self) -> Vec<(Shade, Icon)> {
+        let mut out: Vec<(Shade, Icon)> = Vec::new();
+        let mut start = 0;
+        for i in 1..=self.paths.len() {
+            if i == self.paths.len() || self.paths[i].shade != self.paths[start].shade {
+                let mut icon = self.clone();
+                icon.paths = self.paths[start..i].to_vec();
+                out.push((self.paths[start].shade, icon.keyed()));
+                start = i;
+            }
+        }
+        out
     }
 
     /// Only its paths of `shade`, to draw each shade in its own colour.
@@ -547,7 +590,7 @@ impl Icon {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.viewbox.map(f32::to_bits).hash(&mut h);
         for p in &self.paths {
-            (&p.d, p.fill, p.even_odd, p.stroke.map(f32::to_bits)).hash(&mut h);
+            (&p.d, p.fill, p.even_odd, p.stroke.map(f32::to_bits), p.sharp).hash(&mut h);
         }
         self.transform.map(f32::to_bits).hash(&mut h);
         for (d, _, w) in &self.cuts {
@@ -676,7 +719,7 @@ impl Icon {
                     draw(&lines.iter().map(|l| l.points.clone()).collect::<Vec<_>>(), rule, &mut out, &mut work)?;
                 }
                 if let Some(w) = p.stroke {
-                    let made = stroke(&lines, w * s, tolerance, &mut stroke_points)?;
+                    let made = if p.sharp { stroke_sharp(&lines, w * s, &mut stroke_points)? } else { stroke(&lines, w * s, tolerance, &mut stroke_points)? };
                     work.stroke_points += made.iter().map(Vec::len).sum::<usize>();
                     strokes.extend(made);
                 }
@@ -1098,6 +1141,47 @@ bi|20|M0 22Q0 28 -1 33Q-4 42 -18 54Q-34 66 -34 70Q-34 66 -18 54Q-4 42 0 22z
         let corner = Icon::from_path_data([0.0, 0.0, 10.0, 10.0], &["M0 0H2V2H0z"]).unwrap().rasterize(10);
         assert_eq!((at(&corner, 10, 0, 0), at(&corner, 10, 0, 9)), (255, 0));
         assert_eq!(Icon::from_path_data([0.0, 0.0, 0.0, 10.0], &[]), Err(IconError::BadViewBox));
+    }
+
+    /// A path whose `style` asks for the even-odd rule leaves a hole wound either way, and a
+    /// `style` property wins over the attribute of the same name.
+    #[test]
+    fn an_svg_paths_style_is_read_before_its_attributes() {
+        // The hole wound the same way as the square: only even-odd leaves it empty
+        let svg = |attrs: &str| format!(r#"<svg viewBox="0 0 10 10"><path {attrs} d="M1 1H9V9H1z M3 3H7V7H3z"/></svg>"#);
+        let cov = |attrs: &str| Icon::from_svg(&svg(attrs)).unwrap().rasterize(10);
+        assert_eq!(at(&cov(""), 10, 5, 5), 255, "non-zero fills it");
+        assert_eq!(at(&cov(r#"style="fill-rule: evenodd""#), 10, 5, 5), 0);
+        assert_eq!(at(&cov(r#"fill-rule="evenodd" style="stroke:none;fill-rule:nonzero !important""#), 10, 5, 5), 255, "the style wins");
+        assert_eq!(at(&cov(r#"style="fill:none""#), 10, 2, 2), 0, "its fill from the style too");
+    }
+
+    /// Sharp lines meet in a point at a corner and end flat; round ones round both off.
+    #[test]
+    fn a_sharp_icon_has_pointed_corners_and_flat_ends() {
+        let icon = Icon::from_webui("WEBUI-ICON-L\n20|M-50 -50L50 -50L50 50").unwrap();
+        let px = 100;
+        // (Two units a pixel, the box's middle at pixel 50.) The corner's outside, near (60, -60)
+        // where the sides' edges meet, and before the start, at x -55
+        let (corner, before) = ((79, 21), (22, 25));
+        let round = icon.rasterize(px);
+        let sharp = icon.clone().sharp(true).rasterize(px);
+        assert!(at(&sharp, px, corner.0, corner.1) > 200, "pointed: {}", at(&sharp, px, corner.0, corner.1));
+        assert!(at(&round, px, corner.0, corner.1) < 60, "rounded: {}", at(&round, px, corner.0, corner.1));
+        assert!(at(&round, px, before.0, before.1) > 200, "a round end reaches past its start");
+        assert_eq!(at(&sharp, px, before.0, before.1), 0, "a flat end doesn't");
+        assert_ne!(icon.key, icon.clone().sharp(true).key, "cached apart");
+        // An SVG's miter joins are sharp
+        let svg = Icon::from_svg(r#"<svg viewBox="-100 -100 200 200"><path d="M-50 -50L50 -50L50 50" fill="none" stroke="red" stroke-width="20" stroke-linejoin="miter"/></svg>"#).unwrap();
+        assert!(at(&svg.rasterize(px), px, corner.0, corner.1) > 200);
+    }
+
+    #[test]
+    fn shade_runs_keep_the_paths_in_their_order() {
+        let icon = Icon::from_webui("WEBUI-ICON-X\nM0 0L1 1\nbi|M0 0L2 2\nbi|M0 0L3 3\nM0 0L4 4\ntri|M0 0L5 5").unwrap();
+        let runs: Vec<(Shade, usize)> = icon.shade_runs().iter().map(|(s, i)| (*s, i.path_count())).collect();
+        assert_eq!(runs, [(Shade::Primary, 1), (Shade::Secondary, 2), (Shade::Primary, 1), (Shade::Tertiary, 1)]);
+        assert!(Icon::from_webui("WEBUI-ICON-NONE").unwrap().shade_runs().is_empty());
     }
 
     #[test]

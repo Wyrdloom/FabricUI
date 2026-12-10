@@ -184,6 +184,12 @@ struct Shared {
     state: RefCell<State>,
     im: gtk::IMMulticontext,
     output_handler: RefCell<Option<OutputHandler>>,
+    /// The bridge to screen readers, once asked for (`FabricArea::enable_screen_readers`), and the
+    /// window whose focus and place it follows.
+    #[cfg(feature = "accesskit")]
+    screen_reader: RefCell<Option<crate::access::ScreenReader>>,
+    #[cfg(feature = "accesskit")]
+    screen_reader_window: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
     repaint_pending: Cell<bool>,
     /// A GTK grab elsewhere in the app shadowed the widget while a frame ran (the app opening a
     /// menu): the keys down are let go before the next key event is told apart.
@@ -382,6 +388,10 @@ impl FabricArea {
             state: RefCell::new(state),
             im: gtk::IMMulticontext::new(),
             output_handler: RefCell::new(None),
+            #[cfg(feature = "accesskit")]
+            screen_reader: RefCell::new(None),
+            #[cfg(feature = "accesskit")]
+            screen_reader_window: RefCell::new(None),
             repaint_pending: Cell::new(false),
             keys_lost: Cell::new(false),
             repaint_timer: RefCell::new(None),
@@ -454,6 +464,34 @@ impl FabricArea {
     /// does with `wants_keyboard`).
     pub fn on_output(&self, f: impl FnMut(&FrameOutput) + 'static) {
         *self.shared.output_handler.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Bridges the area to screen readers (the `accesskit` feature): each frame's accessibility
+    /// tree goes to AT-SPI through AccessKit, which Orca reads, and their requests (focus, click,
+    /// set a value, select text) come back as `access_request`s. It follows the focus and place of
+    /// the area's window. Call it once, before the window is shown; a screen reader started later
+    /// is found too.
+    #[cfg(feature = "accesskit")]
+    pub fn enable_screen_readers(&self) {
+        if self.shared.screen_reader.borrow().is_some() {
+            return;
+        }
+        *self.shared.screen_reader.borrow_mut() = Some(crate::access::ScreenReader::new(self));
+        follow_window(&self.area, &self.shared);
+        self.area.connect_hierarchy_changed({
+            let shared = Rc::downgrade(&self.shared);
+            move |area, _| {
+                if let Some(shared) = shared.upgrade() {
+                    follow_window(area, &shared);
+                }
+            }
+        });
+    }
+
+    /// The screen reader's requests waiting for a frame (`enable_screen_readers`).
+    #[cfg(feature = "accesskit")]
+    pub(crate) fn screen_reader_requests(&self) -> Vec<fabric_ui::AccessRequest> {
+        self.shared.screen_reader.borrow().as_ref().map(crate::access::ScreenReader::take_requests).unwrap_or_default()
     }
 
     /// Adds a screen reader's request for the next frame. A Focus or Click that focuses a widget
@@ -1213,6 +1251,41 @@ fn teardown(shared: &Rc<Shared>) {
         shared.mode.set(Mode::Untried);
     }
     PRESENTING.with(|p| p.borrow_mut().retain(|w| w.upgrade().is_some_and(|s| !Rc::ptr_eq(&s, shared))));
+}
+
+/// Has the screen reader bridge follow the focus and place of the window `area` is in, once it's
+/// in one: GTK's focus moving to or from it, and it moving or being resized.
+#[cfg(feature = "accesskit")]
+fn follow_window(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
+    let Some(top) = area.toplevel().filter(|t| t.is_toplevel()) else { return };
+    let same = shared.screen_reader_window.borrow().as_ref().and_then(|w| w.upgrade()).is_some_and(|w| w == top);
+    if same {
+        return;
+    }
+    *shared.screen_reader_window.borrow_mut() = Some(top.downgrade());
+    let with = |f: fn(&mut crate::access::ScreenReader, &gtk::Widget)| {
+        let shared = Rc::downgrade(shared);
+        move |top: &gtk::Widget| {
+            if let Some(sr) = shared.upgrade().as_ref().and_then(|s| s.screen_reader.try_borrow_mut().ok()).as_mut().and_then(|s| s.as_mut()) {
+                f(sr, top);
+            }
+        }
+    };
+    let focus = with(|sr, top| sr.window_focused(top.downcast_ref::<gtk::Window>().is_some_and(|w| w.has_toplevel_focus())));
+    let place = with(|sr, top| {
+        if let Some(b) = crate::access::window_bounds(top) {
+            sr.window_bounds(b);
+        }
+    });
+    focus(&top);
+    place(&top);
+    if let Some(w) = top.downcast_ref::<gtk::Window>() {
+        w.connect_has_toplevel_focus_notify(move |w| focus(w.upcast_ref()));
+    }
+    top.connect_configure_event(move |top, _| {
+        place(top);
+        false
+    });
 }
 
 /// Stacks the subsurfaces of `toplevel`'s areas in the order GTK draws the areas (a drawer
@@ -2051,6 +2124,12 @@ fn apply(area: &gtk::DrawingArea, shared: &Rc<Shared>, asks: Asks) -> FrameOutpu
     }
     // Glyphs left out for want of room are tried again in a while, with nothing else happening
     repaint_later(area, shared, asks.output.repaint_delay());
+    // The tree to screen readers, where the area is in its window
+    #[cfg(feature = "accesskit")]
+    if let Some(sr) = shared.screen_reader.borrow_mut().as_mut() {
+        let origin = area.toplevel().and_then(|top| area.translate_coordinates(&top, 0, 0)).map_or(Vec2::ZERO, |(x, y)| vec2(x as f32, y as f32));
+        sr.update(&asks.output, area.scale_factor().max(1) as f32, origin);
+    }
     let handler = shared.output_handler.borrow_mut().take();
     if let Some(mut f) = handler {
         f(&asks.output);

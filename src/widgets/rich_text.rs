@@ -71,6 +71,9 @@ pub struct RichSpan {
     pub heading: Option<u32>,
     /// What a search found (`RichText::marked`): drawn on the theme's `found` tint.
     pub found: bool,
+    /// Room added after each letter, in ems of its size, as CSS's `letter-spacing` (headings in
+    /// capitals are spaced out by the theme's `heading_spacing`).
+    pub letter_spacing: f32,
 }
 
 impl RichSpan {
@@ -91,7 +94,7 @@ impl RichSpan {
         let font = self.font.unwrap_or(if self.code { theme.code_font } else { FontId::DEFAULT });
         let weight = self.weight.unwrap_or(if self.heading.is_some() { 700 } else { 400 });
         let underline = self.underline || (self.link.is_some() && theme.underline_links);
-        SpanStyle { font, size, weight, italic: self.italic, underline, strikethrough: self.strikethrough, background: self.code }
+        SpanStyle { font, size, weight, italic: self.italic, underline, strikethrough: self.strikethrough, background: self.code, letter_spacing: self.letter_spacing * size }
     }
 
     fn colors(&self, theme: &Theme, enabled: bool) -> SpanColors {
@@ -494,8 +497,9 @@ fn marks_on(marks: &[Mark], (ra, rb): (usize, usize)) -> std::ops::Range<usize> 
 
 /// Whether two spans are alike but for their text.
 fn same_but_text(a: &RichSpan, b: &RichSpan) -> bool {
-    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, background, color, link, link_continued, heading, found } = a;
+    let RichSpan { text: _, size, font, weight, italic, underline, strikethrough, code, background, color, link, link_continued, heading, found, letter_spacing } = a;
     *found == b.found
+        && letter_spacing.to_bits() == b.letter_spacing.to_bits()
         && (*size, *font, *weight, *italic, *underline, *strikethrough, *code, *background, *color, link, *link_continued, *heading)
             == (b.size, b.font, b.weight, b.italic, b.underline, b.strikethrough, b.code, b.background, b.color, &b.link, b.link_continued, b.heading)
 }
@@ -537,6 +541,7 @@ impl RichKept {
                 link_continued: s.link_continued,
                 heading: s.heading,
                 found: s.found,
+                letter_spacing: s.letter_spacing,
             })
             .collect();
         self.plain = Plain::new(text);
@@ -725,6 +730,15 @@ fn apply_keys(plain: &Plain, galley: &Galley, st: &mut RichState, events: &[Inpu
 }
 
 impl Ui<'_> {
+    /// How wide `rich` is on one line, laid out as `rich_label` lays it out (its fonts, sizes,
+    /// weights and code boxes): the room it needs not to wrap.
+    pub fn rich_width(&mut self, rich: &RichText) -> f32 {
+        let theme = self.theme().clone();
+        let styles: Vec<SpanStyle> = rich.spans.iter().map(|s| s.style(&theme)).collect();
+        let spans: Vec<(&str, SpanStyle)> = rich.spans.iter().zip(styles).map(|(s, st)| (s.text.as_str(), st)).collect();
+        self.ctx.fonts.layout_spans_shared(&spans, None).galley.size.x
+    }
+
     /// Rich text (see `RichText`): wrapped to the width available unless `no_wrap`, its links
     /// clicked or reached with Tab, and its text selected and copied: on its own, with the
     /// keyboard too, when it's `selectable`, or else with the mouse, with the text round it.

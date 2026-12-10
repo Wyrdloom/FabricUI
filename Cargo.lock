@@ -128,9 +128,9 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.16"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "getrandom",
@@ -807,6 +807,8 @@ version = "0.1.56"
 name = "fabric_gtk"
 version = "0.1.66"
 dependencies = [
+ "accesskit",
+ "accesskit_unix",
  "fabric_ui",
  "gtk",
  "wgpu",
@@ -867,12 +869,15 @@ dependencies = [
  "fabric_text",
  "fabric_ui",
  "pollster",
+ "serde",
  "wgpu",
+ "winit",
+ "zbus",
 ]
 
 [[package]]
 name = "fabric_unicode"
-version = "0.1.57"
+version = "0.1.58"
 
 [[package]]
 name = "fabric_webp"
@@ -2431,9 +2436,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siphasher"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "slab"

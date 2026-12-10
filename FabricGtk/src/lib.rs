@@ -23,6 +23,10 @@
 //! gtk::main();
 //! ```
 //!
+//! With the `accesskit` feature, `FabricArea::enable_screen_readers` gives screen readers (Orca)
+//! each frame's accessibility tree over AT-SPI, through AccessKit's Unix adapter, as
+//! `fabric_ui::winit_input::AccessKitWinit` does for a winit window.
+//!
 //! An area that is one part of a window (a nav beside a page, each an area) shows its popups
 //! over the rest of the window with `FabricArea::show_popups_over`, each in a widget of its own
 //! in a layer of a window-wide `gtk::Overlay`, rather than cut off at its own edges.
@@ -34,6 +38,8 @@
 //! What the area decides is in GTK-free modules those tests check, and the checks in real GTK
 //! windows are Fabric UI's end-to-end tests (the `fabric_ui_e2e` crate).
 
+#[cfg(all(target_os = "linux", feature = "accesskit"))]
+mod access;
 pub mod convert;
 mod frames;
 mod input;

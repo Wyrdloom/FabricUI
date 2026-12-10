@@ -75,9 +75,9 @@ pub struct CellFlags(pub u16);
 impl CellFlags {
     /// Plain text.
     pub const NONE: CellFlags = CellFlags(0);
-    /// Heavier: drawn in `bold_font`, or twice a pixel apart without one.
+    /// Heavier: drawn in `bold_font`, or the font's own bold (thickened when it has none).
     pub const BOLD: CellFlags = CellFlags(1);
-    /// Slanted: drawn in `italic_font` when the app gives one.
+    /// Slanted: drawn in `italic_font`, or the font's own italic (slanted when it has none).
     pub const ITALIC: CellFlags = CellFlags(1 << 1);
     /// A line under the text.
     pub const UNDERLINE: CellFlags = CellFlags(1 << 2);
@@ -498,9 +498,9 @@ struct GlyphCache {
     layouts: u64,
     /// Counts frames drawn, each glyph kept with the last one it was drawn in.
     frame: u64,
-    plain: HashMap<(char, usize, u32), KeptGlyphs>,
+    plain: HashMap<(char, usize, u32, Style), KeptGlyphs>,
     /// Characters with marks joined to them.
-    joined: HashMap<(String, usize, u32), KeptGlyphs>,
+    joined: HashMap<(String, usize, u32, Style), KeptGlyphs>,
     /// Cells laid out (not found kept), counted for tests.
     #[cfg(test)]
     laid_out: usize,
@@ -527,11 +527,14 @@ pub struct TerminalViewState {
     /// What screen readers call it.
     pub label: String,
     /// A monospace font added to the context's fonts (`Fonts::add_font`), and its size (None:
-    /// the theme's text size). Cells are as wide as its `M`.
+    /// the theme's text size). Left the default, the theme's `code_font` (the bundled Noto Sans
+    /// Mono with the `mono-font` feature). Cells are as wide as its `M`.
     pub font: FontId,
     pub font_size: Option<f32>,
-    /// Faces for bold and italic text, when the app has them. Without a bold face, bold text is
-    /// drawn twice, a pixel apart; without an italic one, italic text is drawn upright.
+    /// Faces for bold and italic text, when the app has them apart from its font. Without them,
+    /// bold and italic text are drawn in the font's own bold and italic faces (a family's faces
+    /// added with `Fonts::add_face`, as the bundled Noto Sans Mono's Regular and Bold are), or
+    /// thickened and slanted from its regular face where it has none.
     pub bold_font: Option<FontId>,
     pub italic_font: Option<FontId>,
     pub bold_italic_font: Option<FontId>,
@@ -1032,8 +1035,8 @@ impl Ui<'_> {
         seen_rows
     }
 
-    /// A cell's character (and its marks) at `at` in `fg`, in its face, drawn twice a pixel
-    /// apart when bold has no face of its own; nothing for a blank or concealed cell. The text
+    /// A cell's character (and its marks) at `at` in `fg`, in its face, weight and slant;
+    /// nothing for a blank or concealed cell. The text
     /// pass and the block cursor (drawing the character over itself) both draw cells with it.
     fn draw_cell_text(&mut self, c: &Cell, state: &mut TerminalViewState, at: Vec2, fs: f32, fg: Color, clip: Rect) {
         let f = c.flags;
@@ -1049,9 +1052,10 @@ impl Ui<'_> {
             _ => None,
         }
         .unwrap_or_else(|| font_of(state, self.ctx.theme.code_font));
-        let fake_bold = bold && state.bold_font.is_none();
-        let d = 1.0 / self.ctx.pixels_per_point();
-        let glyphs = cached_glyphs(&mut state.glyphs, &mut self.ctx.fonts, c, face, fs);
+        // (In the weight and slant asked for: the face's own, or drawn heavier or slanted by the fonts, never twice a
+        // pixel apart)
+        let style = (if bold { 700 } else { 400 }, italic);
+        let glyphs = cached_glyphs(&mut state.glyphs, &mut self.ctx.fonts, c, face, fs, style);
         // (A cell's text on a whole pixel row, as the painter places text, so a row's letters
         // all end on the same pixel: see `snap_to_pixels`. Across, cells stay where the grid puts
         // them)
@@ -1066,10 +1070,6 @@ impl Ui<'_> {
                 ..Default::default()
             };
             self.ctx.painter.quad(self.layer, clip, TextureId::FONT, q);
-            if fake_bold && !g.color {
-                let q2 = Quad { rect: [q.rect[0] + d, q.rect[1], q.rect[2] + d, q.rect[3]], ..q };
-                self.ctx.painter.quad(self.layer, clip, TextureId::FONT, q2);
-            }
         }
     }
 }
@@ -1104,12 +1104,21 @@ fn seen_cells(clip: Rect, origin: Vec2, cell: Vec2, rows: usize, cols: usize) ->
     (r, c.start.saturating_sub(1)..c.end)
 }
 
+/// A cell's weight (400 or 700) and whether it's italic.
+type Style = (u16, bool);
+
+/// `text` laid out in `font` at `size`, in `style`'s weight and slant.
+fn layout_styled(fonts: &mut crate::text::Fonts, text: &str, font: FontId, size: f32, (weight, italic): Style) -> Box<[PlacedGlyph]> {
+    let style = crate::text::SpanStyle { weight, italic, ..crate::text::SpanStyle::new(font, size) };
+    fonts.layout_spans(&[(text, style)], None).glyphs.into()
+}
+
 /// A cell's glyphs, laid out once and kept (marked drawn this frame).
-fn cached_glyphs(cache: &mut GlyphCache, fonts: &mut crate::text::Fonts, c: &Cell, font: FontId, size: f32) -> Box<[PlacedGlyph]> {
+fn cached_glyphs(cache: &mut GlyphCache, fonts: &mut crate::text::Fonts, c: &Cell, font: FontId, size: f32, style: Style) -> Box<[PlacedGlyph]> {
     let (size_bits, frame) = (size.to_bits(), cache.frame);
     match &c.extra {
         None => {
-            if let Some(g) = cache.plain.get_mut(&(c.ch, font.0, size_bits)) {
+            if let Some(g) = cache.plain.get_mut(&(c.ch, font.0, size_bits, style)) {
                 g.1 = frame;
                 return g.0.clone();
             }
@@ -1117,8 +1126,8 @@ fn cached_glyphs(cache: &mut GlyphCache, fonts: &mut crate::text::Fonts, c: &Cel
             {
                 cache.laid_out += 1;
             }
-            let g: Box<[PlacedGlyph]> = fonts.layout(c.ch.encode_utf8(&mut [0; 4]), font, size, None).glyphs.into();
-            cache.plain.insert((c.ch, font.0, size_bits), (g.clone(), frame));
+            let g = layout_styled(fonts, c.ch.encode_utf8(&mut [0; 4]), font, size, style);
+            cache.plain.insert((c.ch, font.0, size_bits, style), (g.clone(), frame));
             g
         }
         Some(extra) => {
@@ -1126,7 +1135,7 @@ fn cached_glyphs(cache: &mut GlyphCache, fonts: &mut crate::text::Fonts, c: &Cel
             let mut s = String::with_capacity(4 + extra.len());
             s.push(c.ch);
             s.push_str(extra);
-            let key = (s, font.0, size_bits);
+            let key = (s, font.0, size_bits, style);
             if let Some(g) = cache.joined.get_mut(&key) {
                 g.1 = frame;
                 return g.0.clone();
@@ -1135,7 +1144,7 @@ fn cached_glyphs(cache: &mut GlyphCache, fonts: &mut crate::text::Fonts, c: &Cel
             {
                 cache.laid_out += 1;
             }
-            let g: Box<[PlacedGlyph]> = fonts.layout(&key.0, font, size, None).glyphs.into();
+            let g = layout_styled(fonts, &key.0, font, size, style);
             cache.joined.insert(key, (g.clone(), frame));
             g
         }
@@ -1221,6 +1230,11 @@ fn word_cells(grid: &TerminalGrid, at: GridPoint) -> Option<(GridPoint, GridPoin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The font the theme draws code in (the bundled monospaced font with `mono-font`), as the widget draws in it.
+    fn code_font() -> FontId {
+        crate::theme::Theme::default().code_font
+    }
 
     /// A terminal left on the default font draws in the theme's code font, as if given it (2026-12-04: the
     /// proportional default font was drawn in cells of its `M`, letters far apart); one given a font keeps it.
@@ -1334,7 +1348,7 @@ mod tests {
         let fs = h.ctx().theme.text_size;
         let cell = {
             let fonts = &mut h.ctx().fonts;
-            vec2(fonts.measure("M", FontId::DEFAULT, fs).x, fonts.line_height(FontId::DEFAULT, fs))
+            vec2(fonts.measure("M", code_font(), fs).x, fonts.line_height(code_font(), fs))
         };
         let at = |col: f32, row: f32| rect.min + vec2((col + 0.5) * cell.x, (row + 0.5) * cell.y);
         h.drag_at(at(1.0, 0.0), at(2.0, 2.0), 4);
@@ -1418,7 +1432,7 @@ mod tests {
         let fs = h.ctx().theme.text_size;
         let (cw, ch) = {
             let fonts = &mut h.ctx().fonts;
-            (fonts.measure("M", FontId::DEFAULT, fs).x.round(), fonts.line_height(FontId::DEFAULT, fs).round())
+            (fonts.measure("M", code_font(), fs).x.round(), fonts.line_height(code_font(), fs).round())
         };
         let want = ((rect.width() / cw).floor() as usize, (rect.height() / ch).floor() as usize);
         assert_eq!(h.state().size, want);
@@ -1486,7 +1500,7 @@ mod tests {
         let fs = h.ctx().theme.text_size;
         let (cw, ch) = {
             let fonts = &mut h.ctx().fonts;
-            (fonts.measure("M", FontId::DEFAULT, fs).x.round(), fonts.line_height(FontId::DEFAULT, fs).round())
+            (fonts.measure("M", code_font(), fs).x.round(), fonts.line_height(code_font(), fs).round())
         };
         let on_link = rect.min + vec2(cw * 6.5, ch * 0.5);
         h.hover_at(on_link);
@@ -1509,7 +1523,7 @@ mod tests {
         let fs = h.ctx().theme.text_size;
         let (cw, ch) = {
             let fonts = &mut h.ctx().fonts;
-            (fonts.measure("M", FontId::DEFAULT, fs).x.round(), fonts.line_height(FontId::DEFAULT, fs).round())
+            (fonts.measure("M", code_font(), fs).x.round(), fonts.line_height(code_font(), fs).round())
         };
         let p = rect.min + vec2(cw * 7.5, ch * 0.5);
         h.click_at(p).click_at(p);
@@ -1536,7 +1550,7 @@ mod tests {
         h.state_mut().view.selection = Some((GridPoint { col: 0, row: 1 }, GridPoint { col: 2, row: 1 }));
         let rect = h.get(Role::Terminal, "Terminal").rect;
         let fs = h.ctx().theme.text_size;
-        let ch = h.ctx().fonts.line_height(FontId::DEFAULT, fs);
+        let ch = h.ctx().fonts.line_height(code_font(), fs);
         // At the scrollback's top: the wheel asks, but nothing moves
         h.scroll_at(rect.center(), vec2(0.0, ch * 2.0));
         assert_eq!(h.state().scrolled, 2);
@@ -1716,7 +1730,7 @@ mod tests {
     fn cell_of<S>(h: &mut Harness<S>) -> Vec2 {
         let fs = h.ctx().theme.text_size;
         let fonts = &mut h.ctx().fonts;
-        vec2(fonts.measure("M", FontId::DEFAULT, fs).x.round(), fonts.line_height(FontId::DEFAULT, fs).round())
+        vec2(fonts.measure("M", code_font(), fs).x.round(), fonts.line_height(code_font(), fs).round())
     }
 
     #[test]
@@ -1964,9 +1978,8 @@ mod tests {
     }
 
     /// A focused block cursor draws its cell's character again over itself, as the text pass
-    /// drew it: the same glyphs in the same face, a space's marks too, bold drawn twice when
-    /// there's no bold face (it skipped a space with marks and always used the regular face,
-    /// drawing faked bold once).
+    /// drew it: the same glyphs in the same face, a space's marks too, bold drawn heavier when
+    /// there's no bold face (it skipped a space with marks and always used the regular face).
     #[test]
     fn a_block_cursor_draws_its_cell_as_the_text_does() {
         let bold = CellFlags::BOLD;
@@ -2000,6 +2013,42 @@ mod tests {
             }
             assert_eq!(text.iter().map(|q| (q.uv, q.rect)).collect::<Vec<_>>(), unfocused.iter().map(|q| (q.uv, q.rect)).collect::<Vec<_>>(), "{name}");
         }
+    }
+
+    /// Bold and italic text in a font with no bold or italic face of its own is drawn heavier and slanted, each
+    /// glyph once (2026-12-09: bold was drawn twice a pixel apart, and italic upright).
+    #[test]
+    fn bold_and_italic_cells_are_drawn_heavier_and_slanted_each_glyph_once() {
+        let styles = [CellFlags::NONE, CellFlags::BOLD, CellFlags::ITALIC, CellFlags::BOLD | CellFlags::ITALIC];
+        let mut g = TerminalGrid::new(4, 1);
+        for (cell, flags) in g.cells.iter_mut().zip(styles) {
+            *cell = Cell { ch: 'B', flags, ..Default::default() };
+        }
+        let mut h = harness(g);
+        h.steps(2);
+        let drawn = glyph_quads(&h);
+        // One glyph for each cell, each its own
+        assert_eq!(drawn.len(), styles.len());
+        for (i, a) in drawn.iter().enumerate() {
+            assert!(drawn[i + 1..].iter().all(|b| b.uv != a.uv), "{:?}: a glyph of its own", styles[i]);
+        }
+    }
+
+    /// With the bundled monospaced font, a terminal left on the default font draws in it, and bold in its own bold
+    /// face, not thickened.
+    #[cfg(feature = "mono-font")]
+    #[test]
+    fn a_terminal_draws_in_the_bundled_monospaced_font_and_its_bold() {
+        let mut g = TerminalGrid::new(2, 1);
+        g.cells[0] = Cell { ch: 'B', flags: CellFlags::BOLD, ..Default::default() };
+        let mut h = harness(g);
+        h.steps(2);
+        assert_eq!(h.ctx().theme.code_font, FontId::MONO);
+        let drawn = glyph_quads(&h);
+        let fs = h.ctx().theme.text_size;
+        let bold = crate::text::SpanStyle { weight: 700, ..crate::text::SpanStyle::new(FontId::MONO, fs) };
+        let laid = h.ctx().fonts.layout_spans(&[("B", bold)], None);
+        assert_eq!(drawn[0].uv, laid.glyphs[0].atlas.map(|v| v as f32));
     }
 
     /// A clock gone back (a host's clock reset) starts the cursor's blink again: it stayed on
@@ -2115,7 +2164,7 @@ mod tests {
     /// A cell's height at the theme's text size.
     fn row_height<S>(h: &mut Harness<S>) -> f32 {
         let fs = h.ctx().theme.text_size;
-        h.ctx().fonts.line_height(FontId::DEFAULT, fs).round()
+        h.ctx().fonts.line_height(code_font(), fs).round()
     }
 
     /// A terminal filling a 400 point scroll area asks for the rows it shows, not the million
@@ -2240,7 +2289,7 @@ mod tests {
         let fs = h.ctx().theme.text_size;
         let (cw, ch) = {
             let fonts = &mut h.ctx().fonts;
-            (fonts.measure("M", FontId::DEFAULT, fs).x.round(), fonts.line_height(FontId::DEFAULT, fs).round())
+            (fonts.measure("M", code_font(), fs).x.round(), fonts.line_height(code_font(), fs).round())
         };
         let p = rect.min + vec2(cw * 7.5, ch * 0.5);
         h.click_at(p).click_at(p).click_at(p);

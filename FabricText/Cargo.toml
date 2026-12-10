@@ -1,8 +1,8 @@
 [package]
 name = "fabric_text"
 version = "0.1.62"
-# MIT or Apache 2.0 for the code; the bundled Noto Sans is under the SIL Open Font License
-# (fonts/OFL-1.1.txt).
+# MIT or Apache 2.0 for the code; the bundled Noto Sans (and Noto Sans Mono, with `mono`) are under
+# the SIL Open Font License (fonts/OFL-1.1.txt).
 license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
 description = "Fabric UI's text: fonts with fallback, layout into lines of shaped glyphs, and the glyph atlas."
@@ -23,6 +23,9 @@ arabic = ["fabric_shape/arabic", "fabric_unicode/scripts"]
 color = ["fabric_font/color"]
 # The system's fonts fill in characters the loaded fonts don't have.
 system-fonts = []
+# Noto Sans Mono's Regular and Bold, a subset of each (fonts/README.md), loaded with Noto Sans as
+# `FontId::MONO`: monospaced text with nothing added.
+mono = []
 
 [dependencies]
 fabric_bidi = { workspace = true, optional = true }

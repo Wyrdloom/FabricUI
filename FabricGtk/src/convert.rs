@@ -1,4 +1,5 @@
-//! GTK's input as Fabric UI's: keys, modifiers, scrolling, the input method's text and cursors.
+//! GTK's input as Fabric UI's: keys, modifiers, scrolling, the input method's text and cursors;
+//! and where a window is, as a screen reader's bridge gives it.
 //! Plain functions over GDK's numbers (keyvals are X11 keysyms, modifier states are bit masks),
 //! so they work and are tested without GTK or a display.
 
@@ -249,6 +250,24 @@ pub fn ime_area(r: fabric_ui::Rect) -> [i32; 4] {
     [x as i32, y as i32, ((r.max.x.ceil() - x) as i32).max(1), ((r.max.y.ceil() - y) as i32).max(1)]
 }
 
+/// Where a window is on the screen, as a screen reader's bridge gives it (AccessKit's
+/// `set_root_window_bounds`): its frame included (`outer`) and not (`inner`), each as x0, y0, x1,
+/// y1 in pixels. From where GDK places the window's inside (`origin`), its frame's extents
+/// (`frame`: x, y, width and height) and its inside's size, at `scale` pixels to the point. A frame
+/// GDK hasn't measured yet is the inside. (On Wayland a window doesn't know where it is: its origin
+/// is 0, 0 there.)
+pub fn window_bounds(origin: (i32, i32), frame: (i32, i32, i32, i32), size: (i32, i32), scale: i32) -> ([f64; 4], [f64; 4]) {
+    let k = f64::from(scale.max(1));
+    let px = |x: i32| f64::from(x) * k;
+    let inner = [px(origin.0), px(origin.1), px(origin.0 + size.0), px(origin.1 + size.1)];
+    if frame.2 <= 0 || frame.3 <= 0 {
+        return (inner, inner);
+    }
+    let f = [px(frame.0), px(frame.1), px(frame.0 + frame.2), px(frame.1 + frame.3)];
+    let outer = [f[0].min(inner[0]), f[1].min(inner[1]), f[2].max(inner[2]), f[3].max(inner[3])];
+    (outer, inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +392,15 @@ mod tests {
         assert_eq!(mask::SHIFT, 1 << 0);
         assert_eq!(mask::CONTROL, 1 << 2);
         assert_eq!(mask::MOD1, 1 << 3);
+    }
+
+    #[test]
+    fn a_windows_bounds_are_its_inside_and_its_frame_in_pixels() {
+        let (outer, inner) = window_bounds((100, 50), (90, 20, 420, 340), (400, 300), 2);
+        assert_eq!(inner, [200.0, 100.0, 1000.0, 700.0]);
+        assert_eq!(outer, [180.0, 40.0, 1020.0, 720.0]);
+        // A frame not measured yet: the inside
+        let (outer, inner) = window_bounds((0, 0), (0, 0, 0, 0), (400, 300), 1);
+        assert_eq!(outer, inner);
     }
 }

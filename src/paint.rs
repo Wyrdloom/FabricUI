@@ -70,8 +70,36 @@ pub mod kind {
     /// over `border` each way across its edge.
     pub const SHADOW: u32 = 11;
     /// A pattern (`uv[0]`: a `Texture`'s index) in the colour, tiled across the window, inside
-    /// a rounded rectangle (`radius`).
+    /// a rounded rectangle (`radius`). Blurred over `uv[1]` points (a Gaussian's standard
+    /// deviation, as CSS's `blur()`; 0 sharp). With `uv[3]` > 0, only the pieces of a pattern
+    /// of pieces in several colours (confetti) whose colour is number `uv[2]` of `uv[3]`.
     pub const TEXTURE: u32 = 12;
+    /// A `BOX` (its radii in `uv`) filled with a linear gradient from the colour to `extra`'s
+    /// (`pack_rgba8`), at `radius` degrees as CSS's `linear-gradient` turns (0 up, 90 right, 135
+    /// toward the bottom right), blended as CSS blends gradients.
+    pub const GRADIENT: u32 = 13;
+    /// A soft light (CSS's `radial-gradient` of a colour fading to transparent): the colour at
+    /// `uv[0..2]` (in points across the window), fading to nothing at the ellipse of radii
+    /// `uv[2..4]` round it; drawn inside the quad's rounded rectangle (`radius`).
+    pub const GLOW: u32 = 14;
+}
+
+/// A colour as four bytes (`Quad::extra`): red in the lowest, alpha in the highest, each its
+/// value (0 to 1) times 255, rounded.
+pub fn pack_rgba8(c: Color) -> u32 {
+    let b = c.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u32);
+    b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24
+}
+
+/// The colour `pack_rgba8` packed.
+pub fn unpack_rgba8(v: u32) -> Color {
+    Color([0, 8, 16, 24].map(|s| ((v >> s) & 0xff) as f32 / 255.0))
+}
+
+/// `packed`'s alpha times `opacity`.
+fn fade_packed(packed: u32, opacity: f32) -> u32 {
+    let a = ((packed >> 24) as f32 * opacity).round() as u32;
+    (packed & 0x00ff_ffff) | a.min(255) << 24
 }
 
 /// One quad for the renderer. Positions are in UI points.
@@ -85,7 +113,8 @@ pub struct Quad {
     pub radius: f32,
     pub border: f32,
     pub kind: u32,
-    pub _pad: u32,
+    /// A second value some kinds read: a `GRADIENT`'s end colour (`pack_rgba8`). 0 otherwise.
+    pub extra: u32,
 }
 
 /// A run of quads drawn with one clip rect and texture.
@@ -175,11 +204,15 @@ impl Layer {
                 q.rect = point(q.rect);
                 match q.kind {
                     kind::CORNERS => q.uv = point(q.uv),
-                    kind::BOX | kind::DASHED_BOX => q.uv = q.uv.map(|r| r * scale),
+                    kind::BOX | kind::DASHED_BOX | kind::GRADIENT => q.uv = q.uv.map(|r| r * scale),
+                    kind::GLOW => {
+                        let [x, y, _, _] = point([q.uv[0], q.uv[1], q.uv[0], q.uv[1]]);
+                        q.uv = [x, y, q.uv[2] * scale, q.uv[3] * scale];
+                    }
                     _ => {}
                 }
-                // (A glyph's radius is how far it's turned, not a size)
-                if q.kind != kind::GLYPH && q.kind != kind::COLOR_GLYPH {
+                // (A glyph's radius is how far it's turned, and a gradient's its angle, not a size)
+                if q.kind != kind::GLYPH && q.kind != kind::COLOR_GLYPH && q.kind != kind::GRADIENT {
                     q.radius *= scale;
                     q.border *= scale;
                 }
@@ -187,6 +220,10 @@ impl Layer {
             // (The colour pickers' quads carry a hue in their colour and draw opaque)
             if q.kind != kind::SV_SQUARE && q.kind != kind::HUE_BAR {
                 q.color[3] *= opacity;
+            }
+            // (A gradient's end colour fades with its start)
+            if q.kind == kind::GRADIENT {
+                q.extra = fade_packed(q.extra, opacity);
             }
         }
     }
@@ -306,6 +343,10 @@ impl Painter {
             // (The colour pickers' quads carry a hue in their colour and draw opaque)
             if q.kind != kind::SV_SQUARE && q.kind != kind::HUE_BAR {
                 q.color[3] *= opacity;
+            }
+            // (A gradient's end colour fades with its start)
+            if q.kind == kind::GRADIENT {
+                q.extra = fade_packed(q.extra, opacity);
             }
         }
     }
@@ -527,15 +568,61 @@ impl Painter {
 
     /// Pattern `pattern` (a `Texture`'s index) in `color` over `r`, rounded by `radius`.
     pub fn texture_pattern(&mut self, layer: LayerId, clip: Rect, r: Rect, pattern: u32, color: Color, radius: f32) {
+        self.texture_pattern_blurred(layer, clip, r, pattern, color, radius, 0.0, None);
+    }
+
+    /// `texture_pattern` blurred over `blur` points (a Gaussian's standard deviation, as CSS's
+    /// `blur()`), and with `piece` as `Some((k, n))`, only the pieces of a pattern drawn in `n`
+    /// colours (confetti) that are in colour `k` (0 to `n - 1`): a quad for each colour draws
+    /// them all.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture_pattern_blurred(&mut self, layer: LayerId, clip: Rect, r: Rect, pattern: u32, color: Color, radius: f32, blur: f32, piece: Option<(u32, u32)>) {
         if color.0[3] <= 0.0 {
+            return;
+        }
+        let (k, n) = piece.map_or((0.0, 0.0), |(k, n)| (k as f32, n as f32));
+        self.quad(layer, clip, TextureId::FONT, Quad {
+            rect: [r.min.x, r.min.y, r.max.x, r.max.y],
+            uv: [pattern as f32, blur.max(0.0), k, n],
+            color: color.0,
+            radius,
+            kind: kind::TEXTURE,
+            ..Default::default()
+        });
+    }
+
+    /// `r` (its corners as `box_corners` takes them) filled with a linear gradient from `from`
+    /// to `to`, at `degrees` as CSS's `linear-gradient` turns: 0 runs up, 90 right, 135 from the
+    /// top left to the bottom right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gradient_box(&mut self, layer: LayerId, clip: Rect, r: Rect, from: Color, to: Color, radii: [f32; 4], degrees: f32) {
+        if from.0[3] <= 0.0 && to.0[3] <= 0.0 {
             return;
         }
         self.quad(layer, clip, TextureId::FONT, Quad {
             rect: [r.min.x, r.min.y, r.max.x, r.max.y],
-            uv: [pattern as f32, 0.0, 0.0, 0.0],
+            uv: radii,
+            color: from.0,
+            radius: degrees,
+            kind: kind::GRADIENT,
+            extra: pack_rgba8(to),
+            ..Default::default()
+        });
+    }
+
+    /// A soft light over `r` (rounded by `radius`): `color` at `centre`, fading to nothing at
+    /// the ellipse of radii `radii` round it, as CSS's `radial-gradient(color, transparent)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glow(&mut self, layer: LayerId, clip: Rect, r: Rect, radius: f32, centre: Vec2, radii: Vec2, color: Color) {
+        if color.0[3] <= 0.0 || radii.x <= 0.0 || radii.y <= 0.0 {
+            return;
+        }
+        self.quad(layer, clip, TextureId::FONT, Quad {
+            rect: [r.min.x, r.min.y, r.max.x, r.max.y],
+            uv: [centre.x, centre.y, radii.x, radii.y],
             color: color.0,
             radius,
-            kind: kind::TEXTURE,
+            kind: kind::GLOW,
             ..Default::default()
         });
     }
@@ -891,6 +978,41 @@ mod tests {
                 assert_eq!(p.finish().0.len(), drawn, "every one in view drawn");
             }
         }
+    }
+
+    #[test]
+    fn a_colour_packed_in_four_bytes_comes_back_as_it_was() {
+        let c = Color::rgba(1.0, 0.2, 0.0, 0.6);
+        let back = unpack_rgba8(pack_rgba8(c));
+        for k in 0..4 {
+            assert!((back.0[k] - c.0[k]).abs() <= 0.5 / 255.0 + 1e-6, "{back:?}");
+        }
+    }
+
+    /// A gradient fading (a closing popup, a toast going) fades its end with its start: its end colour is in
+    /// `extra`, which fading the colour alone left as it was.
+    #[test]
+    fn fading_a_gradient_fades_both_its_ends() {
+        let mut p = Painter::default();
+        let r = Rect::from_min_size(vec2(0.0, 0.0), vec2(40.0, 20.0));
+        let mark = p.background_len();
+        p.gradient_box(LayerId::Background, Rect::EVERYTHING, r, Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0), [0.0; 4], 135.0);
+        p.fade_since(mark, r.center(), 0.5, 1.0);
+        let (quads, _) = p.finish();
+        assert_eq!(quads[0].color[3], 0.5);
+        assert_eq!(unpack_rgba8(quads[0].extra), Color::rgba(0.0, 0.0, 1.0, 128.0 / 255.0));
+    }
+
+    /// A glow moved and scaled with what's drawn (a dialog opening) keeps its centre and reach in step with it.
+    #[test]
+    fn a_glow_moves_and_scales_with_what_it_is_drawn_in() {
+        let mut p = Painter::default();
+        let r = Rect::from_min_size(vec2(0.0, 0.0), vec2(100.0, 100.0));
+        let mark = p.background_len();
+        p.glow(LayerId::Background, Rect::EVERYTHING, r, 0.0, vec2(100.0, 0.0), vec2(60.0, 30.0), Color::WHITE.alpha(0.2));
+        p.fade_since(mark, vec2(0.0, 0.0), 1.0, 0.5);
+        let (quads, _) = p.finish();
+        assert_eq!(quads[0].uv, [50.0, 0.0, 30.0, 15.0]);
     }
 
     #[test]

@@ -485,6 +485,7 @@ struct Flat<'a> {
     kind: u32,
     uv0: f32,
     uv4: [f32; 4],
+    extra: u32,
     tex: Sampled<'a>,
     u: Uniforms,
 }
@@ -523,6 +524,7 @@ fn draw_quad(canvas: &mut Canvas, q: &Quad, tex: Sampled<'_>, scale: [f32; 2], c
         kind: q.kind,
         uv0: q.uv[0],
         uv4: q.uv,
+        extra: q.extra,
         tex,
         u,
     };
@@ -699,8 +701,9 @@ fn add(a: [f32; 2], k: f32) -> [f32; 2] {
     [a[0] + k, a[1] + k]
 }
 
-/// The shader's `pattern`: how much of pattern `n` covers point `p` (in points).
-fn pattern(n: u32, p: [f32; 2], ppp: f32) -> f32 {
+/// The shader's `pattern`: how much of pattern `n` covers point `p` (in points), only the pieces
+/// in colour `piece[0]` of `piece[1]` when `piece[1]` > 0.
+fn pattern(n: u32, p: [f32; 2], ppp: f32, piece: [f32; 2]) -> f32 {
     let line = |d: f32, w: f32| line_cov(d, w, ppp);
     let fill = |d: f32| fill_cov(d, ppp);
     let tau = std::f32::consts::TAU;
@@ -808,6 +811,9 @@ fn pattern(n: u32, p: [f32; 2], ppp: f32) -> f32 {
             if h > 0.45 {
                 return 0.0;
             }
+            if piece[1] > 0.0 && (hash(add(cell, 5.5)) * piece[1]).floor() != piece[0] {
+                return 0.0;
+            }
             let q = add(tile(p, [40.0, 40.0]), -20.0);
             if h < 0.15 {
                 return fill(length(q) - 2.5) * 5.0;
@@ -855,6 +861,31 @@ fn pattern(n: u32, p: [f32; 2], ppp: f32) -> f32 {
         }
         _ => 0.0,
     }
+}
+
+/// The shader's `blurred_pattern`: `pattern` averaged round `p` as a Gaussian of standard
+/// deviation `sigma` points weights it.
+fn blurred_pattern(n: u32, p: [f32; 2], ppp: f32, sigma: f32, piece: [f32; 2]) -> f32 {
+    if sigma <= 0.0 {
+        return pattern(n, p, ppp, piece).clamp(0.0, 1.0);
+    }
+    let reach = sigma * 2.5;
+    let (mut sum, mut weights) = (0.0, 0.0);
+    for i in 0..24 {
+        let r = ((i as f32 + 0.5) / 24.0).sqrt() * reach;
+        let (s, c) = (i as f32 * 2.399_963_2).sin_cos();
+        let w = (-(r * r) / (2.0 * sigma * sigma)).exp();
+        sum += pattern(n, [p[0] + c * r, p[1] + s * r], ppp, piece).clamp(0.0, 1.0) * w;
+        weights += w;
+    }
+    sum / weights
+}
+
+/// The shader's `gradient_at`: how far across a gradient at `degrees` point `local` is.
+fn gradient_at(local: [f32; 2], half_size: [f32; 2], degrees: f32) -> f32 {
+    let (s, c) = degrees.to_radians().sin_cos();
+    let span = (2.0 * half_size[0] * s).abs() + (2.0 * half_size[1] * c).abs();
+    ((local[0] * s - local[1] * c) / span.max(1e-4) + 0.5).clamp(0.0, 1.0)
 }
 
 /// The triangle's edge value at `t` (inside when positive), for kind 6.
@@ -934,7 +965,20 @@ fn fragment(f: &Flat<'_>, v: &Varying, pos: [f32; 2], neighbours: Option<(Varyin
         }
         12 => {
             let n = f.uv0.round_ties_even() as u32;
-            c[3] *= pattern(n, [pos[0] / ppp, pos[1] / ppp], ppp).clamp(0.0, 1.0) * box_alpha(f, v.local);
+            c[3] *= blurred_pattern(n, [pos[0] / ppp, pos[1] / ppp], ppp, f.uv4[1], [f.uv4[2], f.uv4[3]]) * box_alpha(f, v.local);
+        }
+        13 => {
+            let e = crate::paint::unpack_rgba8(f.extra).0;
+            let t = gradient_at(v.local, f.half_size, f.radius_border[0]);
+            let a = c[3] + (e[3] - c[3]) * t;
+            let rgb: [f32; 3] = std::array::from_fn(|k| (c[k] * c[3] + (e[k] * e[3] - c[k] * c[3]) * t) / a.max(1e-5));
+            let d = corner_box(v.local, f.half_size, f.uv4) * ppp;
+            c = [rgb[0], rgb[1], rgb[2], a * (0.5 - d).clamp(0.0, 1.0)];
+        }
+        14 => {
+            let p = [pos[0] / ppp - f.uv4[0], pos[1] / ppp - f.uv4[1]];
+            let d = length([p[0] / f.uv4[2].max(1e-4), p[1] / f.uv4[3].max(1e-4)]);
+            c[3] *= (1.0 - d).clamp(0.0, 1.0) * box_alpha(f, v.local);
         }
         _ => c[3] *= box_alpha(f, v.local),
     }
@@ -999,6 +1043,53 @@ mod tests {
         let out = ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(4.0, 4.0)), |_| {});
         let pixels = image.render(&mut ctx.fonts, &out, 1.0, Color::rgb(1.0, 0.0, 0.0)).unwrap();
         assert_eq!(at(pixels, 4, 1, 1), [0, 0, 255, 255]);
+    }
+
+    /// Points across a stretch of the page, every two points.
+    fn points() -> impl Iterator<Item = [f32; 2]> {
+        (0..200).flat_map(|y| (0..200).map(move |x| [x as f32 * 2.0 + 0.25, y as f32 * 2.0 + 0.25]))
+    }
+
+    #[test]
+    fn each_piece_of_confetti_is_drawn_in_exactly_one_of_its_colours() {
+        let confetti = crate::look::Texture::Confetti.index();
+        let mut drawn = 0;
+        for p in points() {
+            let whole = pattern(confetti, p, 1.0, [0.0, 0.0]);
+            let shares: Vec<f32> = (0..4).map(|k| pattern(confetti, p, 1.0, [k as f32, 4.0])).collect();
+            // In one colour only, the one that draws it whole
+            assert!(shares.iter().filter(|&&v| v > 0.0).count() <= 1, "{p:?}");
+            assert_eq!(shares.iter().sum::<f32>(), whole, "{p:?}");
+            drawn += usize::from(whole > 0.0);
+        }
+        assert!(drawn > 0);
+        // Every colour has its pieces
+        for k in 0..4 {
+            assert!(points().any(|p| pattern(confetti, p, 1.0, [k as f32, 4.0]) > 0.0), "colour {k}");
+        }
+    }
+
+    #[test]
+    fn a_blurred_pattern_spreads_its_lines_onto_the_page_beside_them() {
+        let grid = crate::look::Texture::Grid.index();
+        // On a line of the grid, and halfway between two
+        let (on, off) = ([28.0, 14.0], [14.0, 14.0]);
+        assert_eq!((blurred_pattern(grid, on, 1.0, 0.0, [0.0; 2]), blurred_pattern(grid, off, 1.0, 0.0, [0.0; 2])), (1.0, 0.0));
+        let (on_blurred, off_blurred) = (blurred_pattern(grid, on, 1.0, 6.0, [0.0; 2]), blurred_pattern(grid, off, 1.0, 6.0, [0.0; 2]));
+        assert!(on_blurred < 1.0 && on_blurred > off_blurred, "{on_blurred} {off_blurred}");
+        assert!(off_blurred > 0.0, "the lines reach it");
+    }
+
+    #[test]
+    fn a_gradient_runs_as_css_turns_it() {
+        let half = [50.0, 20.0];
+        // 135 degrees: from the top left corner to the bottom right
+        assert_eq!(gradient_at([-50.0, -20.0], half, 135.0), 0.0);
+        assert!((gradient_at([50.0, 20.0], half, 135.0) - 1.0).abs() < 1e-5);
+        assert!((gradient_at([0.0, 0.0], half, 135.0) - 0.5).abs() < 1e-5);
+        // 90: left to right; 0: bottom to top
+        assert!(gradient_at([-50.0, 0.0], half, 90.0).abs() < 1e-5 && (gradient_at([50.0, 0.0], half, 90.0) - 1.0).abs() < 1e-5);
+        assert!(gradient_at([0.0, 20.0], half, 0.0).abs() < 1e-5 && (gradient_at([0.0, -20.0], half, 0.0) - 1.0).abs() < 1e-5);
     }
 
     #[test]

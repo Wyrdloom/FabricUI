@@ -154,6 +154,25 @@ mod tests {
     }
 
     #[test]
+    fn themes_carry_task_proxys_glows_confetti_gradient_and_spaced_capitals() {
+        use crate::look::{Glows, Texture};
+        let glows = |name: &str| Theme::named(name).unwrap().glows;
+        assert_eq!((glows("Neon"), glows("Nocturne"), glows("Daylight"), glows("Graphite")), (Glows::Bottom, Glows::Top, Glows::Both, Glows::None));
+        // Confetti in four of the palette's colours
+        let confetti = Theme::named("Confetti").unwrap();
+        assert_eq!(confetti.texture, Some(Texture::Confetti));
+        let p = confetti.palette.unwrap();
+        let colors = confetti.texture_colors.unwrap().map(|c| c.alpha(1.0));
+        assert_eq!(colors, [p.primary, p.tertiary, p.active, p.button]);
+        // The angled look's groups run from one tint to another; others are flat
+        assert!(Theme::named("Prism").unwrap().group_gradient.is_some());
+        assert!(Theme::named("Nocturne").unwrap().group_gradient.is_none());
+        // Headings in capitals are spaced out, others not
+        assert!(Theme::named("Neon").unwrap().heading_spacing > 0.0);
+        assert_eq!(Theme::named("Nocturne").unwrap().heading_spacing, 0.0);
+    }
+
+    #[test]
     fn text_is_readable_in_every_theme() {
         let bad: Vec<String> = ALL.iter().flat_map(|t| unreadable(&t.theme()).into_iter().map(move |b| format!("{}: {b}", t.name))).collect();
         assert_eq!(bad, Vec::<String>::new());

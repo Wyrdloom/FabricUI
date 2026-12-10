@@ -51,6 +51,10 @@ pub struct FontId(pub usize);
 
 impl FontId {
     pub const DEFAULT: FontId = FontId(0);
+    /// The bundled Noto Sans Mono (the `mono` feature): its Regular and Bold faces, loaded by
+    /// `Fonts::new` after Noto Sans.
+    #[cfg(feature = "mono")]
+    pub const MONO: FontId = FontId(1);
 }
 
 /// Families that stand for CSS's generic `serif`, `monospace` and `cursive`: those that usually
@@ -61,6 +65,13 @@ const GENERIC_CURSIVE: [&str; 4] = ["Comic Sans MS", "Comic Neue", "Segoe Print"
 
 /// Noto Sans Regular (SIL Open Font License 1.1, see `fonts/`).
 pub const DEFAULT_FONT: &[u8] = include_bytes!("../fonts/NotoSans-Regular.ttf");
+
+/// Noto Sans Mono Regular and Bold (SIL Open Font License 1.1), each a subset of the whole font:
+/// Basic Latin, Latin-1, Latin Extended-A, punctuation, the euro and trade mark signs, the four
+/// arrows, box drawing, blocks and geometric shapes (`fonts/README.md` says how they were made). `Fonts::new`
+/// loads them as `FontId::MONO` (the `mono` feature).
+#[cfg(feature = "mono")]
+pub const MONO_FONTS: [&[u8]; 2] = [include_bytes!("../fonts/NotoSansMono-Regular.ttf"), include_bytes!("../fonts/NotoSansMono-Bold.ttf")];
 
 /// One glyph of laid-out text.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -90,12 +101,15 @@ pub struct SpanStyle {
     pub strikethrough: bool,
     /// A box behind the text (inline code), from its top to its bottom.
     pub background: bool,
+    /// Room added after each character (a cluster: a letter and its marks), in points, as CSS's
+    /// `letter-spacing`: headings in capitals spaced out. 0 for none.
+    pub letter_spacing: f32,
 }
 
 impl SpanStyle {
     /// Regular text in `font` at `size` points, undecorated.
     pub fn new(font: FontId, size: f32) -> SpanStyle {
-        SpanStyle { font, size, weight: 400, italic: false, underline: false, strikethrough: false, background: false }
+        SpanStyle { font, size, weight: 400, italic: false, underline: false, strikethrough: false, background: false, letter_spacing: 0.0 }
     }
 
     /// Whether text in the two styles is shaped alike: they differ in decoration at most, so a
@@ -106,7 +120,7 @@ impl SpanStyle {
 
     fn key(&self) -> SpanKey {
         let deco = u8::from(self.underline) | u8::from(self.strikethrough) << 1 | u8::from(self.background) << 2;
-        SpanKey { font: self.font.0, size: self.size.to_bits(), weight: self.weight, italic: self.italic, deco }
+        SpanKey { font: self.font.0, size: self.size.to_bits(), weight: self.weight, italic: self.italic, deco, spacing: self.letter_spacing.to_bits() }
     }
 }
 
@@ -527,6 +541,7 @@ struct SpanKey {
     weight: u16,
     italic: bool,
     deco: u8,
+    spacing: u32,
 }
 
 /// What a layout is kept by: its text, each span's length in bytes and style (one span for plain
@@ -1117,7 +1132,8 @@ struct Out {
 }
 
 impl Fonts {
-    /// The bundled Noto Sans as `FontId::DEFAULT`.
+    /// The bundled Noto Sans as `FontId::DEFAULT`, and with the `mono` feature the bundled Noto
+    /// Sans Mono as `FontId::MONO`.
     pub fn new() -> Fonts {
         let mut f = Fonts {
             faces: Vec::new(),
@@ -1161,6 +1177,11 @@ impl Fonts {
             keys_made: 0,
         };
         f.add_font(DEFAULT_FONT).expect("the bundled font loads");
+        #[cfg(feature = "mono")]
+        for face in MONO_FONTS {
+            let id = f.add_face(face).expect("the bundled monospaced font loads");
+            debug_assert_eq!(id, FontId::MONO);
+        }
         f
     }
 
@@ -1762,6 +1783,19 @@ impl Fonts {
                     0.0
                 };
             }
+        }
+
+        // Letter spacing: room after each cluster drawn, on the last of its glyphs taking room (what's
+        // drawn as nothing, a control or a mark of direction, gets none)
+        let mut spaced: HashMap<usize, usize> = HashMap::new();
+        for (k, s) in shaped.iter().enumerate() {
+            if res[s.span].style.letter_spacing != 0.0 && s.glyph.advance > 0.0 && !s.glyph.hidden && !takes_no_room(chars[s.ch]) {
+                spaced.insert(s.cluster, k);
+            }
+        }
+        for (_, k) in spaced {
+            let s = &mut shaped[k];
+            s.glyph.advance = (s.glyph.advance + res[s.span].style.letter_spacing).max(0.0);
         }
 
         // Each character's advance (its cluster's glyphs on its first character)

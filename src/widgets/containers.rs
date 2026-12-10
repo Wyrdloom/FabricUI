@@ -250,10 +250,8 @@ impl Ui<'_> {
             } else {
                 self.ctx.painter.box_corners(self.layer, self.clip, bar, theme.header_bg, [tl, tr, 0.0, 0.0], 0.0, false);
             }
-            // Titles are in the heading font, and in capitals when headings are
-            let font = theme.heading_font.unwrap_or(crate::text::FontId::DEFAULT);
-            let shown = if theme.heading_caps { t.to_uppercase() } else { t.to_string() };
-            let g = self.layout_text_in(&shown, font, theme.text_size, None);
+            // Titles are in the heading font, and in capitals spaced out when headings are
+            let g = self.layout_titled(t, theme.text_size);
             self.paint_galley(vec2(bar.min.x + pad, bar.center().y - g.size.y * 0.5), &g, theme.strong_text);
             top = start.y + h + pad;
         }
@@ -266,7 +264,7 @@ impl Ui<'_> {
         };
         let bottom = if used.height() > 0.0 { used.max.y } else { top } + pad;
         let frame = Rect::from_min_max(start, vec2(start.x + w, bottom));
-        let quads = if theme.segment == SegmentLook::Plain { vec![solid_quad(frame, bg, radius)] } else { theme.segment.quads(frame, bg, &theme) };
+        let quads = if theme.segment == SegmentLook::Plain { vec![solid_quad(frame, bg, radius)] } else { theme.segment.quads(frame, bg, &theme, self.ctx.page) };
         for (i, slot) in slots.into_iter().enumerate() {
             self.ctx.painter.fill_placeholder_quad(self.layer, slot, quads.get(i).copied().unwrap_or_default());
         }

@@ -1,6 +1,11 @@
 //! Drag and drop within a window: a widget is dragged carrying a payload of any type, drawn
 //! following the pointer, and dropped on a target that takes that type (items between lists,
 //! a file onto a folder). Escape cancels a drag.
+//!
+//! From the keyboard (and so with a screen reader), Ctrl+Shift+Space (Command+Shift+Space on
+//! macOS) on the focused widget picks it up; Tab or the arrow keys move it from one place that
+//! takes it to the next, Enter, Space or Ctrl+Shift+Space again drop it there, and Escape puts
+//! it back. A screen reader is told what's picked up and which place it's over.
 
 use crate::context::{Context, CursorIcon, Id};
 use crate::geom::{Rect, vec2};
@@ -26,6 +31,25 @@ pub(crate) struct DragState {
     /// What follows the pointer was drawn this frame by the app (`Ui::drag_ghost`), in place
     /// of the label.
     ghost_drawn: bool,
+    /// Picked up from the keyboard: moved among the places that take it with the keys, the
+    /// button never held.
+    keyboard: bool,
+    /// Where it was picked up from (what's dragged is drawn there until it's over a place).
+    from: Rect,
+    /// Picked up from the keyboard: the place it's over, by its order among those drawn, and
+    /// how many places took it last frame and this one, in the order drawn.
+    at: usize,
+    places_before: usize,
+    places: Vec<Rect>,
+    /// Dropped from the keyboard this frame.
+    drop_now: bool,
+}
+
+/// Where what's dragged from the keyboard is drawn: over the place it's over, or where it was
+/// picked up from.
+fn keyboard_point(st: &DragState) -> crate::geom::Vec2 {
+    let r = st.places.get(st.at).copied().unwrap_or(st.from);
+    r.min + (r.size() * 0.5)
 }
 
 fn drag(ctx: &mut Context) -> &mut DragState {
@@ -48,6 +72,10 @@ pub(crate) fn begin_frame(ctx: &mut Context) {
     let behind = |source: Id| modal.is_some_and(|m| !mem.in_scope(source, m));
     let cut_off = ctx.memory.data.get(&DND).and_then(|d| d.downcast_ref::<DragState>()).and_then(|d| d.source).is_some_and(behind);
     let st = drag(ctx);
+    if st.keyboard && st.source.is_some() {
+        keyboard_keys(ctx, escape, cut_off);
+        return;
+    }
     if !primary.down && !primary.released {
         *st = DragState::default();
     } else if cut_off {
@@ -57,6 +85,44 @@ pub(crate) fn begin_frame(ctx: &mut Context) {
         // (Before any UI, outside the input gate: a drag can't start behind a modal dialog)
         ctx.input.events.remove(i); // input gate: exempt
     }
+}
+
+/// A drag from the keyboard's keys, at a frame's start, before any widget takes them: Tab and
+/// the arrows move it among the places that took it last frame, Enter, Space or the pick up keys
+/// drop it, and Escape, a press of the button, or a modal dialog opened puts it back.
+fn keyboard_keys(ctx: &mut Context, escape: Option<usize>, cut_off: bool) {
+    if cut_off || ctx.input.primary.pressed {
+        *drag(ctx) = DragState::default();
+        return;
+    }
+    if let Some(i) = escape {
+        *drag(ctx) = DragState::default();
+        ctx.input.events.remove(i); // input gate: exempt
+        return;
+    }
+    let m = ctx.input.modifiers;
+    let mut events = std::mem::take(&mut ctx.input.events); // input gate: exempt
+    let st = drag(ctx);
+    let n = st.places_before;
+    events.retain(|e| {
+        let step: isize = match e {
+            InputEvent::Key(Key::Tab) if m.shift => -1,
+            InputEvent::Key(Key::Tab | Key::Down | Key::Right) => 1,
+            InputEvent::Key(Key::Up | Key::Left) => -1,
+            InputEvent::Key(Key::Enter | Key::Space) => {
+                st.drop_now = true;
+                return false;
+            }
+            // (The space Space types)
+            InputEvent::Text(t) if t == " " => return false,
+            _ => return true,
+        };
+        if n > 0 {
+            st.at = (st.at as isize + step).rem_euclid(n as isize) as usize;
+        }
+        false
+    });
+    ctx.input.events = events; // input gate: exempt
 }
 
 /// At a frame's end: the dragged thing drawn at the pointer, above everything (a popup of its
@@ -69,7 +135,30 @@ pub(crate) fn end_frame(ctx: &mut Context) {
         }
         return;
     }
-    let (label, drawn) = (st.label.clone(), st.ghost_drawn);
+    let (label, drawn, keyboard) = (st.label.clone(), st.ghost_drawn, st.keyboard);
+    if keyboard {
+        let st = drag(ctx);
+        // Dropped where nothing took it: put back
+        if st.drop_now {
+            *st = DragState::default();
+            return;
+        }
+        // For a screen reader: what's picked up, and where it is
+        let (at, n) = (st.at, st.places.len());
+        st.places_before = n;
+        let place = if n == 0 { "no place takes it here".to_string() } else { format!("over place {} of {n}", at.min(n - 1) + 1) };
+        let said = format!("{label} picked up, {place}. Tab or the arrow keys move it, Enter drops it, Escape puts it back");
+        let p = keyboard_point(st);
+        st.places.clear();
+        let node = ctx.access.node(DND.with("status"), crate::access::AccessTree::ROOT, crate::access::Role::Status, Rect::from_min_size(p, vec2(1.0, 1.0)));
+        node.label = said;
+        if drawn {
+            drag(ctx).ghost_drawn = false;
+            return;
+        }
+        draw_label(ctx, &label, p);
+        return;
+    }
     if ctx.input.primary.released {
         *drag(ctx) = DragState::default();
         return;
@@ -82,8 +171,13 @@ pub(crate) fn end_frame(ctx: &mut Context) {
         return;
     }
     let Some(p) = ctx.input.pointer else { return };
+    draw_label(ctx, &label, p);
+}
+
+/// The dragged widget's label drawn by point `p`, above everything.
+fn draw_label(ctx: &mut Context, label: &str, p: crate::geom::Vec2) {
     let theme = ctx.theme.clone();
-    let g = ctx.fonts.layout(if label.is_empty() { " " } else { &label }, crate::text::FontId::DEFAULT, theme.text_size, None);
+    let g = ctx.fonts.layout(if label.is_empty() { " " } else { label }, crate::text::FontId::DEFAULT, theme.text_size, None);
     let pad = theme.button_padding;
     let r = Rect::from_min_size(p + vec2(12.0, 8.0), g.size + pad * 2.0);
     let area = ctx.painter.begin_area(DND.with("ghost"), true);
@@ -105,6 +199,18 @@ impl Ui<'_> {
         if st.source.is_some() || st.cancelled {
             return st.source == Some(id);
         }
+        // Picked up from the keyboard: Ctrl+Shift+Space on it while focused (or the item the
+        // keyboard is on in a focused tree)
+        let keyed = response.has_focus || super::tree::keyboard_on_item(self.ctx, id);
+        if keyed && response.enabled && self.shortcut(crate::input::Modifiers::COMMAND_SHIFT, Key::Space) {
+            let label = self.ctx.access.get(id).map(|n| n.label.clone()).unwrap_or_default();
+            // (And the space it typed)
+            let _ = self.take_event(|e| matches!(e, InputEvent::Text(t) if t == " "));
+            *drag(self.ctx) = DragState { source: Some(id), payload: Some(Box::new(payload)), label, keyboard: true, from: response.rect, ..Default::default() };
+            // (A frame at once, to find every place that takes it)
+            self.ctx.output.needs_repaint = true;
+            return true;
+        }
         let held = response.is_pointer_down && self.ctx.memory.active == Some(id) && !self.ctx.memory.active_secondary;
         let moved = self.ctx.input.pointer.is_some_and(|p| (p - self.ctx.memory.drag_origin).length() > DRAG_THRESHOLD);
         if !(held && moved && response.enabled) {
@@ -122,10 +228,12 @@ impl Ui<'_> {
     /// in place of the dragged widget's label: its icon and name, say. Called each frame of
     /// the drag; does nothing when nothing is dragged.
     pub fn drag_ghost(&mut self, add: impl FnOnce(&mut Ui)) {
-        let Some(p) = self.ctx.input.pointer else { return };
-        if drag(self.ctx).source.is_none() {
+        let st = drag(self.ctx);
+        if st.source.is_none() {
             return;
         }
+        let at = if st.keyboard { Some(keyboard_point(st)) } else { self.ctx.input.pointer };
+        let Some(p) = at else { return };
         drag(self.ctx).ghost_drawn = true;
         let theme = self.theme().clone();
         let pad = theme.button_padding;
@@ -144,7 +252,8 @@ impl Ui<'_> {
     /// `drop_target` without its highlight: for a target that shows where a drop would go
     /// itself (a line between rows).
     pub fn drop_target_unmarked<T: Any + Send>(&mut self, rect: Rect) -> Option<T> {
-        if !self.drag_hovering::<T>(rect) || !self.ctx.input.primary.released {
+        let dropping = self.ctx.input.primary.released || drag(self.ctx).drop_now;
+        if !self.drag_hovering::<T>(rect) || !dropping {
             return None;
         }
         let st = drag(self.ctx);
@@ -169,9 +278,29 @@ impl Ui<'_> {
     /// Whether a thing carrying a `T` is being dragged over `rect` (a list working out where
     /// in it a drop would go, say). Never in a disabled UI, or behind an open modal dialog:
     /// nothing can be dropped there.
-    pub fn drag_hovering<T: Any + Send>(&self, rect: Rect) -> bool {
+    ///
+    /// Dragged from the keyboard, it's over the place the keys moved it to: each `rect` asked
+    /// about is a place, in the order asked (the same rect asked again is the same place).
+    pub fn drag_hovering<T: Any + Send>(&mut self, rect: Rect) -> bool {
+        if !self.enabled || self.drag_payload::<T>().is_none() {
+            return false;
+        }
+        if drag(self.ctx).keyboard {
+            if self.behind_modal() {
+                return false;
+            }
+            let st = drag(self.ctx);
+            let k = match st.places.iter().position(|r| *r == rect) {
+                Some(k) => k,
+                None => {
+                    st.places.push(rect);
+                    st.places.len() - 1
+                }
+            };
+            return k == st.at.min(st.places_before.max(1) - 1);
+        }
         // (`pointer_over` is never true behind one)
-        self.enabled && self.drag_payload::<T>().is_some() && self.pointer_over(rect)
+        self.pointer_over(rect)
     }
 
     /// What the thing being dragged carries, when it's a `T`.
@@ -272,6 +401,65 @@ mod tests {
         h.drag_at(from, to, 6);
         assert_eq!(h.state().folder, vec!["Plums"]);
         assert_eq!(h.state().right, vec!["Pears"]);
+    }
+
+    fn said(h: &Harness<'_, Lists>) -> String {
+        h.all(Role::Status).into_iter().map(|n| n.label).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn an_item_is_picked_up_moved_and_dropped_from_the_keyboard() {
+        use crate::input::Modifiers;
+        let mut h = Harness::new_state(app, lists());
+        h.focus(Role::Button, "Pears");
+        h.shortcut(Modifiers::COMMAND_SHIFT, Key::Space);
+        h.step();
+        assert_eq!(h.state().dragging.as_deref(), Some("Pears"));
+        assert!(said(&h).starts_with("Pears picked up, over place 1 of 3"), "{}", said(&h));
+        // Tab to the next place (the right list), and Enter drops it there
+        h.press(Key::Tab);
+        assert!(said(&h).contains("over place 2 of 3"), "{}", said(&h));
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Pears"), "Tab moved the drag, not focus");
+        h.press(Key::Enter);
+        assert_eq!(h.state().left, vec!["Apples"]);
+        assert_eq!(h.state().right, vec!["Plums", "Pears"]);
+        assert_eq!(h.state().dragging, None);
+        assert!(said(&h).is_empty(), "nothing said once dropped");
+        assert!(h.state().clicked.is_empty(), "Enter dropped it, and pressed nothing");
+        // The arrows go round both ways; Escape puts it back
+        h.focus(Role::Button, "Apples");
+        h.shortcut(Modifiers::COMMAND_SHIFT, Key::Space);
+        h.press(Key::Up);
+        assert!(said(&h).contains("over place 3 of 3"), "{}", said(&h));
+        h.press(Key::Escape);
+        assert_eq!(h.state().dragging, None);
+        assert_eq!(h.state().left, vec!["Apples"]);
+        assert!(h.state().folder.is_empty());
+    }
+
+    #[test]
+    fn the_item_the_keyboard_is_on_in_a_tree_is_picked_up() {
+        use crate::input::Modifiers;
+        let mut h = Harness::new_state(
+            |ui, s: &mut (Vec<String>, Option<String>)| {
+                ui.tree("t", "Files", |ui| {
+                    for name in ["a.txt", "b.txt"] {
+                        let r = ui.tree_node(name, name, false, false, false, |_| {});
+                        ui.drag_source(&r, name.to_string());
+                    }
+                });
+                let r = ui.label("Bin");
+                if let Some(got) = ui.drop_target::<String>(r.rect) {
+                    s.0.push(got);
+                }
+            },
+            (Vec::new(), None),
+        );
+        h.click(Role::TreeItem, "a.txt");
+        h.press(Key::Down);
+        h.shortcut(Modifiers::COMMAND_SHIFT, Key::Space);
+        h.press(Key::Enter);
+        assert_eq!(h.state().0, ["b.txt"]);
     }
 
     #[test]

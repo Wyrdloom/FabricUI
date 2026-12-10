@@ -136,7 +136,7 @@ impl UiRenderer {
             immediate_size: 0,
         });
         let attributes = wgpu::vertex_attr_array![
-            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x2, 4 => Uint32
+            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x2, 4 => Uint32, 5 => Uint32
         ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("FabricUI"),
@@ -547,6 +547,18 @@ pub(crate) fn scissor(clip: Rect, ppp: f32, bounds: [u32; 2]) -> Option<[u32; 4]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shader is read and checked as a device reads it, with no device: every kind's case in it is valid WGSL.
+    #[test]
+    fn the_shader_is_valid_and_draws_every_kind() {
+        use wgpu::naga;
+        let source = include_str!("ui.wgsl");
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+        for k in [crate::paint::kind::TEXTURE, crate::paint::kind::GRADIENT, crate::paint::kind::GLOW] {
+            assert!(source.contains(&format!("case {k}u:")), "kind {k}");
+        }
+    }
 
     #[test]
     fn scissor_stays_inside_a_smaller_target() {

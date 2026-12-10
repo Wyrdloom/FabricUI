@@ -12,7 +12,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 #[derive(Default)]
-struct Demo {
+pub struct Demo {
     clicks: u32,
     enabled: bool,
     shadows: bool,
@@ -265,6 +265,94 @@ fn menus(ui: &mut fabric_ui::Ui, s: &mut MenusDemo) {
     ui.show_toasts();
 }
 
+/// The demo's widgets, in a scroll area filling `ui`: what its window shows (and what Fabric UI's end-to-end tests
+/// read through a screen reader's interface, in a winit window and a GTK one).
+pub fn demo_ui(ui: &mut Ui, d: &mut Demo) {
+    ui.scroll_area("main", f32::INFINITY, |ui| {
+        ui.heading("FabricUI demo");
+        ui.tabs(&mut d.tab, &["Widgets", "Tree", "Lists", "About"]);
+        ui.separator();
+        match d.tab {
+            0 => {
+                ui.panel("Buttons", |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Click me").clicked() {
+                            d.clicks += 1;
+                        }
+                        ui.small_button("small");
+                        let danger = ui.theme().danger;
+                        ui.button_with("Delete", &danger, None);
+                    });
+                    ui.label(&format!("Clicked {} times", d.clicks));
+                    let r = ui.button_with("Full width", &ui.theme().button.clone(), Some(f32::INFINITY));
+                    ui.tooltip(&r, "Buttons can fill the row. Tooltips wrap long text onto several lines.");
+                    ui.checkbox(&mut d.enabled, "Enabled");
+                    ui.toggle(&mut d.shadows, "Shadows");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut d.mode, 0, "Size");
+                        ui.radio_value(&mut d.mode, 1, "Move");
+                        ui.radio_value(&mut d.mode, 2, "Rotate");
+                    });
+                    ui.segmented(&mut d.mode, &["Size", "Move", "Rotate"]);
+                });
+                ui.panel("Values", |ui| {
+                    ui.slider(&mut d.strength, 0.0..=10.0, "Strength");
+                    ui.drag_value(&mut d.speed, 0.01, None, "Speed");
+                    ui.combo("Quality", &mut d.quality, &["Low", "Medium", "High", "Ultra"]);
+                    ui.color_edit(&mut d.color, "Colour");
+                    ui.add_enabled(d.enabled, |ui| {
+                        ui.slider(&mut d.strength, 0.0..=10.0, "Needs Enabled");
+                    });
+                });
+                ui.panel("Text", |ui| {
+                    ui.text_edit(&mut d.name, "Name (Unicode works: héllo, 日本)");
+                    ui.text_edit_multiline(&mut d.notes, "Notes…", 3);
+                    ui.wrapped_label("Wrapped text flows onto as many lines as it needs to fit the width of the panel it's in.");
+                    ui.small("Small, dim text for hints.");
+                });
+                rich_text(ui, &mut d.opened_link);
+                text_tools(ui, &mut d.text_tools);
+            }
+            1 => {
+                ui.group(|ui| {
+                    let sel = &mut d.selected_node;
+                    for (i, name) in ["root", "trunk", "branch"].iter().enumerate() {
+                        if ui.tree_node(i, name, *sel == i, true, i == 0, |ui| {
+                            for j in 0..3 {
+                                let k = 10 + i * 10 + j;
+                                if ui.tree_node(k, &format!("leaf {j}"), *sel == k, false, false, |_| {}).clicked() {
+                                    *sel = k;
+                                }
+                            }
+                        }).clicked() {
+                            *sel = i;
+                        }
+                    }
+                });
+            }
+            2 => lists(ui, &mut d.lists),
+            _ => {
+                ui.collapsing("What is this?", true, |ui| {
+                    ui.wrapped_label("An immediate-mode widget library for desktop tools, drawn with wgpu.");
+                });
+                ui.columns(2, |i, ui| {
+                    ui.label(if i == 0 { "Left column" } else { "Right column" });
+                    ui.button("A button");
+                });
+                themes(ui, &mut d.look);
+                menus(ui, &mut d.menus);
+            }
+        }
+    });
+}
+
+impl Demo {
+    /// The demo as its window starts.
+    pub fn start() -> Demo {
+        Demo { strength: 4.0, speed: 1.25, color: [0.3, 0.6, 0.9, 1.0], enabled: true, ..Default::default() }
+    }
+}
+
 struct Gpu {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -306,82 +394,7 @@ impl App {
             ui.paint_background(panel);
             let inner = Rect::from_min_max(panel.min + vec2(10.0, 10.0), panel.max - vec2(10.0, 10.0));
             let mut ui = ui.child_ui(inner, fabric_ui::Direction::Vertical);
-            ui.scroll_area("main", f32::INFINITY, |ui| {
-                ui.heading("FabricUI demo");
-                ui.tabs(&mut d.tab, &["Widgets", "Tree", "Lists", "About"]);
-                ui.separator();
-                match d.tab {
-                    0 => {
-                        ui.panel("Buttons", |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Click me").clicked() {
-                                    d.clicks += 1;
-                                }
-                                ui.small_button("small");
-                                let danger = ui.theme().danger;
-                                ui.button_with("Delete", &danger, None);
-                            });
-                            ui.label(&format!("Clicked {} times", d.clicks));
-                            let r = ui.button_with("Full width", &ui.theme().button.clone(), Some(f32::INFINITY));
-                            ui.tooltip(&r, "Buttons can fill the row. Tooltips wrap long text onto several lines.");
-                            ui.checkbox(&mut d.enabled, "Enabled");
-                            ui.toggle(&mut d.shadows, "Shadows");
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut d.mode, 0, "Size");
-                                ui.radio_value(&mut d.mode, 1, "Move");
-                                ui.radio_value(&mut d.mode, 2, "Rotate");
-                            });
-                            ui.segmented(&mut d.mode, &["Size", "Move", "Rotate"]);
-                        });
-                        ui.panel("Values", |ui| {
-                            ui.slider(&mut d.strength, 0.0..=10.0, "Strength");
-                            ui.drag_value(&mut d.speed, 0.01, None, "Speed");
-                            ui.combo("Quality", &mut d.quality, &["Low", "Medium", "High", "Ultra"]);
-                            ui.color_edit(&mut d.color, "Colour");
-                            ui.add_enabled(d.enabled, |ui| {
-                                ui.slider(&mut d.strength, 0.0..=10.0, "Needs Enabled");
-                            });
-                        });
-                        ui.panel("Text", |ui| {
-                            ui.text_edit(&mut d.name, "Name (Unicode works: héllo, 日本)");
-                            ui.text_edit_multiline(&mut d.notes, "Notes…", 3);
-                            ui.wrapped_label("Wrapped text flows onto as many lines as it needs to fit the width of the panel it's in.");
-                            ui.small("Small, dim text for hints.");
-                        });
-                        rich_text(ui, &mut d.opened_link);
-                        text_tools(ui, &mut d.text_tools);
-                    }
-                    1 => {
-                        ui.group(|ui| {
-                            let sel = &mut d.selected_node;
-                            for (i, name) in ["root", "trunk", "branch"].iter().enumerate() {
-                                if ui.tree_node(i, name, *sel == i, true, i == 0, |ui| {
-                                    for j in 0..3 {
-                                        let k = 10 + i * 10 + j;
-                                        if ui.tree_node(k, &format!("leaf {j}"), *sel == k, false, false, |_| {}).clicked() {
-                                            *sel = k;
-                                        }
-                                    }
-                                }).clicked() {
-                                    *sel = i;
-                                }
-                            }
-                        });
-                    }
-                    2 => lists(ui, &mut d.lists),
-                    _ => {
-                        ui.collapsing("What is this?", true, |ui| {
-                            ui.wrapped_label("An immediate-mode widget library for desktop tools, drawn with wgpu.");
-                        });
-                        ui.columns(2, |i, ui| {
-                            ui.label(if i == 0 { "Left column" } else { "Right column" });
-                            ui.button("A button");
-                        });
-                        themes(ui, &mut d.look);
-                        menus(ui, &mut d.menus);
-                    }
-                }
-            });
+            demo_ui(&mut ui, d);
         }
         let out = self.ctx.end_frame();
         self.input.apply_output(&gpu.window, &out, self.ctx.focused());
@@ -682,6 +695,21 @@ fn run_tool(program: &str, args: &[&str], input: &[u8]) -> bool {
     written && exited
 }
 
+fn main() {
+    let el = EventLoop::new().unwrap();
+    let mut app = App {
+        gpu: None,
+        ctx: Context::new(),
+        input: WinitInput::new(1.0),
+        start: Instant::now(),
+        demo: Demo::start(),
+        #[cfg(feature = "accesskit-winit")]
+        access: None,
+        flow: ControlFlow::Wait,
+    };
+    el.run_app(&mut app).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,19 +792,4 @@ mod tests {
         assert_eq!(ran, [("missing".into(), 0, utf8), ("fails".into(), 1, utf8), ("reads-then-fails".into(), 0, utf8), ("clip".into(), 0, utf16)]);
         assert_eq!(copy_through(&tools[..3], &text, |_, _, _| false), None, "none took it");
     }
-}
-
-fn main() {
-    let el = EventLoop::new().unwrap();
-    let mut app = App {
-        gpu: None,
-        ctx: Context::new(),
-        input: WinitInput::new(1.0),
-        start: Instant::now(),
-        demo: Demo { strength: 4.0, speed: 1.25, color: [0.3, 0.6, 0.9, 1.0], enabled: true, ..Default::default() },
-        #[cfg(feature = "accesskit-winit")]
-        access: None,
-        flow: ControlFlow::Wait,
-    };
-    el.run_app(&mut app).unwrap();
 }

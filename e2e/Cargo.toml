@@ -12,7 +12,23 @@ publish = false
 name = "fabric_ui_e2e"
 path = "src/lib.rs"
 
+# The demo in a winit or a GTK window, bridged to screen readers, which tests/atspi.rs reads over
+# AT-SPI. Only that test runs it.
+[[bin]]
+name = "atspi-app"
+path = "src/bin/atspi_app.rs"
+test = false
+doc = false
+
 [dependencies]
+# The atspi-app's: the demo's (examples/demo.rs), and its screen reader bridges
+fabric_ui = { workspace = true, features = ["winit", "accesskit-winit"] }
+pollster = "1.0.3"
+wgpu = "31.0.1"
+winit = "0.30"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fabric_gtk = { path = "../FabricGtk", features = ["accesskit"] }
 
 [dev-dependencies]
 fabric_text = { workspace = true, features = ["system-fonts"] }
@@ -22,3 +38,8 @@ wgpu = "31.0.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 fabric_gtk = { path = "../FabricGtk", features = ["e2e"] }
+# A screen reader's side of AT-SPI, over D-Bus: the version AccessKit's Unix adapter uses, so it adds
+# no crate (its blocking calls, which add none either)
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+# (Its messages' bodies are serde's, as zbus has them)
+serde = "1"

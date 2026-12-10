@@ -124,6 +124,8 @@ pub struct IconStyle {
     pub stroke: Option<f32>,
     /// Crossed out with a slash.
     pub ban: bool,
+    /// Lines with sharp corners: pointed joins and flat ends, not round.
+    pub sharp: bool,
     /// A count shown at its top right.
     pub count: Option<String>,
     /// A named colour (`theme:info`) it's drawn in, for the caller to look up.
@@ -209,6 +211,7 @@ impl IconSpec {
                     })
                 }
                 "ban" => style.ban = on,
+                "sharp" => style.sharp = on,
                 "count" => style.count = value.filter(|v| on && !v.is_empty()).map(str::to_string),
                 "theme" => style.theme = value.filter(|v| on && !v.is_empty()).map(str::to_string),
                 _ => {}
@@ -300,11 +303,8 @@ impl IconStyle {
         let glyph = glyph.clone().default_stroke(width).filled(self.fill).transformed(scale, self.rotate, fx, fy);
         // (With ban, the slash cuts a gap through the icon, leaving the shape whole)
         let glyph = if self.ban { glyph.clone().cut(BAN, width * 3.5).unwrap_or(glyph) } else { glyph };
-        for shade in [Shade::Primary, Shade::Secondary, Shade::Tertiary] {
-            let part = glyph.shade(shade);
-            if part.path_count() == 0 {
-                continue;
-            }
+        // (Each path in its own shade's tone, in order, so one paints over another as it does in Web UI)
+        for (shade, part) in glyph.shade_runs() {
             let color = match shade {
                 Shade::Primary => main,
                 Shade::Secondary => second,
@@ -316,6 +316,12 @@ impl IconStyle {
             && let Ok(slash) = Icon::from_path_data([-100.0, -100.0, 200.0, 200.0], &[BAN])
         {
             out.push(IconLayer { icon: slash.filled(false).stroked(Some(width * 1.5)), color: main });
+        }
+        // (`sharp` is every path's, the shape's and the slash's too)
+        if self.sharp {
+            for layer in &mut out {
+                layer.icon = layer.icon.clone().sharp(true);
+            }
         }
         out
     }
@@ -426,6 +432,31 @@ mod tests {
         let filled = IconStyle { fill: true, ..IconStyle::default() }.layers(&glyph, &c);
         assert_eq!(filled[1].color, mix(c.main, c.offset, 0.5));
         assert_eq!(mix(c.main, c.offset, 0.5), Color::rgb(0.5, 0.0, 0.5));
+    }
+
+    /// Web UI paints each path over those before it in its own shade's tone: a primary path after
+    /// a secondary one is drawn after it, not with the first.
+    #[test]
+    fn each_path_is_drawn_in_its_shades_tone_in_its_order() {
+        let glyph = Icon::from_webui("WEBUI-ICON-X\nM0 0L1 1\nbi|M0 0L2 2\nM0 0L3 3").unwrap();
+        let c = colors();
+        let layers = IconStyle { shade: ShadeMix::Duo, ..IconStyle::default() }.layers(&glyph, &c);
+        let half = mix(c.main, c.offset, 0.5);
+        assert_eq!(layers.iter().map(|l| (l.color, l.icon.path_count())).collect::<Vec<_>>(), vec![(c.main, 1), (half, 1), (c.main, 1)]);
+    }
+
+    #[test]
+    fn sharp_is_read_and_given_to_every_layer() {
+        let spec = IconSpec::parse("circle_x|bordered|ban|sharp");
+        assert!(spec.style.sharp);
+        assert!(!IconSpec::parse("x|sharp|-sharp").style.sharp);
+        let glyph = Icon::from_webui("WEBUI-ICON-X\nM-50 -50L50 -50L50 50").unwrap();
+        let sharp = spec.style.layers(&glyph, &colors());
+        let round = IconStyle { sharp: false, ..spec.style.clone() }.layers(&glyph, &colors());
+        assert_eq!(sharp.len(), round.len());
+        for (s, r) in sharp.iter().zip(&round) {
+            assert_eq!(s.icon, r.icon.clone().sharp(true));
+        }
     }
 
     #[test]

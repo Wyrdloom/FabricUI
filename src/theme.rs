@@ -1,8 +1,14 @@
 //! Colours, sizes and spacing for every widget.
 
 use crate::geom::{Color, Vec2, vec2};
-use crate::look::{HeadingStyle, Mark, SegmentLook, Texture};
+use crate::look::{Glows, HeadingStyle, Mark, SegmentLook, Texture};
 use crate::text::FontId;
+
+/// The font code is drawn in by default: the bundled monospaced font, when there is one.
+#[cfg(feature = "mono-font")]
+const CODE_FONT: FontId = FontId::MONO;
+#[cfg(not(feature = "mono-font"))]
+const CODE_FONT: FontId = FontId::DEFAULT;
 
 /// How a widget looks in one state (idle, hovered, active).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -60,8 +66,9 @@ pub struct Theme {
     pub accent: Color,
     /// Links' text (readable as text on panels and groups, as the accent needn't be).
     pub link: Color,
-    /// The box behind inline code in rich text, and the font it's in (a monospaced font the app
-    /// adds; the default font until it does).
+    /// The box behind inline code in rich text, and the font it's in, which terminals and code
+    /// editors draw in too: the bundled Noto Sans Mono (`FontId::MONO`) with the `mono-font`
+    /// feature, else the default font until the app gives a monospaced font it adds.
     pub code_bg: Color,
     pub code_font: FontId,
     pub separator: Color,
@@ -102,6 +109,9 @@ pub struct Theme {
     pub scrollbar_width: f32,
     /// Seconds the pointer rests on a widget before its tooltip shows.
     pub tooltip_delay: f64,
+    /// Seconds the pointer rests on a menu's item before its submenu opens (or another's
+    /// closes, while the pointer heads for that submenu).
+    pub submenu_delay: f64,
     /// The ring round the widget with keyboard focus, and how wide it is.
     pub focus_ring: Color,
     pub focus_ring_width: f32,
@@ -120,6 +130,9 @@ pub struct Theme {
     pub heading_font: Option<FontId>,
     /// Headings are drawn in capitals (the screen reader still reads them as written).
     pub heading_caps: bool,
+    /// Room added after each letter of headings and panel titles, in ems of their size, as CSS's
+    /// `letter-spacing` (Task Proxy's themes space out headings drawn in capitals by 0.06).
+    pub heading_spacing: f32,
     pub heading_style: HeadingStyle,
     /// The colours headings are drawn in, by their style (readable on the panel and group
     /// backgrounds).
@@ -131,8 +144,20 @@ pub struct Theme {
     /// is its strength).
     pub texture: Option<Texture>,
     pub texture_color: Color,
+    /// The colours of a texture drawn in several (`Texture::Confetti`): each piece in one of
+    /// them, at their alpha (faint, as `texture_color`). None: all in `texture_color`.
+    pub texture_colors: Option<[Color; 4]>,
+    /// Soft lights behind the page (`Ui::paint_background`): from beyond its top right corner in
+    /// the first of `glow_colors`, from beyond its bottom left in the second, each fading out (their
+    /// alpha is their strength).
+    pub glows: Glows,
+    pub glow_colors: [Color; 2],
     /// How groups and panels are framed.
     pub segment: SegmentLook,
+    /// Groups and panels filled with a gradient from the first colour at their top left to the
+    /// second at their bottom right (the angled look's), in place of `group_bg`, which is their
+    /// mix. None: filled with `group_bg`.
+    pub group_gradient: Option<[Color; 2]>,
     /// Terminals' default colours, cursor and selection.
     pub terminal: crate::widgets::TerminalTheme,
     /// Code editors' colours: text, gutter, selection, diagnostics, and the highlighting palette.
@@ -187,6 +212,8 @@ pub struct Look {
     pub mark: Option<Mark>,
     pub texture: Option<Texture>,
     pub segment: SegmentLook,
+    /// Soft lights behind the page.
+    pub glows: Glows,
 }
 
 /// A colour written `0xrrggbb`.
@@ -343,7 +370,7 @@ impl Theme {
             accent,
             link: Color::rgb(0.40, 0.60, 0.95),
             code_bg: Color::rgb(0.19, 0.19, 0.23),
-            code_font: FontId::DEFAULT,
+            code_font: CODE_FONT,
             separator: Color::rgb(0.25, 0.25, 0.29),
             field_bg: Color::rgb(0.075, 0.075, 0.09),
             field_bg_hovered: Color::rgb(0.095, 0.095, 0.115),
@@ -370,6 +397,7 @@ impl Theme {
             indent: 16.0,
             scrollbar_width: 8.0,
             tooltip_delay: 0.5,
+            submenu_delay: 0.2,
             focus_ring: Color::rgb(0.55, 0.72, 1.0),
             focus_ring_width: 2.0,
             reduce_motion: false,
@@ -377,13 +405,18 @@ impl Theme {
             heading_family: &[],
             heading_font: None,
             heading_caps: false,
+            heading_spacing: 0.0,
             heading_style: HeadingStyle::Plain,
             heading_colors: [Color::WHITE, Color::WHITE],
             mark: None,
             mark_colors: [accent, accent, accent],
             texture: None,
             texture_color: Color::WHITE.alpha(0.045),
+            texture_colors: None,
+            glows: Glows::None,
+            glow_colors: [accent.alpha(0.18), accent.alpha(0.13)],
             segment: SegmentLook::Plain,
+            group_gradient: None,
             terminal: crate::widgets::TerminalTheme::dark(),
             code: crate::widgets::CodeTheme::dark(),
             info: WidgetVisuals { bg: Color::rgb(0.10, 0.17, 0.29), text: Color::rgb(0.86, 0.91, 1.0), border: Color::rgb(0.38, 0.6, 0.98) },
@@ -412,6 +445,10 @@ impl Theme {
         let b = standing.iter().copied().find(|c| *c != a).unwrap_or(a);
         let c = standing.iter().copied().find(|c| *c != a && *c != b).unwrap_or(p.secondary);
         let group_bg = segment_fill(look.segment, bg, ink, a, b, p.dark);
+        // The angled look's gradient, as Task Proxy draws it (`linear-gradient(135deg, a 14%, b 6%)` over the page):
+        // its ends are read on as the groups are
+        let group_gradient = (look.segment == SegmentLook::Angled).then(|| [over(bg, a, 0.14), over(bg, b, 0.06)]);
+        let group_bg = group_gradient.map_or(group_bg, |[from, to]| from.lerp(to, 0.5));
         let header_bg = over(bg, p.title, 0.2);
         // Fields stand out from the group they're in: darker on dark themes, lighter on light
         // ones, or tinted with the ink where groups are nearly white already
@@ -420,11 +457,12 @@ impl Theme {
         let tooltip_bg = if p.dark { over(bg, Color::BLACK, 0.45) } else { over(bg, Color::WHITE, 0.85) };
         let popup_bg = over(bg, ink, 0.06);
         let code_bg = over(group_bg, ink, 0.1);
-        let backgrounds = [bg, group_bg, header_bg, field_bg, popup_bg, tooltip_bg, code_bg];
+        let ends = group_gradient.unwrap_or([group_bg; 2]);
+        let backgrounds = [bg, group_bg, header_bg, field_bg, popup_bg, tooltip_bg, code_bg, ends[0], ends[1]];
         let text = readable(if p.dark { over(bg, Color::WHITE, 0.9) } else { over(bg, near_black, 0.92) }, &backgrounds, 4.5);
         let strong_text = readable(if p.dark { Color::WHITE } else { hex(0x101010) }, &backgrounds, 4.5);
         let weak_text = readable(over(text, bg, 0.35), &backgrounds, 4.5);
-        let panels = [bg, group_bg];
+        let panels = [bg, group_bg, ends[0], ends[1]];
         let accent = readable(p.primary, &panels, 3.0);
         let mut heading_colors = [readable(a, &panels, 4.5), readable(b, &panels, 4.5)];
         // A highlighted heading is the strong text on a mark of the second colour: the mark is
@@ -433,6 +471,8 @@ impl Theme {
             heading_colors[1] = highlight_mark(heading_colors[1], strong_text, &panels);
         }
         let dark = Theme::dark();
+        // How strong the texture is: its colours' alpha
+        let strength = if p.dark { 0.045 } else { 0.06 };
         // Code, terminals and messages light on light themes, dark on dark ones, their text kept
         // readable on them (2026-12-03: every theme's were the dark theme's)
         let (mut code, mut terminal) = if p.dark { (crate::widgets::CodeTheme::dark(), crate::widgets::TerminalTheme::dark()) } else { (crate::widgets::CodeTheme::light(), crate::widgets::TerminalTheme::light()) };
@@ -441,6 +481,12 @@ impl Theme {
         code.line_number = readable(code.line_number, &[code.gutter_bg], 4.5);
         code.line_number_active = readable(code.line_number_active, &[code.gutter_bg], 4.5);
         code.found = found_tint(code.found, &[code.text], &[code.bg]);
+        // (Lines' tones, behind their numbers in the gutter and, where an app tints whole lines, behind their code:
+        // only as strong as lets the numbers and the code still read on them)
+        let inks = [code.line_number, code.line_number_active];
+        for tone in [&mut code.line_success, &mut code.line_warning, &mut code.line_danger, &mut code.line_info] {
+            *tone = found_tint(found_tint(*tone, &inks, &[code.gutter_bg]), &[code.text], &[code.bg]);
+        }
         terminal.fg = readable(terminal.fg, &[terminal.bg], 4.5);
         terminal.link = readable(terminal.link, &[terminal.bg], 4.5);
         let message = |bg: Color, text: Color, border: Color| WidgetVisuals { bg, text: readable(text, &[bg], 4.5), border: readable(border, &[bg], 3.0) };
@@ -487,13 +533,22 @@ impl Theme {
             heading_family: look.heading_family,
             heading_font: None,
             heading_caps: look.heading_caps,
+            // (Capitals spaced out, as Task Proxy's `--heading-spacing`)
+            heading_spacing: if look.heading_caps { 0.06 } else { 0.0 },
             heading_style: look.heading_style,
             heading_colors,
             mark: look.mark,
             mark_colors: [a, b, c],
             texture: look.texture,
-            texture_color: ink.alpha(if p.dark { 0.045 } else { 0.06 }),
+            texture_color: ink.alpha(strength),
+            // (Confetti in the palette's primary, tertiary, active and button colours, as Task Proxy's)
+            texture_colors: Some([p.primary, p.tertiary, p.active, p.button].map(|c| c.alpha(strength))),
+            glows: look.glows,
+            // (Task Proxy's: `radial-gradient` of the first accent at 18% (14% on light themes) at the top, the second
+            // at 13% (11%) at the bottom)
+            glow_colors: [a.alpha(if p.dark { 0.18 } else { 0.14 }), b.alpha(if p.dark { 0.13 } else { 0.11 })],
             segment: look.segment,
+            group_gradient,
             terminal,
             code,
             info,
@@ -661,7 +716,9 @@ pub(crate) mod tests {
                 bad.push(format!("{what}: {c:.2}"));
             }
         };
-        for bg in [t.panel_bg, t.group_bg, t.header_bg, t.field_bg, t.popup_bg, t.tooltip_bg] {
+        // (The angled look's groups run from one colour to another: text is read on each end)
+        let ends = t.group_gradient.unwrap_or([t.group_bg; 2]);
+        for bg in [t.panel_bg, t.group_bg, t.header_bg, t.field_bg, t.popup_bg, t.tooltip_bg, ends[0], ends[1]] {
             check("text", t.text, bg, 4.5);
             check("weak text", t.weak_text, bg, 4.5);
             check("strong text", t.strong_text, bg, 4.5);
@@ -699,7 +756,7 @@ pub(crate) mod tests {
                 check("button", v.text, v.bg, 4.5);
             }
         }
-        for bg in [t.panel_bg, t.group_bg] {
+        for bg in [t.panel_bg, t.group_bg, ends[0], ends[1]] {
             check("inline code", t.text, t.code_bg, 4.5);
             check("accent", t.accent, bg, 3.0);
             check("focus ring", t.focus_ring, bg, 3.0);
@@ -720,6 +777,13 @@ pub(crate) mod tests {
             check("found text", t.text, over(bg, t.found, t.found.0[3]), 4.5);
         }
         check("found code", t.code.text, over(t.code.bg, t.code.found, t.code.found.0[3]), 4.5);
+        // Line numbers on a line's tone (coverage's, say) in the gutter, the caret's line's too
+        for (name, tone) in [("success", t.code.line_success), ("warning", t.code.line_warning), ("danger", t.code.line_danger), ("info", t.code.line_info)] {
+            let toned = over(t.code.gutter_bg, tone, tone.0[3]);
+            check(&format!("line number on the {name} tone"), t.code.line_number, toned, 4.5);
+            check(&format!("caret's line number on the {name} tone"), t.code.line_number_active, toned, 4.5);
+            check(&format!("code on the {name} tone"), t.code.text, over(t.code.bg, tone, tone.0[3]), 4.5);
+        }
         bad.extend(wrong);
         bad
     }

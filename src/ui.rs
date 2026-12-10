@@ -590,6 +590,9 @@ impl<'a> Ui<'a> {
             return r;
         }
         self.ctx.memory.focus_targets.insert(id);
+        if sense.click {
+            self.ctx.memory.clickable_now.insert(id);
+        }
         // Pressed from the keyboard (Enter or Space while focused, in view and not behind a
         // modal dialog), or by a screen reader
         if sense.click && !sense.focusable {
@@ -971,6 +974,7 @@ impl<'a> Ui<'a> {
     pub fn access(&mut self, r: &Response, role: Role, label: &str) -> &mut AccessNode {
         let offscreen = !r.rect.intersect(&self.clip).is_positive() && r.rect.is_positive();
         let focusable = self.ctx.memory.focusable_now.contains(&r.id);
+        let clickable = self.ctx.memory.clickable_now.contains(&r.id);
         // In a scroll area: a screen reader may ask to see it (scrolled to as it's drawn, the
         // frame after the request), unless it's behind an open modal dialog
         let revealable = self.revealable(r.rect) && !self.behind_modal();
@@ -988,6 +992,7 @@ impl<'a> Ui<'a> {
         }
         n.disabled = !r.enabled;
         n.focusable |= focusable;
+        n.clickable |= clickable;
         n.offscreen = offscreen;
         n.scrolls_into_view |= revealable;
         n
@@ -1186,17 +1191,31 @@ impl<'a> Ui<'a> {
     /// A heading's text laid out as `heading` draws it: in the theme's heading font and size,
     /// and in capitals when the theme asks for them.
     pub fn layout_heading(&mut self, text: &str) -> Galley {
-        let (font, size, caps) = (self.ctx.theme.heading_font.unwrap_or(FontId::DEFAULT), self.ctx.theme.heading_size, self.ctx.theme.heading_caps);
-        let shown = if caps { std::borrow::Cow::Owned(text.to_uppercase()) } else { std::borrow::Cow::Borrowed(text) };
-        self.ctx.fonts.layout(&shown, font, size, None)
+        let size = self.ctx.theme.heading_size;
+        self.layout_titled(text, size)
     }
-    /// A window's or page's background: the panel colour, and the theme's texture over it.
+
+    /// `text` laid out as headings and panel titles are, at `size`: in the theme's heading font,
+    /// in capitals when it asks for them, its letters spaced out by its `heading_spacing`.
+    pub(crate) fn layout_titled(&mut self, text: &str, size: f32) -> Galley {
+        let (font, caps, spacing) = (self.ctx.theme.heading_font.unwrap_or(FontId::DEFAULT), self.ctx.theme.heading_caps, self.ctx.theme.heading_spacing);
+        let shown = if caps { std::borrow::Cow::Owned(text.to_uppercase()) } else { std::borrow::Cow::Borrowed(text) };
+        let style = crate::text::SpanStyle { letter_spacing: spacing * size, ..crate::text::SpanStyle::new(font, size) };
+        self.ctx.fonts.layout_spans(&[(&shown, style)], None)
+    }
+    /// A window's or page's background: the panel colour, the theme's texture over it (each
+    /// piece of confetti in one of its colours), and its glows over that, fading out from beyond
+    /// its corners. See-through glass segments drawn on it show it blurred.
     pub fn paint_background(&mut self, r: Rect) {
-        let (bg, texture, ink) = (self.ctx.theme.panel_bg, self.ctx.theme.texture, self.ctx.theme.texture_color);
-        self.paint_rect(r, bg, 0.0);
-        if let Some(t) = texture {
-            self.ctx.painter.texture_pattern(self.layer, self.clip, r, t.index(), ink, 0.0);
+        self.paint_rect(r, self.ctx.theme.panel_bg, 0.0);
+        let theme = &self.ctx.theme;
+        let quads: Vec<_> = crate::look::texture_quads(r, 0.0, 0.0, theme).into_iter().chain(crate::look::glow_quads(r, r, 0.0, theme)).collect();
+        // (Clipped to the page: a glow reaches far past it)
+        let clip = self.clip.intersect(&r);
+        for q in quads {
+            self.ctx.painter.quad(self.layer, clip, crate::paint::TextureId::FONT, q);
         }
+        self.ctx.page = Some(r);
     }
     /// `text` on one line no wider than `max_width`: cut short and ended with "…" when it's wider (and whether it was),
     /// as text is where it can't wrap, never running past what holds it.

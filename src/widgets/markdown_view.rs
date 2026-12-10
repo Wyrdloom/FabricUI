@@ -17,7 +17,6 @@ use super::rich_text::{RichResponse, RichText};
 use crate::access::Role;
 use crate::context::Id;
 use crate::geom::{Color, Rect, vec2};
-use crate::text::FontId;
 use crate::ui::{Direction, Ui};
 
 /// How markdown is drawn: sizes are in ems of the theme's text size.
@@ -328,6 +327,7 @@ impl Draw<'_> {
                 if theme.heading_caps {
                     span.text = span.text.to_uppercase();
                 }
+                span.letter_spacing = theme.heading_spacing;
             }
             if self.style.headings_in_text_color && span.link.is_none() {
                 span.color = span.color.or(Some(theme.text));
@@ -438,27 +438,46 @@ impl Draw<'_> {
     }
 
     /// A table: its header row in its colours, bold; every row padded with a line under it,
-    /// every other one faintly shaded; each column as wide as its widest cell (narrowed in
-    /// proportion, its text wrapping, when the table is wider than the room), its cells aligned
-    /// as the line under the header says.
+    /// every other one faintly shaded; each column as wide as its widest cell, its cells aligned
+    /// as the line under the header says. When the table is wider than the room, only the
+    /// columns wider than an even share of what's left are narrowed, their text wrapping: a short
+    /// column (a number, a date) keeps its width beside a column of long sentences.
     fn table(&mut self, ui: &mut Ui, header: &[RichText], align: &[ColumnAlign], rows: &[Vec<RichText>]) {
         let theme = ui.theme().clone();
-        let (pad_x, pad_y) = (theme.text_size * 0.75, theme.text_size * 0.4);
+        let (pad_x, pad_y) = (theme.text_size * 0.375, theme.text_size * 0.2);
         let cols = header.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
         let spacing = theme.item_spacing.x;
-        let natural: Vec<f32> = (0..cols)
-            .map(|c| std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).filter_map(|row| row.get(c)).map(|cell| cell_width(ui, cell)).fold(0.0, f32::max))
-            .collect();
-        let room = (ui.available_width() - spacing * (cols - 1) as f32 - pad_x * 2.0 * cols as f32).max(cols as f32 * 24.0);
-        let total: f32 = natural.iter().sum();
-        let scale = if total > room { room / total } else { 1.0 };
-        let widths: Vec<f32> = natural.iter().map(|w| (w * scale).max(24.0) + pad_x * 2.0).collect();
-        let table_w: f32 = widths.iter().sum::<f32>() + spacing * (cols - 1) as f32;
         let (head_bg, head_ink) = self.style.table_head.unwrap_or((theme.text.alpha(0.08), theme.strong_text));
         let code = self.style.table_code;
+        // Each cell as it's drawn (the header's bold), and how wide it is on one line
+        let cells: Vec<Vec<(RichText, f32)>> = std::iter::once(header)
+            .chain(rows.iter().map(Vec::as_slice))
+            .enumerate()
+            .map(|(r, row)| {
+                row.iter()
+                    .map(|cell| {
+                        let mut rich = self.styled(ui, cell, code);
+                        if r == 0 {
+                            for span in rich.spans.iter_mut().filter(|s| !s.code) {
+                                span.color = Some(head_ink);
+                                span.weight = Some(span.weight.unwrap_or(700));
+                            }
+                        }
+                        // (Rounded up: text exactly as wide as its room never wraps on a fraction)
+                        let width = ui.rich_width(&rich).ceil() + 1.0;
+                        (rich, width)
+                    })
+                    .collect()
+            })
+            .collect();
+        let natural: Vec<f32> = (0..cols).map(|c| cells.iter().filter_map(|row| row.get(c)).map(|(_, w)| *w).fold(0.0, f32::max)).collect();
+        // The room for the cells' text: the padding and the gaps between columns taken first
+        let room = (ui.available_width() - spacing * (cols - 1) as f32 - pad_x * 2.0 * cols as f32).max(cols as f32 * MIN_COLUMN);
+        let widths: Vec<f32> = fit_columns(&natural, room).into_iter().map(|w| w + pad_x * 2.0).collect();
+        let table_w: f32 = widths.iter().sum::<f32>() + spacing * (cols - 1) as f32;
         let item_y = theme.item_spacing.y;
         let mut whole: Option<Rect> = None;
-        for (r, row) in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).enumerate() {
+        for (r, row) in cells.iter().enumerate() {
             let bg = match r {
                 0 => head_bg,
                 r if r % 2 == 0 => theme.text.alpha(0.04),
@@ -473,16 +492,9 @@ impl Draw<'_> {
                                     // (The column's whole width, whatever its cell holds)
                                     ui.allocate(vec2(*width, 0.0));
                                     ui.add_space(pad_y - item_y);
-                                    let Some(cell) = row.get(c) else { return };
-                                    let mut rich = self.styled(ui, cell, code);
-                                    if r == 0 {
-                                        for span in rich.spans.iter_mut().filter(|s| !s.code) {
-                                            span.color = Some(head_ink);
-                                            span.weight = Some(span.weight.unwrap_or(700));
-                                        }
-                                    }
+                                    let Some((rich, natural)) = row.get(c) else { return };
                                     let inner = width - pad_x * 2.0;
-                                    let shown = cell_width(ui, cell).min(inner);
+                                    let shown = natural.min(inner);
                                     let lead = match align.get(c).copied().unwrap_or_default() {
                                         ColumnAlign::Center => ((inner - shown) / 2.0).max(0.0),
                                         ColumnAlign::Right => (inner - shown).max(0.0),
@@ -490,7 +502,7 @@ impl Draw<'_> {
                                     };
                                     ui.horizontal(|ui| {
                                         ui.add_space(pad_x + lead);
-                                        ui.vertical_sized(inner - lead, |ui| self.label(ui, &rich));
+                                        ui.vertical_sized(inner - lead, |ui| self.label(ui, rich));
                                     });
                                     ui.add_space(pad_y - item_y);
                                 });
@@ -518,11 +530,26 @@ impl Draw<'_> {
     }
 }
 
-/// About how wide `cell` is on one line: each span in its font (code in the code font), a
-/// little more for bold text and code's boxes.
-fn cell_width(ui: &mut Ui, cell: &RichText) -> f32 {
-    let (size, code) = (ui.theme().text_size, ui.theme().code_font);
-    cell.spans.iter().map(|s| ui.layout_text_in(&s.text, if s.code { code } else { s.font.unwrap_or(FontId::DEFAULT) }, s.size.unwrap_or(size), None).size.x + if s.code { size * 0.5 } else { 0.0 }).sum::<f32>() * 1.08
+/// The narrowest a table's column is made.
+const MIN_COLUMN: f32 = 24.0;
+
+/// Columns `natural` wide fitted into `room`: as they are when they fit; otherwise the narrower
+/// columns keep their widths and those wider than an even share of the room they leave are
+/// narrowed to that share (none narrower than `MIN_COLUMN`).
+fn fit_columns(natural: &[f32], room: f32) -> Vec<f32> {
+    if natural.iter().sum::<f32>() <= room {
+        return natural.to_vec();
+    }
+    let mut order: Vec<usize> = (0..natural.len()).collect();
+    order.sort_by(|a, b| natural[*a].total_cmp(&natural[*b]));
+    let mut widths = natural.to_vec();
+    let mut left = room;
+    for (done, &c) in order.iter().enumerate() {
+        let share = left / (natural.len() - done) as f32;
+        widths[c] = natural[c].min(share).max(MIN_COLUMN);
+        left -= widths[c];
+    }
+    widths
 }
 
 /// About how tall `block` draws `width` wide, before it has been.
@@ -628,6 +655,39 @@ mod tests {
         assert!(h.query(Role::Paragraph, "nested").is_some(), "{tree}");
         h.click(Role::Button, "Copy").step();
         assert_eq!(h.take_copied().as_deref(), Some("fn main() {}\n\nlet x = 1;"));
+    }
+
+    /// A table wider than the room narrows only its columns wider than their share: a short
+    /// column (a time, a bold header word) stays on one line beside a column of long sentences,
+    /// which wraps (2026-12-10: every column was narrowed alike, so "585 ms" and "Benchmark"
+    /// broke onto two lines).
+    #[test]
+    fn a_wide_table_wraps_its_long_column_and_keeps_short_ones_on_one_line() {
+        let long = "Starting the shell and running one line: the cost every script and page block pays first, and then some more words to make it wrap.";
+        let blocks = read(&format!("| Benchmark | What it measures | pwsh | Ran |\n|---|---|--:|---|\n| Startup | {long} | 585 ms | 2026-12-10 07:43 |\n"));
+        let mut h = Harness::new(move |ui| {
+            ui.markdown_view(&blocks, &MarkdownStyle::default(), &mut ());
+        });
+        h.set_size(vec2(520.0, 800.0)).step();
+        let tree = h.tree().dump();
+        let line = h.query(Role::Paragraph, "Startup").unwrap_or_else(|| panic!("{tree}")).rect.height();
+        for short in ["Benchmark", "585 ms", "2026-12-10 07:43", "pwsh"] {
+            let cell = h.query(Role::Paragraph, short).unwrap_or_else(|| panic!("{short}: {tree}"));
+            assert!(cell.rect.height() < line * 1.5, "{short} is on one line: {} against {line}", cell.rect.height());
+        }
+        let wrapped = h.query(Role::Paragraph, long).unwrap_or_else(|| panic!("{tree}"));
+        assert!(wrapped.rect.height() > line * 1.5, "the long column wraps");
+        assert!(wrapped.rect.max.x <= 520.0, "and the table fits: {:?}", wrapped.rect);
+    }
+
+    /// Columns that fit keep their widths; otherwise those narrower than an even share keep
+    /// theirs and the rest share what's left.
+    #[test]
+    fn columns_are_fitted_by_narrowing_only_the_wide_ones() {
+        assert_eq!(fit_columns(&[50.0, 100.0], 200.0), [50.0, 100.0]);
+        assert_eq!(fit_columns(&[50.0, 600.0, 60.0], 410.0), [50.0, 300.0, 60.0]);
+        assert_eq!(fit_columns(&[300.0, 500.0, 40.0], 340.0), [150.0, 150.0, 40.0]);
+        assert_eq!(fit_columns(&[100.0, 100.0], 10.0), [MIN_COLUMN, MIN_COLUMN]);
     }
 
     /// A code block's hook draws it in the app's way, and a link clicked in a list item, a quote

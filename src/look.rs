@@ -70,6 +70,75 @@ impl Texture {
     pub fn index(self) -> u32 {
         self as u32
     }
+
+    /// Whether its pieces are each drawn in one of the theme's `texture_colors` (confetti's are),
+    /// rather than all in `texture_color`.
+    pub fn in_colors(self) -> bool {
+        self == Texture::Confetti
+    }
+}
+
+/// Soft lights behind the page (Task Proxy's glows): from beyond its top right corner, its
+/// bottom left, or both, in the theme's `glow_colors`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Glows {
+    #[default]
+    None,
+    Top,
+    Bottom,
+    Both,
+}
+
+impl Glows {
+    /// Whether the light from the top right (`top`) or the one from the bottom left is on.
+    pub fn has(self, top: bool) -> bool {
+        matches!((self, top), (Glows::Both, _) | (Glows::Top, true) | (Glows::Bottom, false))
+    }
+}
+
+/// How far a page's background is blurred under a glass segment: CSS's `blur(6px)`, as Task
+/// Proxy's glass look has it.
+pub const GLASS_BLUR: f32 = 6.0;
+
+/// The quads that draw the theme's texture over `area` (rounded by `radius`), blurred over `blur`
+/// points: one, or one for each of its colours (`Texture::in_colors`). None without a texture.
+pub(crate) fn texture_quads(area: Rect, radius: f32, blur: f32, theme: &Theme) -> Vec<Quad> {
+    let Some(t) = theme.texture else { return Vec::new() };
+    let quad = |color: Color, piece: [f32; 2]| Quad {
+        rect: [area.min.x, area.min.y, area.max.x, area.max.y],
+        uv: [t.index() as f32, blur, piece[0], piece[1]],
+        color: color.0,
+        radius,
+        kind: kind::TEXTURE,
+        ..Default::default()
+    };
+    match theme.texture_colors {
+        Some(colors) if t.in_colors() => colors.iter().enumerate().filter(|(_, c)| c.0[3] > 0.0).map(|(k, &c)| quad(c, [k as f32, colors.len() as f32])).collect(),
+        _ if theme.texture_color.0[3] > 0.0 => vec![quad(theme.texture_color, [0.0, 0.0])],
+        _ => Vec::new(),
+    }
+}
+
+/// The quads that draw the theme's glows over `area` (rounded by `radius`) of a page `page`, as
+/// Task Proxy's are: `radial-gradient(1000px 560px at 88% -8%, first, transparent 62%)` and
+/// `radial-gradient(900px 520px at -10% 108%, second, transparent 60%)`.
+pub(crate) fn glow_quads(page: Rect, area: Rect, radius: f32, theme: &Theme) -> Vec<Quad> {
+    let lights = [(true, vec2(0.88, -0.08), vec2(1000.0, 560.0) * 0.62, theme.glow_colors[0]), (false, vec2(-0.10, 1.08), vec2(900.0, 520.0) * 0.60, theme.glow_colors[1])];
+    lights
+        .into_iter()
+        .filter(|&(top, _, _, color)| theme.glows.has(top) && color.0[3] > 0.0)
+        .map(|(_, at, radii, color)| {
+            let centre = page.min + vec2(page.width() * at.x, page.height() * at.y);
+            Quad {
+                rect: [area.min.x, area.min.y, area.max.x, area.max.y],
+                uv: [centre.x, centre.y, radii.x, radii.y],
+                color: color.0,
+                radius,
+                kind: kind::GLOW,
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 /// A small picture beside headings, in the theme's mark colours.
@@ -158,8 +227,9 @@ impl SegmentLook {
     ];
 
     /// The most quads a frame in this look takes (reserved behind its content before its size
-    /// is known).
-    pub(crate) const MAX_QUADS: usize = 6;
+    /// is known): a see-through glass one's page under it, blurred, is the most (its colour,
+    /// four colours of texture, two glows, its fill and its edge).
+    pub(crate) const MAX_QUADS: usize = 9;
 
     /// The radius of each corner (top left, top right, bottom right, bottom left), negative to
     /// cut it off, given the theme's own radius.
@@ -180,8 +250,10 @@ impl SegmentLook {
     }
 
     /// The quads that draw a frame `r` filled with `fill` in this look, in drawing order: shadows,
-    /// the fill, then edges.
-    pub(crate) fn quads(self, r: Rect, fill: Color, theme: &Theme) -> Vec<Quad> {
+    /// the fill, then edges. A see-through glass frame shows the page under it blurred, as Task
+    /// Proxy's glass look's `backdrop-filter: blur(6px)` does: the page's colour, texture and (for
+    /// a page painted at `page`, `Ui::paint_background`) its glows.
+    pub(crate) fn quads(self, r: Rect, fill: Color, theme: &Theme, page: Option<Rect>) -> Vec<Quad> {
         let radii = self.radii(theme.radius);
         let ink = theme.strong_text;
         let a = theme.heading_colors[0];
@@ -191,6 +263,13 @@ impl SegmentLook {
         match self {
             SegmentLook::Plain => q.push(solid(r, fill, theme.radius)),
             SegmentLook::Glass => {
+                if fill.0[3] < 1.0 {
+                    q.push(boxed(r, theme.panel_bg, radii, 0.0, false));
+                    q.extend(texture_quads(r, radii[0], GLASS_BLUR, theme));
+                    if let Some(page) = page {
+                        q.extend(glow_quads(page, r, radii[0], theme));
+                    }
+                }
                 q.push(boxed(r, fill, radii, 0.0, false));
                 q.push(boxed(r, ink.alpha(0.12), radii, 1.0, false));
             }
@@ -234,7 +313,12 @@ impl SegmentLook {
                 q.push(boxed(r, fill, radii, 0.0, false));
                 q.push(boxed(r, a.alpha(0.25), radii, 1.0, false));
             }
-            SegmentLook::Pill | SegmentLook::Angled => q.push(boxed(r, fill, radii, 0.0, false)),
+            SegmentLook::Pill => q.push(boxed(r, fill, radii, 0.0, false)),
+            // (Its gradient in place of the groups' colour, at the fill's alpha)
+            SegmentLook::Angled => match theme.group_gradient {
+                Some([from, to]) if fill.0[..3] == theme.group_bg.0[..3] => q.push(gradient(r, from.alpha(fill.0[3]), to.alpha(fill.0[3]), radii, 135.0)),
+                _ => q.push(boxed(r, fill, radii, 0.0, false)),
+            },
             SegmentLook::Ruled => {
                 q.push(boxed(r, fill, radii, 0.0, false));
                 q.push(solid(Rect::from_min_max(r.min, vec2(r.min.x + 4.0, r.max.y)), a, 0.0));
@@ -255,6 +339,10 @@ fn solid(r: Rect, color: Color, radius: f32) -> Quad {
 fn boxed(r: Rect, color: Color, radii: [f32; 4], border: f32, dashed: bool) -> Quad {
     let kind = if dashed { kind::DASHED_BOX } else { kind::BOX };
     Quad { rect: [r.min.x, r.min.y, r.max.x, r.max.y], uv: radii, color: color.0, border, kind, ..Default::default() }
+}
+
+fn gradient(r: Rect, from: Color, to: Color, radii: [f32; 4], degrees: f32) -> Quad {
+    Quad { rect: [r.min.x, r.min.y, r.max.x, r.max.y], uv: radii, color: from.0, radius: degrees, kind: kind::GRADIENT, extra: crate::paint::pack_rgba8(to), ..Default::default() }
 }
 
 fn shadow(r: Rect, color: Color, radius: f32, blur: f32) -> Quad {
@@ -564,14 +652,108 @@ mod tests {
         assert!(shader.contains(&format!("case {}u:", Texture::ALL.len() - 1)));
     }
 
+    /// A theme made from a palette in `look`, with confetti behind it and glows top and bottom: the most a frame
+    /// draws.
+    fn busy(segment: SegmentLook) -> Theme {
+        let p = crate::theme::Palette::from_hex(true, [0x1b1b29, 0x2d1b4e, 0xff6b6b, 0x3b3b55, 0xffd93d, 0x6bcb77, 0x4d96ff]);
+        Theme::from_palette(&p, &crate::theme::Look { texture: Some(Texture::Confetti), glows: Glows::Both, segment, ..Default::default() })
+    }
+
     #[test]
     fn every_look_fits_in_the_quads_reserved_for_it() {
-        let theme = Theme::dark();
         let r = Rect::from_min_size(vec2(0.0, 0.0), vec2(100.0, 50.0));
         for look in SegmentLook::ALL {
-            let quads = look.quads(r, theme.group_bg, &theme);
+            let theme = busy(look);
+            // (See-through, as a page's segment is, with the page under it shown)
+            let quads = look.quads(r, theme.segment_bg(), &theme, Some(r));
             assert!(!quads.is_empty() && quads.len() <= SegmentLook::MAX_QUADS, "{look:?}");
         }
+    }
+
+    /// The quads of kind `k` drawn by a frame of `f` with `theme`, after the page under them.
+    fn drawn(theme: Theme, k: u32, f: fn(&mut crate::Ui)) -> Vec<Quad> {
+        let mut h = Harness::new(move |ui| {
+            ui.paint_background(Rect::from_min_size(vec2(0.0, 0.0), vec2(800.0, 600.0)));
+            f(ui);
+        });
+        h.ctx().theme = theme;
+        h.step();
+        h.output().quads.iter().filter(|q| q.kind == k).copied().collect()
+    }
+
+    #[test]
+    fn glows_light_the_page_from_beyond_the_corners_the_theme_names() {
+        for (glows, top, bottom) in [(Glows::None, false, false), (Glows::Top, true, false), (Glows::Bottom, false, true), (Glows::Both, true, true)] {
+            let lights = drawn(Theme { glows, ..busy(SegmentLook::Plain) }, kind::GLOW, |_| {});
+            // From beyond the top right, and beyond the bottom left
+            let from_top = lights.iter().any(|q| q.uv[0] > 400.0 && q.uv[1] < 0.0);
+            let from_bottom = lights.iter().any(|q| q.uv[0] < 0.0 && q.uv[1] > 600.0);
+            assert_eq!((lights.len(), from_top, from_bottom), (usize::from(top) + usize::from(bottom), top, bottom), "{glows:?}");
+        }
+    }
+
+    #[test]
+    fn confetti_is_drawn_in_each_of_its_colours_and_other_textures_in_one() {
+        let theme = busy(SegmentLook::Plain);
+        let layers = drawn(theme.clone(), kind::TEXTURE, |_| {});
+        let colors: Vec<[f32; 4]> = layers.iter().map(|q| q.color).collect();
+        assert_eq!(colors, theme.texture_colors.unwrap().map(|c| c.0));
+        // Each its own share of the pieces, of four
+        let pieces: Vec<[f32; 2]> = layers.iter().map(|q| [q.uv[2], q.uv[3]]).collect();
+        assert_eq!(pieces, [[0.0, 4.0], [1.0, 4.0], [2.0, 4.0], [3.0, 4.0]]);
+        let dots = drawn(Theme { texture: Some(Texture::Dots), ..theme }, kind::TEXTURE, |_| {});
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].uv[3], 0.0, "all its pieces");
+    }
+
+    #[test]
+    fn a_see_through_glass_segment_shows_the_page_under_it_blurred() {
+        let glass = busy(SegmentLook::Glass);
+        // The page's texture sharp (its four colours), then under the segment blurred
+        let textures = drawn(glass.clone(), kind::TEXTURE, |ui| {
+            ui.segment(8.0, |ui| ui.label("Inside"));
+        });
+        let blurred: Vec<&Quad> = textures.iter().filter(|q| q.uv[1] > 0.0).collect();
+        assert_eq!((textures.len(), blurred.len()), (8, 4));
+        assert!(blurred.iter().all(|q| q.uv[1] == GLASS_BLUR && q.rect[3] < 600.0), "within the segment");
+        // Its glows too, inside it
+        let glows = drawn(glass.clone(), kind::GLOW, |ui| {
+            ui.segment(8.0, |ui| ui.label("Inside"));
+        });
+        assert_eq!(glows.len(), 4);
+        // An opaque glass group hides the page: nothing drawn under it
+        let opaque = drawn(glass, kind::TEXTURE, |ui| {
+            ui.group(|ui| ui.label("Inside"));
+        });
+        assert!(opaque.iter().all(|q| q.uv[1] == 0.0));
+        // Nor another look's segment
+        let card = drawn(busy(SegmentLook::Card), kind::TEXTURE, |ui| {
+            ui.segment(8.0, |ui| ui.label("Inside"));
+        });
+        assert!(card.iter().all(|q| q.uv[1] == 0.0));
+    }
+
+    #[test]
+    fn an_angled_group_is_filled_with_its_gradient_from_top_left_to_bottom_right() {
+        let angled = busy(SegmentLook::Angled);
+        let [from, to] = angled.group_gradient.unwrap();
+        let fills = drawn(angled.clone(), kind::GRADIENT, |ui| {
+            ui.group(|ui| ui.label("Inside"));
+        });
+        assert_eq!(fills.len(), 1);
+        let q = fills[0];
+        assert_eq!((q.color, q.extra, q.radius), (from.0, crate::paint::pack_rgba8(to), 135.0));
+        // Its corners cut off still
+        assert_eq!(q.uv, SegmentLook::Angled.radii(angled.radius));
+        // A segment's see-through, as its fill is
+        let seen = drawn(angled.clone(), kind::GRADIENT, |ui| {
+            ui.segment(8.0, |ui| ui.label("Inside"));
+        });
+        assert_eq!(seen[0].color[3], angled.segment_bg().0[3]);
+        // Other looks are filled flat
+        assert!(drawn(busy(SegmentLook::Pill), kind::GRADIENT, |ui| {
+            ui.group(|ui| ui.label("Inside"));
+        }).is_empty());
     }
 
     #[test]
@@ -619,6 +801,27 @@ mod tests {
         let size = h.ctx().theme.heading_size;
         let capitals = h.ctx().fonts.layout("LIGHTS", FontId::DEFAULT, size, None);
         assert_eq!(h.state().as_ref(), Some(&capitals));
+    }
+
+    #[test]
+    fn headings_and_panel_titles_are_spaced_out_by_the_themes_letter_spacing() {
+        let mut h = Harness::new_state(|ui, shown: &mut Vec<Galley>| {
+            ui.heading("Lights");
+            ui.panel("Settings", |ui| ui.label("inside"));
+            *shown = vec![ui.layout_heading("Lights"), ui.layout_titled("Settings", ui.theme().text_size)];
+        }, Vec::new());
+        h.ctx().theme.heading_caps = true;
+        h.ctx().theme.heading_spacing = 0.06;
+        h.step();
+        // Read as written still
+        h.get(Role::Heading, "Lights");
+        h.get(Role::Region, "Settings");
+        let (big, small) = (h.ctx().theme.heading_size, h.ctx().theme.text_size);
+        let spaced = |fonts: &mut crate::text::Fonts, text: &str, size: f32| {
+            fonts.layout_spans(&[(text, crate::text::SpanStyle { letter_spacing: 0.06 * size, ..crate::text::SpanStyle::new(FontId::DEFAULT, size) })], None)
+        };
+        let want = vec![spaced(&mut h.ctx().fonts, "LIGHTS", big), spaced(&mut h.ctx().fonts, "SETTINGS", small)];
+        assert_eq!(*h.state(), want);
     }
 
     #[test]

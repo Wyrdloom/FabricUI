@@ -230,6 +230,9 @@ pub(crate) struct Memory {
     /// modal dialog's, or None).
     pub focus_order: Vec<(Id, Option<Id>)>,
     pub focusable_now: HashSet<Id>,
+    /// Widgets that respond to a click this frame, Tab stops or not (a tab bar's tabs, a list's
+    /// rows): a screen reader may click them (`AccessNode::clickable`).
+    pub clickable_now: HashSet<Id>,
     /// Widgets in the Tab order this frame that are out of view where no scroll area can bring
     /// them into view: Tab passes over them.
     pub hidden_stops: HashSet<Id>,
@@ -278,6 +281,8 @@ pub(crate) struct Memory {
     pub in_frame: bool,
     /// This frame came with input (a key, text, a press or release, a screen reader's request).
     pub had_input: bool,
+    /// This frame came with a screen reader's request (see `end_frame`).
+    pub had_access: bool,
 }
 
 /// Frames a widget's state is kept for while it isn't drawn (about a minute at 60 frames a
@@ -382,6 +387,9 @@ pub struct Context {
     /// doesn't look again until fonts are added or the system's are turned on or off. Looked for
     /// again then even when one was found, while the theme still has it.
     heading_family_found: Option<(&'static [&'static str], Option<crate::text::FontId>, u64)>,
+    /// The page last painted (`Ui::paint_background`), whose texture and glows a see-through
+    /// glass segment shows blurred.
+    pub(crate) page: Option<Rect>,
     /// Popups are drawn on their own (`FrameOutput::popups`), not in the frame.
     separate_popups: bool,
     /// Where something drawn over the UI covers it from, down (`set_covered_below`).
@@ -455,6 +463,7 @@ impl Context {
             tab_navigation: true,
             tab_wraps: true,
             heading_family_found: None,
+            page: None,
             separate_popups: false,
             covered_below: None,
             host_window: None,
@@ -675,6 +684,7 @@ impl Context {
         self.fonts.begin_frame_at(self.input.time);
         let (p, q) = (self.input.primary, self.input.secondary);
         self.memory.had_input = !self.input.events.is_empty() || p.pressed || p.released || q.pressed || q.released;
+        self.memory.had_access = self.input.events.iter().any(|e| matches!(e, InputEvent::Access(_)));
         self.output = FrameOutput::default();
         self.memory.focus_claimed = false;
         self.memory.hovered_this_frame = None;
@@ -693,6 +703,7 @@ impl Context {
             self.memory.pointer_popup = at.map(|_| id);
         }
         self.memory.focus_order.clear();
+        self.memory.clickable_now.clear();
         self.memory.hidden_stops.clear();
         let mut targets = std::mem::take(&mut self.memory.focus_targets);
         targets.extend(self.memory.focusable_now.drain());
@@ -852,6 +863,13 @@ impl Context {
         // button in it), which only the next frame sees. Drawn again at once, so the next key
         // isn't taken for one behind it.
         if self.memory.modal_scope.is_some() && self.memory.had_input {
+            self.output.needs_repaint = true;
+        }
+        // A screen reader's request: what it did may change what the app draws after the widget it was for (a row
+        // chosen, drawn so the next frame), and no other input follows it, as the pointer's release or a key's does.
+        // Drawn again at once, so the screen reader is told what came of it (2026-12-10: a tree's row chosen by a
+        // screen reader stayed unchosen to it until something else drew)
+        if self.memory.had_access {
             self.output.needs_repaint = true;
         }
         // A dropdown or menu whose widget wasn't drawn this frame closes (it would otherwise
@@ -1177,6 +1195,29 @@ mod tests {
 
     /// The focus generation moves on whenever focus is seen to move, and only then, so a widget
     /// that saw one number with focus, and another with focus again, knows it left meanwhile.
+    /// A screen reader's click is drawn again for: what it chose shows the frame after (a tree's row), and no other
+    /// input follows it to draw that frame (2026-12-10: the row stayed unchosen to the screen reader).
+    #[test]
+    fn a_screen_readers_request_is_drawn_again_for_what_came_of_it() {
+        use crate::access::{AccessAction, AccessRequest, Role};
+        let mut h = crate::Harness::new_state(|ui, sel: &mut usize| {
+            for (i, name) in ["root", "trunk"].iter().enumerate() {
+                if ui.tree_node(i, name, *sel == i, false, false, |_| {}).clicked() {
+                    *sel = i;
+                }
+            }
+        }, 0);
+        h.step();
+        let target = h.get(Role::TreeItem, "trunk").id;
+        let out = h.run(UiInput { events: vec![InputEvent::Access(AccessRequest { target, action: AccessAction::Click })], ..Default::default() });
+        assert!(out.needs_repaint, "drawn again");
+        assert_eq!(*h.state(), 1);
+        h.step();
+        assert_eq!(h.get(Role::TreeItem, "trunk").selected, Some(true));
+        // A frame with no request asks for none
+        assert!(!h.step().needs_repaint);
+    }
+
     #[test]
     fn the_focus_generation_moves_on_when_focus_moves() {
         let mut ctx = Context::new();

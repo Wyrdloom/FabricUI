@@ -20,6 +20,7 @@ struct QuadIn {
     @location(2) color: vec4<f32>,
     @location(3) radius_border: vec2<f32>,
     @location(4) kind: u32,
+    @location(5) extra: u32,
 };
 
 struct VOut {
@@ -33,6 +34,7 @@ struct VOut {
     @location(6) t: vec2<f32>,                           // 0..1 across the quad
     @location(7) @interpolate(flat) uv0: f32,
     @location(8) @interpolate(flat) uv4: vec4<f32>,      // the quad's uv as given
+    @location(9) @interpolate(flat) extra: u32,          // a gradient's end colour, as four bytes
 };
 
 @vertex
@@ -65,6 +67,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: QuadIn) -> VOut {
     o.t = c;
     o.uv0 = q.uv.x;
     o.uv4 = q.uv;
+    o.extra = q.extra;
     return o;
 }
 
@@ -156,8 +159,10 @@ fn hex_edge(gv: vec2<f32>) -> f32 {
 }
 
 /// How much of pattern `n` (a `Texture`, in theme.rs's order) covers point `p` (in points,
-/// across the window), times its strength: more than 1 is fine, it's clamped after.
-fn pattern(n: u32, p: vec2<f32>) -> f32 {
+/// across the window), times its strength: more than 1 is fine, it's clamped after. With
+/// `piece.y` > 0, only the pieces of a pattern in several colours (confetti) in colour
+/// `piece.x` of `piece.y`.
+fn pattern(n: u32, p: vec2<f32>, piece: vec2<f32>) -> f32 {
     switch n {
         case 0u: { // noise
             return hash(floor(p / 1.5)) * 1.6;
@@ -274,6 +279,10 @@ fn pattern(n: u32, p: vec2<f32>) -> f32 {
             if h > 0.45 {
                 return 0.0;
             }
+            // Each piece in one of the colours
+            if piece.y > 0.0 && floor(hash(cell + 5.5) * piece.y) != piece.x {
+                return 0.0;
+            }
             var q = tile(p, vec2<f32>(40.0)) - 20.0;
             if h < 0.15 {
                 return fill_cov(length(q) - 2.5) * 5.0;
@@ -331,6 +340,35 @@ fn pattern(n: u32, p: vec2<f32>) -> f32 {
             return 0.0;
         }
     }
+}
+
+/// `pattern` blurred as CSS's `blur(sigma)` blurs it: its coverage averaged round `p`, weighted
+/// as a Gaussian of standard deviation `sigma` points, from samples spread evenly over a disc
+/// out to two and a half of them.
+fn blurred_pattern(n: u32, p: vec2<f32>, sigma: f32, piece: vec2<f32>) -> f32 {
+    if sigma <= 0.0 {
+        return clamp(pattern(n, p, piece), 0.0, 1.0);
+    }
+    let reach = sigma * 2.5;
+    var sum = 0.0;
+    var weights = 0.0;
+    for (var i = 0; i < 24; i++) {
+        let r = sqrt((f32(i) + 0.5) / 24.0) * reach;
+        let a = f32(i) * 2.3999632;
+        let w = exp(-(r * r) / (2.0 * sigma * sigma));
+        sum += clamp(pattern(n, p + vec2<f32>(cos(a), sin(a)) * r, piece), 0.0, 1.0) * w;
+        weights += w;
+    }
+    return sum / weights;
+}
+
+/// How far across a gradient at `degrees` (as CSS turns them) point `local` (from the centre of a
+/// box `half_size` each way) is: 0 where it starts, 1 where it ends.
+fn gradient_at(local: vec2<f32>, half_size: vec2<f32>, degrees: f32) -> f32 {
+    let a = radians(degrees);
+    let dir = vec2<f32>(sin(a), -cos(a));
+    let span = abs(2.0 * half_size.x * sin(a)) + abs(2.0 * half_size.y * cos(a));
+    return clamp(dot(local, dir) / max(span, 1e-4) + 0.5, 0.0, 1.0);
 }
 
 @fragment
@@ -402,8 +440,21 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             let d = rounded_box(in.local, in.half_size - blur, in.radius_border.x);
             c.a *= clamp(0.5 - d / (2.0 * blur), 0.0, 1.0);
         }
-        case 12u: { // a pattern across the window
-            c.a *= clamp(pattern(u32(round(in.uv0)), in.pos.xy / u.ppp), 0.0, 1.0) * box_alpha(in);
+        case 12u: { // a pattern across the window, blurred over uv.y, of the pieces in colour uv.z of uv.w
+            c.a *= blurred_pattern(u32(round(in.uv0)), in.pos.xy / u.ppp, in.uv4.y, in.uv4.zw) * box_alpha(in);
+        }
+        case 13u: { // a box with a radius for each corner, filled with a gradient to `extra`'s colour,
+                     // blended premultiplied, as CSS blends gradients
+            let e = unpack4x8unorm(in.extra);
+            let t = gradient_at(in.local, in.half_size, in.radius_border.x);
+            let a = mix(c.a, e.a, t);
+            let rgb = mix(c.rgb * c.a, e.rgb * e.a, t) / max(a, 1e-5);
+            let d = corner_box(in.local, in.half_size, in.uv4) * u.ppp;
+            c = vec4<f32>(rgb, a * clamp(0.5 - d, 0.0, 1.0));
+        }
+        case 14u: { // a soft light: the colour at uv.xy, fading to nothing at the ellipse of radii uv.zw
+            let d = length((in.pos.xy / u.ppp - in.uv4.xy) / max(in.uv4.zw, vec2<f32>(1e-4)));
+            c.a *= clamp(1.0 - d, 0.0, 1.0) * box_alpha(in);
         }
         default: { // rounded rectangle
             c.a *= box_alpha(in);

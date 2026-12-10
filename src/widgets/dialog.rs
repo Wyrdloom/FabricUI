@@ -370,6 +370,7 @@ impl<'a> Dialog<'a> {
             }
             // (What's drawn from here on is its box, which grows as it opens; the backdrop only fades)
             let boxed = ui.ctx.painter.target_len(LayerId::Popup);
+            let accessed = ui.ctx.access.len();
             let bg = ui.ctx.painter.placeholder(LayerId::Popup, Rect::EVERYTHING);
             let role = if self.alert { Role::AlertDialog } else { Role::Dialog };
             let node = ui.access_node(id, Rect::from_min_size(pos, vec2(w, st.size.y)), role, self.title);
@@ -416,6 +417,17 @@ impl<'a> Dialog<'a> {
             let frame = Rect::from_min_max(pos, vec2(pos.x + w, bottom + pad));
             ui.ctx.painter.fill_placeholder(LayerId::Popup, bg, frame, theme.popup_bg, theme.radius);
             ui.ctx.painter.rect_stroke(LayerId::Popup, Rect::EVERYTHING, frame, theme.separator, theme.radius, 1.0);
+            // Placed by the height it had last frame, unknown as it opens: moved to where the
+            // height it has now centres it, before it's seen, so it's centred from its first
+            // frame (its widgets are found where they are from the next, drawn at once)
+            let centred = placed((screen.center() - vec2(w, frame.height()) * 0.5).max(screen.min + vec2(16.0, 16.0)), ui.ctx.pixels_per_point(), Some(pos));
+            let shift = centred - pos;
+            if shift != Vec2::ZERO {
+                ui.ctx.painter.transform_target_since(LayerId::Popup, boxed, frame.center(), 1.0, 1.0, shift);
+                // (And its widgets are where a screen reader and a test find them, there too)
+                ui.ctx.access.shift_since(accessed, shift);
+            }
+            let frame = Rect::from_min_size(frame.min + shift, frame.size());
             ui.set_access_rect(id, frame);
             // It grows from the window's middle as it opens, and shrinks back there as it closes
             ui.area_motion_from(super::Motion::grow(frame.center()), boxed);
@@ -436,7 +448,7 @@ impl<'a> Dialog<'a> {
         ui.ctx.output.needs_repaint |= again || scrolls_changed(content, max_h, scrolls);
         ui.ctx.output.settling |= again;
         st.size = frame.size();
-        st.placed = Some(pos);
+        st.placed = Some(frame.min);
         closed |= std::mem::take(&mut st.close);
         // Escape, when it holds focus, or nothing has focus and it's on top (rule 5). (After its
         // content, so a menu open in it takes Escape first; in its own scope, as a modal dialog
@@ -694,6 +706,21 @@ mod tests {
         assert!(h.step().settling, "placed again by its new size");
         h.click(Role::Button, "Last");
         assert_eq!(h.state().pressed, 1);
+    }
+
+    /// A dialog is centred over the window from the first frame it's drawn, though it's placed
+    /// before its height is known.
+    #[test]
+    fn a_dialog_is_centred_from_its_first_frame() {
+        let mut h = Harness::new_state(app, App::default());
+        h.step();
+        h.state_mut().open = true;
+        h.step();
+        let window = h.ctx().window_rect().expect("the window");
+        let d = h.get(Role::Dialog, "Rename file").rect;
+        assert!(d.height() > 20.0, "drawn with its content");
+        assert!((d.center().y - window.center().y).abs() < 1.0, "{d:?} in {window:?}");
+        assert!((d.center().x - window.center().x).abs() < 1.0, "{d:?} in {window:?}");
     }
 
     #[test]

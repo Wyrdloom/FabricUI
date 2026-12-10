@@ -68,11 +68,13 @@ fn ideographs_wrap_between_any_two() {
 fn a_character_the_font_lacks_comes_from_another_loaded_font() {
     let mut f = own_fonts();
     let before = f.layout("a漢", FontId::DEFAULT, 16.0, None);
+    // (However many the features load with Noto Sans: the bundled monospaced faces with `mono`)
+    let faces = f.face_count();
     f.add_font(CJK).unwrap();
     let after = f.layout("a漢", FontId::DEFAULT, 16.0, None);
     // Before, Noto Sans's box for what it lacks; after, the ideograph, much wider
     assert!(after.glyphs[1].rect.width() > before.glyphs.get(1).map_or(0.0, |g| g.rect.width()));
-    assert_eq!(f.face_count(), 2);
+    assert_eq!(f.face_count(), faces + 1, "the added font's face");
 }
 
 #[cfg(feature = "arabic")]
@@ -1891,4 +1893,78 @@ fn text_in_a_room_its_own_width_less_rounding_error_stays_on_one_line() {
     }
     let g = f.layout(text, FontId::DEFAULT, 14.0, Some(whole.size.x - 1.0));
     assert_eq!(g.rows.len(), 2, "a point short wraps");
+}
+
+// --- Letter spacing ------------------------------------------------------------------------
+
+#[test]
+fn letter_spacing_puts_room_after_every_character_drawn() {
+    let mut f = own_fonts();
+    let plain = f.layout_spans(&[("LIGHTS", style(20.0))], None);
+    let spaced = f.layout_spans(&[("LIGHTS", SpanStyle { letter_spacing: 2.0, ..style(20.0) })], None);
+    // Each caret one spacing further on than the one before it was
+    let (a, b) = (&plain.rows[0].x, &spaced.rows[0].x);
+    for i in 0..a.len() {
+        assert!((b[i] - a[i] - 2.0 * i as f32).abs() < 1e-3, "caret {i}: {} and {}", a[i], b[i]);
+    }
+    assert!((spaced.size.x - plain.size.x - 12.0).abs() < 1e-3);
+    // The same text spaced and not are kept apart
+    let again = f.layout_spans(&[("LIGHTS", style(20.0))], None);
+    assert_eq!(again, plain);
+    // Only the span spaced: "ab" then "cd" spaced, which wraps by its own width
+    let mixed = f.layout_spans(&[("ab", style(20.0)), ("cd", SpanStyle { letter_spacing: 3.0, ..style(20.0) })], None);
+    let unspaced = f.layout_spans(&[("ab", style(20.0)), ("cd", style(20.0))], None);
+    let (m, u) = (&mixed.rows[0].x, &unspaced.rows[0].x);
+    assert_eq!(&m[..3], &u[..3]);
+    assert!((m[4] - u[4] - 6.0).abs() < 1e-3);
+}
+
+#[test]
+fn a_character_drawn_as_nothing_takes_no_letter_spacing() {
+    let mut f = own_fonts();
+    let spaced = |f: &mut Fonts, t: &str| f.layout_spans(&[(t, SpanStyle { letter_spacing: 4.0, ..style(14.0) })], None).size.x;
+    // A mark of direction and a zero-width space are drawn as nothing: no room for them
+    assert!((spaced(&mut f, "a\u{200e}b") - spaced(&mut f, "ab")).abs() < 1e-3);
+    assert!((spaced(&mut f, "a\u{200b}b") - spaced(&mut f, "ab")).abs() < 1e-3);
+}
+
+// --- The bundled monospaced font -----------------------------------------------------------
+
+#[cfg(feature = "mono")]
+#[test]
+fn the_bundled_monospaced_font_is_loaded_with_its_own_bold() {
+    let mut f = Fonts::new();
+    f.set_system_fonts(false);
+    assert_eq!(f.families[FontId::MONO.0].name, "Noto Sans Mono");
+    // Every character as wide as every other
+    let w = f.measure("M", FontId::MONO, 14.0).x;
+    for text in ["iiii", "WWWW", "....", "────", "ÆØÅé"] {
+        assert!((f.measure(text, FontId::MONO, 14.0).x - w * 4.0).abs() < 1e-3, "{text}");
+    }
+    // Bold from its own face, not thickened; italic slanted from the upright one (the font has none)
+    let bold = f.face_of_style(FontId::MONO, 700, false);
+    assert_eq!((f.faces[bold].weight, f.synthetic(bold, 700, false)), (700, 0));
+    let italic = f.face_of_style(FontId::MONO, 400, true);
+    assert_eq!(f.synthetic(italic, 400, true), SYNTH_ITALIC);
+    // Default text is still Noto Sans
+    assert_eq!(f.families[FontId::DEFAULT.0].name, "Noto Sans");
+}
+
+/// The subset has every character fonts/README.md says it keeps, in both faces.
+#[cfg(feature = "mono")]
+#[test]
+fn the_bundled_monospaced_subset_has_what_its_readme_lists() {
+    let ranges = [(0x20, 0x7e), (0xa0, 0x17f), (0x2010, 0x2027), (0x2030, 0x203a), (0x20ac, 0x20ac), (0x2122, 0x2122), (0x2190, 0x2195), (0x2500, 0x25ff), (0xfffd, 0xfffd)];
+    for bytes in MONO_FONTS {
+        let font = fabric_font::Font::from_bytes(bytes, 0).unwrap();
+        for (a, b) in ranges {
+            for c in (a..=b).filter_map(char::from_u32) {
+                // (The soft hyphen is drawn as nothing)
+                if c == '\u{ad}' {
+                    continue;
+                }
+                assert_ne!(font.glyph_index(c), 0, "U+{:04X} in {}", c as u32, font.info().family);
+            }
+        }
+    }
 }

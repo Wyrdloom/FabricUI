@@ -432,7 +432,7 @@ impl Ui<'_> {
 }
 
 fn bold(size: f32) -> SpanStyle {
-    SpanStyle { font: FontId::DEFAULT, size, weight: 700, italic: false, underline: false, strikethrough: false, background: false }
+    SpanStyle { weight: 700, ..SpanStyle::new(FontId::DEFAULT, size) }
 }
 
 /// A check mark in `r`, as Web UI's (`M6.5 12.5l3.5 3.5 7.5-8` in a 24 box), in strokes `color`.

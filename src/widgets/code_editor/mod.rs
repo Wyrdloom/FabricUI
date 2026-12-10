@@ -31,6 +31,16 @@
 //!   filtered as the word is typed, put in with Enter or Tab), hover (asked for when the pointer
 //!   rests on the text) and signature help, each shown in a popup by the caret when the app
 //!   gives it (`show_completions`, `show_hover`, `show_signature`).
+//! - **Errors and warnings** (`set_diagnostics`) are marked beside the scrollbar, at their
+//!   lines' height in the whole text: a mark for each pixel row holding any (the most serious
+//!   there), so thousands cost what a few do. A click on a mark goes to its line; for a screen
+//!   reader the marks are a button named by how many there are, which goes to the next after the
+//!   caret.
+//! - **Line tones** (`set_line_tones`): lines tinted (code coverage's covered and partly covered
+//!   lines, say), in the theme's translucent colours for success, warning, danger and info, faint
+//!   enough that the numbers and code read on them. Where is the app's choice (`set_tone_area`):
+//!   the line-number column only (`ToneArea::Gutter`, the default), or the whole line.
+//!   They move with the lines as the text is edited; a line whose own text changes loses its.
 //! - **The mouse**: a click places the caret, Ctrl+click or Alt+click adds one, Shift+click
 //!   extends, a drag selects, Alt+Shift+drag selects a column, a double click a word, a triple
 //!   click a line; a click in the gutter folds or opens the block there, and one after a folded
@@ -115,6 +125,8 @@ pub(crate) enum Count {
     WrapBytes,
     /// Diagnostics' squiggles drawn, a row's part each.
     Squiggles,
+    /// Marks of errors and warnings drawn beside the scrollbar.
+    ScrollMarks,
 }
 
 #[cfg(test)]
@@ -149,6 +161,7 @@ fn count_name(which: Count) -> &'static str {
         Count::WrapSteps => "wrap steps",
         Count::WrapBytes => "wrap bytes",
         Count::Squiggles => "squiggles",
+        Count::ScrollMarks => "scroll marks",
     }
 }
 
@@ -203,6 +216,27 @@ pub const CODE_CLASSES: [&str; 13] = ["comment", "string", "keyword", "number", 
 /// The id of the highlighting class named `name` (see `CODE_CLASSES`), 0 for any other.
 pub fn code_class(name: &str) -> u16 {
     CODE_CLASSES.iter().position(|c| *c == name).map(|i| i as u16 + 1).unwrap_or(0)
+}
+
+/// Where lines' tones are drawn (`CodeEditor::set_tone_area`): behind the line numbers only, or
+/// across the whole line, its code too. Each app chooses; behind the numbers unless it says.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToneArea {
+    /// The line-number column only (code coverage's, say: the code keeps its own background).
+    #[default]
+    Gutter,
+    /// The line's number and its code, across the editor (a diff's added and removed lines, say).
+    Line,
+}
+
+/// A tint behind a line's number in the gutter (`CodeEditor::set_line_tones`), such as code
+/// coverage's, coloured by the theme (`CodeTheme::line_tone_color`) so the number still reads on it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LineTone {
+    Success,
+    Warning,
+    Danger,
+    Info,
 }
 
 /// How serious a diagnostic is, which colours its squiggle.
@@ -264,6 +298,12 @@ pub struct CodeTheme {
     pub selection: Color,
     /// Behind text a search found (`CodeEditor::set_marks`), under the selection.
     pub found: Color,
+    /// Behind the numbers of lines given a tone (`CodeEditor::set_line_tones`), across the
+    /// gutter: translucent, so the numbers read on them.
+    pub line_success: Color,
+    pub line_warning: Color,
+    pub line_danger: Color,
+    pub line_info: Color,
     pub caret: Color,
     /// Fold markers in the gutter, and the box after a folded line.
     pub fold_marker: Color,
@@ -284,11 +324,16 @@ impl CodeTheme {
             bg: Color::rgb(0.075, 0.075, 0.09),
             text,
             gutter_bg: Color::rgb(0.09, 0.09, 0.11),
-            line_number: Color::rgb(0.52, 0.52, 0.58),
+            // (Light enough that the numbers read on lines' tones)
+            line_number: Color::rgb(0.68, 0.68, 0.72),
             line_number_active: Color::rgb(0.86, 0.86, 0.89),
             current_line: Color::rgba(1.0, 1.0, 1.0, 0.04),
             selection: Color::rgba(0.30, 0.52, 0.90, 0.40),
             found: crate::theme::FOUND_DARK,
+            line_success: Color::rgba(0.30, 0.75, 0.40, 0.27),
+            line_warning: Color::rgba(0.95, 0.60, 0.15, 0.26),
+            line_danger: Color::rgba(0.95, 0.30, 0.30, 0.36),
+            line_info: Color::rgba(0.40, 0.62, 0.98, 0.27),
             caret: Color::rgb(0.95, 0.95, 1.0),
             fold_marker: Color::rgb(0.62, 0.62, 0.68),
             error: Color::rgb(0.95, 0.36, 0.36),
@@ -321,11 +366,16 @@ impl CodeTheme {
             bg: Color::rgb(0.985, 0.985, 0.99),
             text,
             gutter_bg: Color::rgb(0.95, 0.95, 0.965),
-            line_number: Color::rgb(0.40, 0.40, 0.46),
+            // (Dark enough that the numbers read on lines' tones)
+            line_number: Color::rgb(0.28, 0.28, 0.32),
             line_number_active: text,
             current_line: Color::rgba(0.0, 0.0, 0.0, 0.04),
             selection: Color::rgba(0.30, 0.52, 0.90, 0.30),
             found: crate::theme::FOUND_LIGHT,
+            line_success: Color::rgba(0.20, 0.65, 0.30, 0.35),
+            line_warning: Color::rgba(0.95, 0.55, 0.05, 0.35),
+            line_danger: Color::rgba(0.90, 0.20, 0.20, 0.35),
+            line_info: Color::rgba(0.15, 0.45, 0.90, 0.35),
             caret: Color::rgb(0.10, 0.10, 0.12),
             fold_marker: Color::rgb(0.42, 0.42, 0.48),
             error: Color::rgb(0.78, 0.12, 0.12),
@@ -354,6 +404,16 @@ impl CodeTheme {
     /// The colour of class `class` (see `palette`).
     pub fn class_color(&self, class: u16) -> Color {
         if class == 0 { self.text } else { self.palette.get(class as usize).copied().unwrap_or(self.text) }
+    }
+
+    /// The tint behind a line given `tone`.
+    pub fn line_tone_color(&self, tone: LineTone) -> Color {
+        match tone {
+            LineTone::Success => self.line_success,
+            LineTone::Warning => self.line_warning,
+            LineTone::Danger => self.line_danger,
+            LineTone::Info => self.line_info,
+        }
     }
 
     /// A diagnostic's colour.
@@ -496,6 +556,10 @@ pub struct CodeEditor {
     /// What a search found (`set_marks`), drawn on the theme's found tint: in order, none
     /// overlapping, each inside the text.
     marks: Vec<(Pos, Pos)>,
+    /// Tints behind whole lines (`set_line_tones`), by line, moved with edits.
+    line_tones: BTreeMap<usize, LineTone>,
+    /// Where they're drawn (`set_tone_area`).
+    tone_area: ToneArea,
     /// The indent Tab puts in (found from the text: a tab, or spaces).
     indent: String,
     /// Text copied from here last, and whether it was whole lines (copied with no selection).
@@ -606,6 +670,8 @@ impl CodeEditor {
             diagnostics: Vec::new(),
             diagnostic_span: 0,
             marks: Vec::new(),
+            line_tones: BTreeMap::new(),
+            tone_area: ToneArea::Gutter,
             indent: "    ".into(),
             copied: None,
             events: Vec::new(),
@@ -626,7 +692,7 @@ impl CodeEditor {
     }
 
     /// Shows `text` afresh: one caret at the start, no history, no folds, highlighting,
-    /// diagnostics or events waiting, scrolled to the top, as saved.
+    /// diagnostics, line tones or events waiting, scrolled to the top, as saved.
     pub fn set_text(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         self.lines = text.split('\n').map(String::from).collect();
@@ -651,6 +717,7 @@ impl CodeEditor {
         self.diagnostics.clear();
         self.diagnostic_span = 0;
         self.marks.clear();
+        self.line_tones.clear();
         // Events about the text before belong to it, not to this
         self.events.clear();
         self.view = ViewState { page_rows: self.view.page_rows.max(1), ..Default::default() };
@@ -851,6 +918,43 @@ impl CodeEditor {
     pub fn clear_marks(&mut self) {
         self.marks.clear();
         self.view.reveal_at = None;
+    }
+
+    // --- Line tones --------------------------------------------------------------------
+
+    /// Tints lines' numbers across the gutter (each `(line, tone)`, from 0; lines past the
+    /// text's end left out), such as code coverage's, in the theme's colour for the tone. Edits move them with their lines: a line
+    /// inserted or removed above moves those below, and a line whose own text an edit changes
+    /// loses its tone (what it said was of the text before). They stay until the app sets
+    /// others, clears them, or sets the text.
+    pub fn set_line_tones(&mut self, tones: impl IntoIterator<Item = (usize, LineTone)>) {
+        let count = self.lines.len();
+        self.line_tones = tones.into_iter().filter(|(line, _)| *line < count).collect();
+    }
+
+    /// The lines' tones, by line, moved with the edits made since they were set.
+    pub fn line_tones(&self) -> &BTreeMap<usize, LineTone> {
+        &self.line_tones
+    }
+
+    /// Line `line`'s tone, if it has one.
+    pub fn line_tone(&self, line: usize) -> Option<LineTone> {
+        self.line_tones.get(&line).copied()
+    }
+
+    /// Takes the lines' tones away.
+    pub fn clear_line_tones(&mut self) {
+        self.line_tones.clear();
+    }
+
+    /// Where lines' tones are drawn: behind their numbers only (the default), or across their code too.
+    pub fn set_tone_area(&mut self, area: ToneArea) {
+        self.tone_area = area;
+    }
+
+    /// Where lines' tones are drawn.
+    pub fn tone_area(&self) -> ToneArea {
+        self.tone_area
     }
 
     // --- Diagnostics -------------------------------------------------------------------

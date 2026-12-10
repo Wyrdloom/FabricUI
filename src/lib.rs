@@ -31,6 +31,8 @@
 //!   single colour.
 
 pub mod access;
+#[cfg(feature = "accesskit")]
+pub mod access_bridge;
 mod context;
 mod geom;
 pub mod harness;

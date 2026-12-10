@@ -23,12 +23,15 @@ pub struct Column<'a> {
     pub min_width: f32,
     /// Clicking its header sorts by it.
     pub sortable: bool,
+    /// Its header is dragged (or moved with Ctrl+Shift+Left and Right) to put it in another
+    /// place. A column that isn't stays where it is: others moving can't shift it.
+    pub movable: bool,
 }
 
 impl<'a> Column<'a> {
     /// A sortable column `width` points wide, no narrower than 30.
     pub fn new(id: &'a str, title: &'a str, width: f32) -> Column<'a> {
-        Column { id, title, width, min_width: 30.0, sortable: true }
+        Column { id, title, width, min_width: 30.0, sortable: true, movable: true }
     }
 
     /// The least it can be dragged to.
@@ -42,6 +45,72 @@ impl<'a> Column<'a> {
         self.sortable = false;
         self
     }
+
+    /// It stays in its place: its header isn't dragged, and others moving can't shift it.
+    pub fn fixed(mut self) -> Self {
+        self.movable = false;
+        self
+    }
+}
+
+/// The order the user put a table's columns in, by their ids, kept by the table (see
+/// `Context::saved_column_orders`). Empty: the app's order.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct ColumnOrder {
+    pub ids: Vec<String>,
+}
+
+impl ColumnOrder {
+    /// In the app's order, as it starts.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
+impl crate::context::Context {
+    /// Every table's column order as the user left it (by the table's id, the columns' ids in
+    /// order), for an app to keep between runs (see `restore_column_orders`), as `saved_sizes`
+    /// keeps their widths.
+    pub fn saved_column_orders(&self) -> Vec<(u64, Vec<String>)> {
+        let mut out: Vec<(u64, Vec<String>)> = self.memory.data.iter().filter_map(|(id, d)| d.downcast_ref::<ColumnOrder>().filter(|o| !o.at_rest()).map(|o| (id.0, o.ids.clone()))).collect();
+        out.sort_unstable_by_key(|o| o.0);
+        out
+    }
+
+    /// Puts tables' columns in the orders `saved_column_orders` gave (ids are the same from run
+    /// to run: made from the tables' id sources). Columns named that a table no longer has are
+    /// passed over, and those it has that aren't named come after the rest.
+    pub fn restore_column_orders(&mut self, orders: &[(u64, Vec<String>)]) {
+        for (id, ids) in orders {
+            self.state::<ColumnOrder>(Id(*id)).ids = ids.clone();
+        }
+    }
+}
+
+/// The columns' places as shown, as indexes into `columns`: in the order `order` names them,
+/// those it doesn't name after, in theirs. A column that isn't movable keeps its own place.
+fn shown_order(columns: &[Column], order: &[String]) -> Vec<usize> {
+    if order.is_empty() {
+        return (0..columns.len()).collect();
+    }
+    let at: std::collections::HashMap<&str, usize> = order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let mut movable: Vec<usize> = (0..columns.len()).filter(|&k| columns[k].movable).collect();
+    // (Named first in the order named, the rest after them in theirs: a stable sort)
+    movable.sort_by_key(|&k| at.get(columns[k].id).copied().unwrap_or(usize::MAX));
+    let mut rest = movable.into_iter();
+    (0..columns.len()).map(|k| if columns[k].movable { rest.next().unwrap_or(k) } else { k }).collect()
+}
+
+/// `shown` (places as indexes into the columns) with the column at place `from` put before
+/// the one at place `to` (`to` past the last: at the end), or None when nothing moves or a
+/// column that isn't movable would.
+fn moved_order(columns: &[Column], shown: &[usize], from: usize, to: usize) -> Option<Vec<usize>> {
+    let mut out = shown.to_vec();
+    let k = out.remove(from);
+    let to = if to > from { to - 1 } else { to };
+    out.insert(to.min(out.len()), k);
+    let fixed_moved = out.iter().zip(shown).any(|(a, b)| a != b && (!columns[*a].movable || !columns[*b].movable));
+    (out != shown && columns[k].movable && !fixed_moved).then_some(out)
 }
 
 /// The column a table is sorted by, and which way. The app keeps it and sorts its rows by it.
@@ -59,6 +128,7 @@ pub type RowDetail<'d> = (usize, &'d mut dyn FnMut(&mut Ui));
 #[derive(Copy, Clone, Debug)]
 pub struct TableCell {
     pub row: usize,
+    /// Its column's index in the columns given to the table, wherever the user moved it.
     pub column: usize,
     /// Its row is chosen.
     pub selected: bool,
@@ -75,6 +145,8 @@ pub struct TableResponse {
     pub sort_changed: bool,
     /// A column was resized.
     pub resized: bool,
+    /// The columns were put in another order (see `Context::saved_column_orders`).
+    pub reordered: bool,
 }
 
 /// How wide the handle at a header's right edge is.
@@ -247,6 +319,14 @@ impl Ui<'_> {
         let mut out = TableResponse::default();
         self.access_node(id, Rect::from_min_size(start, vec2(w, 0.0)), Role::Table, options.label);
 
+        // The columns in the order the user put them in (`given[k]`: the app's index of the
+        // column shown at place `k`, which its cells are drawn with)
+        let order_id = id.with("order");
+        let mut given = shown_order(columns, &self.ctx.state::<ColumnOrder>(order_id).ids);
+        let mut shown: Vec<Column> = given.iter().map(|&k| columns[k]).collect();
+        let self_columns = columns;
+        let columns = &shown[..];
+
         // Column widths, kept by id
         // (Made sane as they come in: from the app, or kept from a run before)
         let mut widths: Vec<f32> = columns.iter().map(|c| {
@@ -341,14 +421,19 @@ impl Ui<'_> {
         let header_reachable = !self.hidden(header) || self.revealable(header);
         let beside_focus = |k: usize| focus_col.is_some_and(|f| k + 1 >= f && k <= f + 1);
         let mut key_resized = false;
+        // A header being dragged (its place, and where the pointer is), let go of this frame,
+        // and one moved with the keys (from, to before)
+        let mut dragging: Option<(usize, f32)> = None;
+        let mut dropped = false;
+        let mut keyed_move: Option<(usize, usize)> = None;
         self.clip = header_clip;
         for (k, c) in columns.iter().enumerate() {
             let cid = id.with(("column", c.id));
             let cell_rect = Rect::from_min_size(vec2(x, header.min.y), vec2(widths[k], hh));
             let eid = cid.with("edge");
-            // A header out of sight is passed over, unless its edge is held, or it's the focused
+            // A header out of sight is passed over, unless it or its edge is held, or it's the focused
             // column or one beside it
-            let held = self.ctx.memory.active == Some(eid) || beside_focus(k);
+            let held = self.ctx.memory.active == Some(eid) || self.ctx.memory.active == Some(cid) || beside_focus(k);
             let out_of_sight = cell_rect.max.x + EDGE * 0.5 <= seen_left || cell_rect.min.x >= seen_right;
             if !held && out_of_sight {
                 x += widths[k];
@@ -399,7 +484,31 @@ impl Ui<'_> {
                 self.set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
             let cell_rect = Rect::from_min_size(vec2(x, header.min.y), vec2(widths[k], hh));
-            let hr = self.interact(Rect::from_min_max(cell_rect.min, vec2(cell_rect.max.x - EDGE * 0.5, cell_rect.max.y)), cid, if c.sortable { Sense::CLICK } else { Sense::HOVER });
+            let sense = match (c.sortable, c.movable) {
+                (true, true) => Sense::DRAG_TAB,
+                (true, false) => Sense::CLICK,
+                (false, true) => Sense::DRAG,
+                (false, false) => Sense::HOVER,
+            };
+            let mut hr = self.interact(Rect::from_min_max(cell_rect.min, vec2(cell_rect.max.x - EDGE * 0.5, cell_rect.max.y)), cid, sense);
+            // Dragged to another place (a drag isn't a click: it doesn't sort)
+            if c.movable && self.press_dragged(&mut hr) {
+                self.set_cursor_icon(CursorIcon::Grabbing);
+                if let Some(p) = self.pointer() {
+                    dragging = Some((k, p.x));
+                }
+                if hr.drag_released {
+                    dropped = true;
+                }
+            }
+            // Ctrl+Shift+Left and Right move the focused header's column a place
+            let m = self.modifiers();
+            if c.movable && hr.has_focus && m.shift && (m.ctrl || m.command) && !m.alt {
+                let ours = |e: &crate::input::InputEvent| matches!(e, crate::input::InputEvent::Key(Key::Left | Key::Right));
+                while let Some(crate::input::InputEvent::Key(key)) = self.take_event(ours) {
+                    keyed_move = Some(if key == Key::Left { (k, k.saturating_sub(1)) } else { (k, k + 2) });
+                }
+            }
             self.tab_stop(eid, edge);
             // The focused column and those beside it: Tab reaches them though out of sight
             // (they're scrolled to then)
@@ -444,7 +553,42 @@ impl Ui<'_> {
             });
             x += widths[k];
         }
+        // Where a dragged header would go: before the column whose middle is past the pointer
+        if let Some((from, px)) = dragging {
+            let mut left = header.min.x - side.offset;
+            let mut to = widths.len();
+            for (k, &cw) in widths.iter().enumerate() {
+                if px < left + cw * 0.5 {
+                    to = k;
+                    break;
+                }
+                left += cw;
+            }
+            if dropped {
+                keyed_move = Some((from, to));
+            } else if moved_order(self_columns, &given, from, to).is_some() {
+                // (A line where it would go)
+                let x = header.min.x - side.offset + widths[..to].iter().sum::<f32>();
+                self.paint_rect(Rect::from_min_max(vec2(x - 1.5, header.min.y), vec2(x + 1.5, header.max.y)), theme.accent, 0.0);
+            }
+        }
         self.clip = saved_clip;
+        if let Some((from, to)) = keyed_move
+            && let Some(order) = moved_order(self_columns, &given, from, to.min(given.len())) {
+                // (Shown in the new order from the rows on, this frame)
+                let moved = given[from];
+                let place = order.iter().position(|&k| k == moved).unwrap_or(from);
+                let shown_w: Vec<f32> = order.iter().map(|k| widths[given.iter().position(|g| g == k).unwrap_or(0)]).collect();
+                widths = shown_w;
+                given = order;
+                shown = given.iter().map(|&k| self_columns[k]).collect();
+                self.ctx.state::<ColumnOrder>(order_id).ids = shown.iter().map(|c| c.id.to_string()).collect();
+                out.reordered = true;
+                // The moved column's header keeps focus, scrolled to
+                let right = widths[..=place].iter().sum::<f32>();
+                side.offset = offset_showing(side.offset, right - widths[place], right, view_w);
+            }
+        let columns = &shown[..];
         // A focused edge moved with the keys stays in view
         if key_resized && let Some(k) = focus_col {
             let right = left_of(&widths, k) + widths[k];
@@ -540,7 +684,8 @@ impl Ui<'_> {
                 let mut lay = |ui: &mut Ui, k: usize, x: f32, seen: bool| -> Option<f32> {
                     let cw = widths[k];
                     let rect = Rect::from_min_max(vec2(x, row.rect.min.y), vec2(x + cw, row.rect.max.y));
-                    let cell_id = ui.id.with(("cell", k));
+                    // (By the column, not its place, so what a cell keeps stays with it when columns move)
+                    let cell_id = ui.id.with(("cell", given[k]));
                     if seen {
                         ui.access_node(cell_id, rect, Role::Cell, "");
                     }
@@ -551,7 +696,7 @@ impl Ui<'_> {
                         child.clip = if seen { child.clip.intersect(&Rect::from_min_max(vec2(rect.min.x, child.clip.min.y), vec2((rect.max.x - 2.0).min(rows_right), child.clip.max.y))) } else { Rect::NOTHING };
                         child.id = cell_id.with("ui");
                         child.access_parent = cell_id;
-                        cell(&mut child, &TableCell { row: row.index, column: k, selected: row.selected, rect });
+                        cell(&mut child, &TableCell { row: row.index, column: given[k], selected: row.selected, rect });
                         child.used_rect()
                     };
                     if seen {
@@ -748,6 +893,66 @@ mod tests {
 
     fn first_row(h: &Harness<Files>) -> String {
         h.all(Role::Row).into_iter().find(|r| r.position.is_some_and(|p| p.0 == 1)).map(|r| r.label).unwrap_or_default()
+    }
+
+    #[test]
+    fn columns_are_shown_in_the_order_kept_and_fixed_ones_keep_their_place() {
+        let cols = [Column::new("a", "A", 50.0), Column::new("b", "B", 50.0), Column::new("c", "C", 50.0).fixed(), Column::new("d", "D", 50.0)];
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown_order(&cols, &[]), [0, 1, 2, 3]);
+        assert_eq!(shown_order(&cols, &ids(&["d", "b", "a"])), [3, 1, 2, 0], "the fixed column in its own place");
+        // Columns not named (new ones) come after; names of columns gone are passed over
+        assert_eq!(shown_order(&cols, &ids(&["gone", "b"])), [1, 0, 2, 3]);
+        // A move puts the column before the one at the place given
+        assert_eq!(moved_order(&cols, &[0, 1, 2, 3], 0, 2), Some(vec![1, 0, 2, 3]));
+        assert_eq!(moved_order(&cols, &[0, 1, 2, 3], 3, 0), None, "it would shift the fixed column");
+        assert_eq!(moved_order(&cols, &[0, 1, 2, 3], 0, 4), None, "past the fixed column too");
+        assert_eq!(moved_order(&cols, &[0, 1, 2, 3], 1, 1), None, "nothing moves");
+        assert_eq!(moved_order(&cols, &[0, 1, 2, 3], 2, 0), None, "a fixed column isn't moved");
+    }
+
+    #[test]
+    fn a_header_dragged_past_another_moves_its_column_without_sorting() {
+        let drawn = Cell::new(0usize);
+        let mut h = Harness::new_state(|ui, s: &mut Files| { app(s, ui, &drawn); }, files(5));
+        h.step();
+        assert_eq!(first_row(&h), "file00000 0 -");
+        // Name dragged to past Size's middle
+        h.drag(Role::ColumnHeader, "Name", vec2(170.0, 0.0));
+        assert_eq!(first_row(&h), "0 file00000 -", "each cell drawn with its own column");
+        assert_eq!(h.get(Role::ColumnHeader, "Name").position, Some((2, 3)));
+        assert_eq!(h.get(Role::ColumnHeader, "Size").position, Some((1, 3)));
+        assert_eq!(h.state().sort, None, "a drag isn't a click");
+        // Its width goes with it
+        assert_eq!(h.get(Role::Splitter, "Resize Name").numeric.unwrap().value, 200.0);
+        // Kept, to be restored in another run
+        let saved = h.ctx().saved_column_orders();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].1, ["size", "name", "note"]);
+        let mut next = Harness::new_state(|ui, s: &mut Files| { app(s, ui, &drawn); }, files(5));
+        next.ctx().restore_column_orders(&saved);
+        next.step();
+        assert_eq!(first_row(&next), "0 file00000 -");
+        // A click still sorts
+        h.click(Role::ColumnHeader, "Name");
+        assert!(h.state().sort.is_some());
+    }
+
+    #[test]
+    fn a_focused_header_moves_its_column_with_ctrl_shift_and_the_arrows() {
+        let drawn = Cell::new(0usize);
+        let mut h = Harness::new_state(|ui, s: &mut Files| { app(s, ui, &drawn); }, files(5));
+        h.focus(Role::ColumnHeader, "Size");
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
+        h.shortcut(ctrl_shift, Key::Left);
+        assert_eq!(first_row(&h), "0 file00000 -");
+        assert_eq!(h.focused().map(|n| n.label), Some("Size".to_string()), "focus stays on it");
+        h.shortcut(ctrl_shift, Key::Left);
+        assert_eq!(first_row(&h), "0 file00000 -", "already first");
+        h.shortcut(ctrl_shift, Key::Right);
+        h.shortcut(ctrl_shift, Key::Right);
+        assert_eq!(first_row(&h), "file00000 - 0", "to the end");
+        assert_eq!(h.state().sort, None);
     }
 
     #[test]

@@ -19,6 +19,7 @@ const TEXTURES = ['noise', 'grid', 'blueprint', 'dots', 'halftone', 'iso', 'hatc
 const MARKS = ['diamond', 'cube', 'squiggle', 'rule', 'circle', 'triangle', 'star', 'sparkle', 'leaf', 'flower', 'sprout', 'bolt', 'chip', 'marker', 'burst', 'mountain', 'bean', 'quill', 'sun', 'tile', 'moon', 'cloud', 'stormcloud', 'wave', 'feather', 'planet', 'comet', 'drop', 'shell', 'crosshair'];
 const HEADINGS = ['gradient', 'glow', 'solid', 'highlight', 'shadow'];
 const SEGMENTS = ['glass', 'carved', 'sketch', 'card', 'paper', 'neon', 'comic', 'organic', 'pill', 'angled', 'ruled', 'dashed'];
+const GLOWS = { top: 'Top', bottom: 'Bottom', both: 'Both' };
 const CATEGORIES = ['Classic', 'Colors', 'Organic', 'Electric', 'Earth', 'Sky', 'Space', 'Ocean'];
 
 const pascal = name => name.split('-').map(w => w[0].toUpperCase() + w.slice(1)).join('');
@@ -33,7 +34,7 @@ function stack(css) {
 }
 
 const fontConsts = Object.entries(FONTS).map(([name, css]) => `/// The ${name} heading fonts: ${css.replace(/"/g, '')}.\nconst ${name.toUpperCase()}: &[&str] = ${stack(css)};`);
-const entries = THEMES.map(([value, name, scheme, category, colors, font, texture, mark, heading, segment]) => {
+const entries = THEMES.map(([value, name, scheme, category, colors, font, texture, mark, heading, segment, glows]) => {
     const id = value || 'task-proxy';
     if (!CATEGORIES.includes(category)) throw new Error(`${id}: no category "${category}"`);
     const hex = colors.split(' ').map(c => `0x${c.replace('#', '')}`);
@@ -45,7 +46,8 @@ const entries = THEMES.map(([value, name, scheme, category, colors, font, textur
         `mark: Some(Mark::${known(MARKS, mark, 'mark', id)})`,
         `texture: Some(Texture::${known(TEXTURES, texture, 'texture', id)})`,
         `segment: SegmentLook::${known(SEGMENTS, segment, 'segment look', id)}`,
-    ] : ['heading_family: &[]', 'heading_caps: false', 'heading_style: HeadingStyle::Plain', 'mark: None', 'texture: None', 'segment: SegmentLook::Plain'];
+        `glows: Glows::${glows ? GLOWS[glows] ?? (() => { throw new Error(`${id}: no glows "${glows}"`); })() : 'None'}`,
+    ] : ['heading_family: &[]', 'heading_caps: false', 'heading_style: HeadingStyle::Plain', 'mark: None', 'texture: None', 'segment: SegmentLook::Plain', 'glows: Glows::None'];
     if (font && !FONTS[font]) throw new Error(`${id}: no font "${font}"`);
     return `    ThemeEntry {
         id: ${JSON.stringify(id)},
@@ -61,7 +63,7 @@ const out = `// Task Proxy's themes, written by tools/themes/generate.mjs from t
 // change it here: change those tables and run the script again.
 
 use super::{Category, ThemeEntry};
-use crate::look::{HeadingStyle, Mark, SegmentLook, Texture};
+use crate::look::{Glows, HeadingStyle, Mark, SegmentLook, Texture};
 use crate::theme::Look;
 
 ${fontConsts.join('\n')}

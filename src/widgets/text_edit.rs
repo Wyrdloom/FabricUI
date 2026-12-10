@@ -169,6 +169,9 @@ struct EditState {
     /// Text the app asked to type at the caret (`Ui::insert_in_text_field`), typed when the
     /// field is next drawn.
     insert: Vec<String>,
+    /// Text the app asked to type where a point is (`Ui::insert_in_text_field_at`: files
+    /// dropped there), typed there when the field is next drawn.
+    insert_at: Vec<(String, Vec2)>,
 }
 
 /// A press held in a field's text.
@@ -813,6 +816,14 @@ impl Ui<'_> {
         self.request_repaint();
     }
 
+    /// Types `text` into the text field `id` at the place in its text nearest `at` (a point
+    /// in the window, as the pointer's: where files were dropped on it), the caret left after
+    /// it, when the field is next drawn: an edit of its own that undo takes back.
+    pub fn insert_in_text_field_at(&mut self, id: crate::context::Id, text: &str, at: Vec2) {
+        self.ctx.state::<EditState>(id).insert_at.push((text.to_string(), at));
+        self.request_repaint();
+    }
+
     /// The text field `id`'s caret and the other end of its selection (the same when nothing is
     /// selected), in bytes of its text as last drawn; None for a field not drawn yet.
     pub fn text_field_caret(&mut self, id: crate::context::Id) -> Option<(usize, usize)> {
@@ -948,10 +959,27 @@ impl Ui<'_> {
         if text_changed {
             st.laid = Some(Laid::new(&mut self.ctx.fonts, text, size, wrap));
         }
+        let in_text = |p: Vec2, st: &EditState| vec2(p.x - inner.min.x + st.scroll, p.y - text_origin_y + st.scroll_y);
+        // Text the app asked to type where a point is: the caret goes to the place in the text
+        // nearest it (past the text: its end), and it's typed there
+        for (s, p) in std::mem::take(&mut st.insert_at) {
+            if !r.enabled || s.is_empty() {
+                continue;
+            }
+            let at = byte_at(&st, text, in_text(p, &st), false).unwrap_or(text.len());
+            st.preedit = None;
+            st.cursor = at;
+            st.anchor = at;
+            if type_text(text, &mut st, &s, EditKind::Other, multiline) {
+                text_changed = true;
+                st.goal_x = None;
+                st.drag = None;
+                st.laid = Some(Laid::new(&mut self.ctx.fonts, text, size, wrap));
+            }
+        }
         // Clicking places the caret (the click that gives focus selects everything instead, until
         // it drags); dragging extends the selection; a double click selects a word, a triple
         // click its line
-        let in_text = |p: Vec2, st: &EditState| vec2(p.x - inner.min.x + st.scroll, p.y - text_origin_y + st.scroll_y);
         if !r.is_pointer_down && !r.pressed && !r.drag_released {
             st.drag = None;
         }
@@ -1371,6 +1399,45 @@ mod tests {
         assert_eq!(h.state().caret, Some((16, 16)), "after what was typed");
         h.shortcut(Modifiers::COMMAND, Key::Z);
         assert_eq!(h.state().text, "one\ntwo", "undone in one step");
+    }
+
+    /// The app types where a point is in a field (files dropped there), wherever its caret
+    /// was and focused or not; past the text, at its end.
+    #[test]
+    fn the_app_types_where_a_point_is_in_a_field() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        #[derive(Default)]
+        struct S {
+            text: String,
+            id: Option<crate::context::Id>,
+            insert: Option<(String, Vec2)>,
+            changed: bool,
+        }
+        let mut h = Harness::new_state(
+            |ui, s: &mut S| {
+                if let (Some((t, at)), Some(id)) = (s.insert.take(), s.id) {
+                    ui.insert_in_text_field_at(id, &t, at);
+                }
+                let r = ui.text_edit_multiline(&mut s.text, "Body", 6);
+                s.changed |= r.changed;
+                s.id = Some(r.id);
+            },
+            S { text: String::from("one\ntwo\nthree"), ..Default::default() },
+        );
+        h.step();
+        let field = h.get(Role::MultilineTextInput, "Body").rect;
+        let line = (field.height() - 12.0) / 6.0;
+        // At the start of the second line: left of its text, a line and a half down
+        let second = vec2(field.min.x + 1.0, field.min.y + 6.0 + line * 1.5);
+        h.state_mut().insert = Some((String::from("X"), second));
+        h.steps(2);
+        assert_eq!(h.state().text, "one\nXtwo\nthree");
+        assert!(h.state().changed);
+        // Below the last line: at the end
+        h.state_mut().insert = Some((String::from("!"), vec2(field.center().x, field.max.y - 2.0)));
+        h.steps(2);
+        assert_eq!(h.state().text, "one\nXtwo\nthree!");
     }
 
     #[test]
