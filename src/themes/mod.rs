@@ -12,6 +12,11 @@
 //! The table (`table.rs`) is written by `tools/themes/generate.mjs` from Task Proxy's own, and
 //! every colour drawn is worked out from each theme's seven by `Theme::from_palette`. Heading
 //! fonts are the system's, so they show with the `system-fonts` feature.
+//!
+//! Themes written as data (Task Proxy's theme packages) name their parts as these do: a category
+//! by `Category::id`, a heading font by its kind (`heading_font`), and their looks by
+//! `HeadingStyle::named`, `Mark::named`, `Texture::named`, `SegmentLook::named` and
+//! `Glows::named`, with `Theme::unreadable` to check they read well.
 
 mod table;
 
