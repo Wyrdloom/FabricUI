@@ -1,8 +1,13 @@
 //! Colour editing: a swatch that opens a saturation/value square, hue bar and alpha slider.
+//!
+//! From the keyboard (Tab reaches each): on the square, Left and Right change the saturation and
+//! Up and Down the brightness; on the hue bar, the arrows change the hue (Shift for finer steps).
+//! A screen reader finds each as a slider, and can set them.
 
-use crate::access::Role;
+use crate::access::{AccessAction, Numeric, Role};
 use crate::context::{CursorIcon, Id};
 use crate::geom::{Color, Rect, hsv_to_rgb, rgb_to_hsv, vec2};
+use crate::input::{InputEvent, Key};
 use crate::paint::{Quad, TextureId, kind};
 use crate::ui::{Response, Sense, Ui, finite_or};
 
@@ -98,8 +103,43 @@ impl Ui<'_> {
             let full = ui.available_width();
             let sv_rect = ui.allocate(vec2(full - 28.0, 120.0));
             let hue_rect = Rect::from_min_size(vec2(sv_rect.max.x + 8.0, sv_rect.min.y), vec2(20.0, 120.0));
-            let sv = ui.interact(sv_rect, id.with("sv"), Sense::DRAG);
-            let hue = ui.interact(hue_rect, id.with("hue"), Sense::DRAG);
+            // (Tab stops, changed with the arrows: with the pointer alone, no colour could be picked from the
+            // keyboard or by a screen reader, only its alpha)
+            let sv = ui.interact(sv_rect, id.with("sv"), Sense::DRAG_TAB);
+            let hue = ui.interact(hue_rect, id.with("hue"), Sense::DRAG_TAB);
+            let before = st.hsv;
+            let m = ui.modifiers();
+            // (With Alt, Ctrl or Command, the app's shortcuts)
+            let plain = !(m.command || m.ctrl || m.alt);
+            let step = if m.shift { 0.01 } else { 0.05 };
+            let arrows = |e: &InputEvent| plain && matches!(e, InputEvent::Key(Key::Left | Key::Right | Key::Up | Key::Down));
+            if sv.has_focus {
+                while let Some(InputEvent::Key(k)) = ui.take_event(arrows) {
+                    match k {
+                        Key::Left => st.hsv[1] -= step,
+                        Key::Right => st.hsv[1] += step,
+                        Key::Up => st.hsv[2] += step,
+                        _ => st.hsv[2] -= step,
+                    }
+                }
+            }
+            if hue.has_focus {
+                while let Some(InputEvent::Key(k)) = ui.take_event(arrows) {
+                    st.hsv[0] += if matches!(k, Key::Left | Key::Up) { -step } else { step };
+                }
+            }
+            // A screen reader's: the square's saturation in percent, the hue in degrees
+            let numbers = |a: &AccessAction| matches!(a, AccessAction::Increment | AccessAction::Decrement | AccessAction::SetNumber(_));
+            for (part, at, scale) in [(sv.id, 1, 100.0), (hue.id, 0, 360.0)] {
+                match ui.take_access_request(part, numbers) {
+                    Some(AccessAction::Increment) => st.hsv[at] += 0.05,
+                    Some(AccessAction::Decrement) => st.hsv[at] -= 0.05,
+                    Some(AccessAction::SetNumber(n)) if n.is_finite() => st.hsv[at] = (n / scale) as f32,
+                    _ => {}
+                }
+            }
+            st.hsv = [finite_or(st.hsv[0], 0.0).clamp(0.0, 0.9999), finite_or(st.hsv[1], 0.0).clamp(0.0, 1.0), finite_or(st.hsv[2], 0.0).clamp(0.0, 1.0)];
+            changed |= st.hsv != before;
             if let Some(p) = ui.ctx.input.pointer {
                 // (Let go too: the pointer can move in the frame it's let go. Only the primary
                 // button picks: a right click on them chooses nothing)
@@ -133,6 +173,13 @@ impl Ui<'_> {
             ui.paint_stroke(Rect::from_min_size(m - vec2(5.0, 5.0), vec2(10.0, 10.0)), Color::WHITE, 5.0, 1.5);
             let hy = hue_rect.min.y + st.hsv[0] * hue_rect.height();
             ui.paint_stroke(Rect::from_min_max(vec2(hue_rect.min.x - 2.0, hy - 2.0), vec2(hue_rect.max.x + 2.0, hy + 2.0)), Color::WHITE, 2.0, 1.5);
+            let percent = |v: f32| (v * 100.0).round();
+            let node = ui.access(&sv, Role::Slider, "Saturation and brightness");
+            node.value = Some(format!("Saturation {}%, brightness {}%", percent(st.hsv[1]), percent(st.hsv[2])));
+            node.numeric = Some(Numeric { value: f64::from(st.hsv[1]) * 100.0, min: Some(0.0), max: Some(100.0), step: Some(5.0) });
+            let node = ui.access(&hue, Role::Slider, "Hue");
+            node.value = Some(format!("{}\u{b0}", (st.hsv[0] * 360.0).round()));
+            node.numeric = Some(Numeric { value: f64::from(st.hsv[0]) * 360.0, min: Some(0.0), max: Some(360.0), step: Some(18.0) });
             let mut a = rgba[3];
             if ui.slider(&mut a, 0.0..=1.0, "Alpha").changed {
                 rgba[3] = a;
@@ -245,6 +292,41 @@ mod tests {
         assert_ne!(rgba, red, "the hue moved");
     }
 
+    /// The square and the hue bar are Tab stops changed with the arrows, and sliders a screen reader can set:
+    /// a colour can be picked without the pointer (only its alpha could).
+    #[test]
+    fn a_colour_is_picked_from_the_keyboard_and_by_a_screen_reader() {
+        use crate::access::{AccessAction, Role};
+        use crate::input::Key;
+        let mut h = crate::Harness::new_state(|ui, c: &mut [f32; 4]| {
+            ui.color_edit(c, "Col");
+        }, [1.0, 0.0, 0.0, 1.0]);
+        h.focus(Role::ColorWell, "Col").press(Key::Enter);
+        h.press(Key::Tab);
+        assert_eq!(h.focused().map(|n| (n.role, n.label)), Some((Role::Slider, "Saturation and brightness".to_string())));
+        // Left: less saturated (toward white); Down: darker
+        h.press(Key::Left).press(Key::Left);
+        let paler = *h.state();
+        assert!(paler[0] == 1.0 && paler[1] > 0.05 && paler[1] == paler[2], "paler: {paler:?}");
+        h.press(Key::Down);
+        assert!(h.state()[0] < 1.0, "darker: {:?}", h.state());
+        assert_eq!(h.get(Role::Slider, "Saturation and brightness").value.as_deref(), Some("Saturation 90%, brightness 95%"));
+        // The hue bar, after it: from red on round the colours
+        h.press(Key::Tab);
+        assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Hue"));
+        h.press(Key::Down).press(Key::Down);
+        let turned = *h.state();
+        assert!(turned[1] > turned[2], "toward yellow: {turned:?}");
+        assert_eq!(h.get(Role::Slider, "Hue").value.as_deref(), Some("36\u{b0}"));
+        // A screen reader sets the hue to green, and the saturation to all of it
+        h.request(Role::Slider, "Hue", AccessAction::SetNumber(120.0));
+        h.request(Role::Slider, "Saturation and brightness", AccessAction::SetNumber(100.0));
+        let green = *h.state();
+        assert!(green[1] > 0.9 && green[0] < 0.01 && green[2] < 0.01, "green: {green:?}");
+        assert_eq!(green[3], 1.0, "its alpha kept");
+        assert_eq!(h.get(Role::ColorWell, "Col").expanded, Some(true), "still open");
+    }
+
     #[test]
     fn a_picker_whose_swatch_is_no_longer_drawn_closes() {
         use crate::access::Role;
@@ -295,7 +377,7 @@ mod tests {
         assert!(!open(&h));
         assert_eq!(h.state().1, 0, "the picker had Escape");
         // In it: it closes, focus back on the swatch
-        h.press(Key::Enter).press(Key::Tab);
+        h.press(Key::Enter).press(Key::Tab).press(Key::Tab).press(Key::Tab);
         assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Alpha"));
         h.press(Key::Escape);
         assert!(!open(&h));
@@ -338,7 +420,7 @@ mod tests {
             h.focus(Role::ColorWell, "Col").press(Key::Enter);
             assert!(picker(&h));
             if inside {
-                h.press(Key::Tab);
+                h.press(Key::Tab).press(Key::Tab).press(Key::Tab);
                 assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Alpha"));
             }
             h.press(Key::Escape);
@@ -387,7 +469,7 @@ mod tests {
         h.focus(Role::ColorWell, "Col");
         h.press(Key::Enter);
         h.steps(1);
-        h.press(Key::Tab);
+        h.press(Key::Tab).press(Key::Tab).press(Key::Tab);
         assert_eq!(h.focused().map(|n| n.label).as_deref(), Some("Alpha"));
         // Enter types a value in; Escape keeps the old one, and the picker open
         h.press(Key::Enter);

@@ -1193,8 +1193,6 @@ mod tests {
     use crate::testing::Driver;
     use crate::input::ButtonState;
 
-    /// The focus generation moves on whenever focus is seen to move, and only then, so a widget
-    /// that saw one number with focus, and another with focus again, knows it left meanwhile.
     /// A screen reader's click is drawn again for: what it chose shows the frame after (a tree's row), and no other
     /// input follows it to draw that frame (2026-12-10: the row stayed unchosen to the screen reader).
     #[test]
@@ -1218,6 +1216,8 @@ mod tests {
         assert!(!h.step().needs_repaint);
     }
 
+    /// The focus generation moves on whenever focus is seen to move, and only then, so a widget
+    /// that saw one number with focus, and another with focus again, knows it left meanwhile.
     #[test]
     fn the_focus_generation_moves_on_when_focus_moves() {
         let mut ctx = Context::new();

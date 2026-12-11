@@ -223,6 +223,10 @@ impl UiRenderer {
     }
 
     /// Makes `view` drawable with `ui.image(id, size)`.
+    ///
+    /// Give a view of a format that isn't sRGB (`Rgba8Unorm`, not `Rgba8UnormSrgb`) holding sRGB values: Fabric UI
+    /// draws and blends colours as the sRGB values they are, so an sRGB view, decoded to linear light when sampled,
+    /// comes out darker.
     pub fn register_texture(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) -> TextureId {
         let id = self.next_texture;
         self.next_texture += 1;
@@ -358,8 +362,7 @@ impl UiRenderer {
                     }
                 }
             }
-            let (w, h) = (u.region[2] - u.region[0], u.region[3] - u.region[1]);
-            if w > 0 && h > 0 {
+            if let Some([w, h]) = region_written(u) {
                 let guard = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(a) = guard.as_ref() else { continue };
                 queue.write_texture(
@@ -506,6 +509,17 @@ pub(crate) fn apply_update(had: Option<(AtlasKey, u64)>, u: &crate::text::AtlasU
     }
 }
 
+/// The width and height of the area update `u` writes, when it writes one: an area inside its
+/// atlas, with the texels for it. None for an update that writes nothing, and for one changed by
+/// hand into what can't be (an area that ends before it starts or reaches past the atlas, or
+/// fewer texels than it needs), which a GPU stops the program for.
+pub(crate) fn region_written(u: &crate::text::AtlasUpdate) -> Option<[u32; 2]> {
+    let [x0, y0, x1, y1] = u.region;
+    let (w, h) = (x1.checked_sub(x0)?, y1.checked_sub(y0)?);
+    let fits = w > 0 && h > 0 && x1 <= u.size && y1 <= u.size && u.data.len() as u64 >= u64::from(w) * u64::from(h) * 4;
+    fits.then_some([w, h])
+}
+
 /// Whether a loaded image can be drawn on a device whose textures go up to `most` pixels a
 /// side: it has a width and height, both fit, and it has the bytes its size needs (image data
 /// made by hand can have fewer). Sides past u32's reach are counted with checks, since their
@@ -607,6 +621,23 @@ mod tests {
         // A texture of another atlas (another `Fonts`'s) takes this one whole
         let other = AtlasKey::of(crate::text::test_fonts().atlas());
         assert_eq!(to_upload(Some((other, a_seen)), key, fonts.atlas_mut()).1, Some([0, 0, size, size]));
+    }
+
+    #[test]
+    fn an_update_writes_only_an_area_inside_its_atlas_that_it_has_the_texels_for() {
+        let mut fonts = crate::text::test_fonts();
+        let whole = fonts.atlas_mut().update_since(None).unwrap();
+        assert_eq!(region_written(&whole), Some([whole.size, whole.size]));
+        let changed = |f: fn(&mut crate::text::AtlasUpdate)| {
+            let mut u = whole.clone();
+            f(&mut u);
+            region_written(&u)
+        };
+        assert_eq!(changed(|u| u.region = [8, 0, 4, 4]), None, "ends before it starts");
+        assert_eq!(changed(|u| u.region[2] = u.size + 1), None, "past the atlas");
+        assert_eq!(changed(|u| u.data.truncate(16)), None, "fewer texels than its area");
+        assert_eq!(changed(|u| u.region = [4, 4, 4, 9]), None, "no area");
+        assert_eq!(changed(|u| u.region = [4, 4, 6, 9]), Some([2, 5]));
     }
 
     #[test]

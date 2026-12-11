@@ -1099,6 +1099,8 @@ impl Inline {
         // read once along a line of them (2026-12-03: each looked through the rest of the line)
         let mut autolinks = std::collections::HashMap::new();
         let mut tags = std::collections::HashMap::new();
+        // Where each `-->` starts, in order (none until a comment opens)
+        let mut comment_ends: Option<Vec<usize>> = None;
         let mut i = 0;
         while i < b.len() {
             if let Some(&(end, n)) = ticks.get(&i) {
@@ -1107,18 +1109,27 @@ impl Inline {
             }
             match b[i] {
                 b'\\' => i += 2,
-                // A comment, to its `-->` within the window, is left out
-                b'<' if text[i..].starts_with("<!--") => match text[i + 4..window_end(text, i + 4)].find("-->") {
-                    Some(e) => {
-                        let end = i + 4 + e + 3;
+                // A comment, to its `-->` within the window, is left out. Where comments end is
+                // found once for the text, when the first opens: each looking through its window
+                // read it again, so a line of `<!--` that never close took seconds a megabyte
+                b'<' if text[i..].starts_with("<!--") => {
+                    let ends = comment_ends.get_or_insert_with(|| {
                         #[cfg(test)]
-                        SCANNED.with(|s| s.set(s.get() + end - i));
-                        tags.insert(i, (end, Tag::Hidden));
-                        taken.push((i, end));
-                        i = end;
+                        SCANNED.with(|s| s.set(s.get() + text.len()));
+                        text.match_indices("-->").map(|(at, _)| at).collect()
+                    });
+                    let from = i + 4;
+                    let close = ends.get(ends.partition_point(|&e| e < from)).copied();
+                    match close.filter(|&e| e + 3 <= window_end(text, from)) {
+                        Some(e) => {
+                            let end = e + 3;
+                            tags.insert(i, (end, Tag::Hidden));
+                            taken.push((i, end));
+                            i = end;
+                        }
+                        None => i += 4,
                     }
-                    None => i += 4,
-                },
+                }
                 b'<' => {
                     let ends = text[i + 1..].find(|c: char| c == '>' || c == '<' || c.is_whitespace()).map(|e| e + 1);
                     #[cfg(test)]
@@ -1831,6 +1842,26 @@ mod tests {
         }
     }
 
+    /// Comments that never close take work in step with the text too: where comments close is
+    /// found once for the text, not looked for through the next 4 KB by each `<!--` (a megabyte
+    /// of them in a line took about 5 s). One that closes within its window is still left out,
+    /// and one whose `-->` is past it is shown as written.
+    #[test]
+    fn comment_openers_that_never_close_are_read_once() {
+        let line = format!("a {}", "<!--".repeat(50_000));
+        SCANNED.with(|s| s.set(0));
+        assert_eq!(texts(&line), line, "shown as written");
+        let read = SCANNED.with(|s| s.get());
+        assert!(read <= 40 * line.len(), "{read} bytes read for {}", line.len());
+        assert_eq!(texts("a <!-- b --> c <!-- d"), "a  c <!-- d");
+        assert_eq!(texts("a <!----> b"), "a  b");
+        assert_eq!(texts("a <!---> b"), "a <!---> b", "its own dashes aren't its end's");
+        let far = format!("a <!--{}--> b", "x".repeat(MOST_INLINE));
+        assert_eq!(texts(&far), far, "an end past the window isn't looked for");
+        let near = format!("a <!--{}--> b", "x".repeat(MOST_INLINE - 3));
+        assert_eq!(texts(&near), "a  b", "one ending as the window does is");
+    }
+
     /// An image in a link's label is read, as a README's badges are: the link's text is the
     /// image's alt text (2026-12-03: it was the image's markdown).
     #[test]
@@ -1859,8 +1890,8 @@ mod tests {
         assert_eq!(texts("*see [x](https://a.com/*b) here*"), "see x here");
     }
 
-    /// A fence in a list item is a code block of what it holds, its fence lines not shown, as
-    /// install steps are written (2026-12-03: read as indented code, fences and all).
+    /// A fence's info string is its language, and its title after the language's colon, as Web
+    /// UI writes it.
     #[test]
     fn a_fences_title_follows_its_language_after_a_colon_as_web_ui_writes_it() {
         assert_eq!(fence_info("pwsh:Variables in a script"), (String::from("pwsh"), String::from("Variables in a script")));
@@ -1870,6 +1901,8 @@ mod tests {
         assert_eq!(blocks[0], MarkdownBlock::Code { language: "md".into(), title: "A step with a script".into(), code: "Install".into() });
     }
 
+    /// A fence in a list item is a code block of what it holds, its fence lines not shown, as
+    /// install steps are written (2026-12-03: read as indented code, fences and all).
     #[test]
     fn a_fence_in_a_list_item_is_a_code_block() {
         let s = spans("1. Step\n\n    ```bash\n    cmd --flag\n    ```\n2. Next");

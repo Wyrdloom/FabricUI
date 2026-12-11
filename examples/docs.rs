@@ -957,7 +957,9 @@ struct Gpu {
     queue: wgpu::Queue,
 }
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// Not an sRGB format: Fabric UI draws a texture's values as they are, sRGB values blended as a browser blends
+/// them, so one sampled from an sRGB texture (decoded to linear light) comes out darker than its colours.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// A small texture for the image example: a voxel-like grid of the studio's colors.
 fn logo_texture(gpu: &Gpu) -> wgpu::TextureView {
@@ -1025,8 +1027,7 @@ fn write_ppm(path: &Path, width: u32, height: u32, rgb: &[u8]) {
     std::fs::write(path, ppm).unwrap();
 }
 
-/// Runs a shot: a picture, or a video piped to ffmpeg frame by frame.
-/// Runs a shot. A video without a height is played through once unseen first, to find how tall
+/// Runs a shot: a picture, or a video piped to ffmpeg frame by frame. A video without a height is played through once unseen first, to find how tall
 /// its content gets.
 fn run(gpu: &Gpu, logo: &wgpu::TextureView, shot: &Shot, out: &Path) {
     let height = match (shot.video, shot.height) {

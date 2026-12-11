@@ -15,6 +15,16 @@
         "PowerShell/IncrementVersion.ps1",
         "PowerShell/Publish.ps1"
       ]
+    },
+    {
+      "module": "Pester"
+    },
+    {
+      "tool": "pwsh",
+      "scripts": [
+        "tests/powershell/CaptureDocs.Tests.ps1",
+        "tests/powershell/Publish.Tests.ps1"
+      ]
     }
   ]
 }

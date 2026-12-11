@@ -103,18 +103,23 @@ impl Status {
     }
 }
 
-/// A check's own buses (see the module), and its folder for their sockets, gone with it.
+/// A check's own buses (see the module), and its folder for their sockets, gone with it (after
+/// the daemons, which are ended first).
 struct Buses {
     session: String,
     a11y: String,
     _launcher: Connection,
     _daemons: [Daemon; 2],
-    dir: PathBuf,
+    _dir: Folder,
 }
 
-impl Drop for Buses {
+/// A folder in the temporary folder, removed when dropped: when the check fails too, before
+/// its buses are up.
+struct Folder(PathBuf);
+
+impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -131,7 +136,8 @@ fn config(kind: &str, socket: &Path, services: Option<&str>) -> String {
 }
 
 fn buses(name: &str) -> Buses {
-    let dir = std::env::temp_dir().join(format!("fabric-ui-atspi-{name}-{}", std::process::id()));
+    let folder = Folder(std::env::temp_dir().join(format!("fabric-ui-atspi-{name}-{}", std::process::id())));
+    let dir = folder.0.clone();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (session_socket, a11y_socket) = (dir.join("session"), dir.join("a11y"));
@@ -156,7 +162,7 @@ fn buses(name: &str) -> Buses {
     // The registry, started on the accessibility bus by asking for it
     let reader = connect(&a11y);
     wait_for("AT-SPI's registry", || reader.call_method(Some("org.a11y.atspi.Registry"), "/org/a11y/atspi/accessible/root", Some("org.a11y.atspi.Accessible"), "GetChildren", &()).ok());
-    Buses { session, a11y, _launcher: launcher, _daemons: daemons, dir }
+    Buses { session, a11y, _launcher: launcher, _daemons: daemons, _dir: folder }
 }
 
 /// An accessible object: its application's bus name and its path.
@@ -322,8 +328,9 @@ fn read_the_demo(backend: &str) {
     // Focus followed as it moves: to a field asked for, then on with Tab and back with Shift+Tab
     assert!(name.has(state::FOCUSABLE), "{backend}: the field takes focus");
     r.focus(&name);
-    let first = focused_other_than(&r, &app, None);
-    assert_eq!(first.name, name.name, "{backend}: the field asked for has focus");
+    // (Asked for, focus moves in the demo's next frame: until then the window, or whatever had focus, still
+    // reads as focused, so the field's own focus is what's waited for, not the first thing focused)
+    wait_for(&format!("{backend}: the field asked for has focus"), || r.walk(&app).into_iter().find(|n| n.has(state::FOCUSED) && n.role == role::ENTRY && n.name == name.name));
     demo.key("tab");
     let next = focused_other_than(&r, &app, Some(&name.name));
     assert_eq!(next.name, "Notes…", "{backend}: Tab moves on to the next field");

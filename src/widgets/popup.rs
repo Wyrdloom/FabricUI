@@ -11,9 +11,6 @@ use std::hash::Hash;
 /// The space between a popup's frame and what's in it.
 pub(crate) const POPUP_PAD: f32 = 4.0;
 
-/// What an open dropdown or colour picker drew last frame: the field it opened from
-/// (`owner`) and the widgets in it Tab reaches (`items`), where focus may be (for Escape, and
-/// for a dialog opening). Kept at the popup's id `.with("focus")`.
 /// What `Ui::choice_popup` did this frame: a choice picked, or the list closed without one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChoicePopup {
@@ -24,6 +21,8 @@ pub struct ChoicePopup {
 /// An open choice list's state: the choice the keys are on, the filter typed, its Tab stops,
 /// and whether it's yet to be drawn (so it starts scrolled to the top).
 struct ChoiceState {
+    /// The frame it was last drawn in: not drawn the frame before, it's opened anew.
+    seen: u64,
     opened: bool,
     fresh: bool,
     active: Option<usize>,
@@ -33,10 +32,13 @@ struct ChoiceState {
 
 impl Default for ChoiceState {
     fn default() -> ChoiceState {
-        ChoiceState { opened: false, fresh: true, active: None, filter: String::new(), items: Vec::new() }
+        ChoiceState { seen: 0, opened: false, fresh: true, active: None, filter: String::new(), items: Vec::new() }
     }
 }
 
+/// What an open dropdown or colour picker drew last frame: the field it opened from
+/// (`owner`) and the widgets in it Tab reaches (`items`), where focus may be (for Escape, and
+/// for a dialog opening). Kept at the popup's id `.with("focus")`.
 #[derive(Default, Clone)]
 pub(crate) struct PopupFocus {
     owner: Option<Id>,
@@ -186,7 +188,8 @@ impl Ui<'_> {
         // What's drawn at its end first, and the text stopping before it
         let trail = decorate(self, rect).max(0.0);
         let room = rect.width() - trail - 2.0 - pad.x - lead;
-        let galley = if galley.size.x > room { self.layout_text_fitted(text, size, room).0 } else { galley };
+        let cut = galley.size.x > room;
+        let galley = if cut { self.layout_text_fitted(text, size, room).0 } else { galley };
         let saved = self.clip;
         self.clip = self.clip.intersect(&Rect::from_min_max(rect.min, vec2((rect.max.x - trail - 2.0).max(rect.min.x), rect.max.y)));
         self.paint_galley(vec2(rect.min.x + pad.x + lead, rect.center().y - galley.size.y * 0.5), &galley, v.text);
@@ -195,6 +198,10 @@ impl Ui<'_> {
             self.set_cursor_icon(crate::context::CursorIcon::PointingHand);
         }
         self.access(&r, Role::Button, text);
+        // (Ending with "…" before what's at its end, its whole text is its tooltip)
+        if cut {
+            self.tooltip(&r, text);
+        }
         r
     }
 
@@ -208,16 +215,10 @@ impl Ui<'_> {
         let field_w = widest + lead + theme.button_padding.x * 2.0 + theme.text_size + 8.0;
         let label = (!text.is_empty()).then(|| self.layout_text(text, theme.text_size, None));
         let label_w = label.as_ref().map_or(0.0, |g| g.size.x + theme.item_spacing.x * 2.0);
-        // (A wrapping row moves it to the next line when it doesn't fit; never wider than the row)
-        let row = self.allocate(vec2((label_w + field_w).min(self.layout.max_rect.width().max(0.0)), theme.row_height));
+        // (A wrapping row moves it to the next line when it doesn't fit)
+        let (row, label_w) = self.fitted_field_row(label_w, field_w, theme.row_height);
         if let Some(galley) = label {
-            let color = if self.enabled { theme.text } else { theme.weak_text };
-            let room = (label_w - 4.0).min(row.width());
-            let galley = if galley.size.x > room { self.layout_text_fitted(text, theme.text_size, room).0 } else { galley };
-            let saved = self.clip;
-            self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2((row.min.x + label_w - 4.0).min(row.max.x), row.max.y)));
-            self.paint_galley(vec2(row.min.x, row.center().y - galley.size.y * 0.5), &galley, color);
-            self.clip = saved;
+            self.row_label(text, galley, Rect::from_min_max(row.min, vec2((row.min.x + label_w - 4.0).min(row.max.x), row.max.y)));
         }
         Rect::from_min_max(vec2((row.min.x + label_w).min(row.max.x), row.min.y), row.max)
     }
@@ -274,7 +275,8 @@ impl Ui<'_> {
         let row = Rect::from_min_max(field.min, vec2(field.max.x - theme.text_size, field.max.y));
         let trail = if *selected < options.len() { decorate(self, *selected, row).max(0.0) } else { 0.0 };
         let room = row.max.x - trail - 2.0 - field.min.x - theme.button_padding.x - lead;
-        let g = if g.size.x > room { self.layout_text_fitted(current, theme.text_size, room).0 } else { g };
+        let value_cut = g.size.x > room;
+        let g = if value_cut { self.layout_text_fitted(current, theme.text_size, room).0 } else { g };
         self.clip = self.clip.intersect(&Rect::from_min_max(field.min, vec2((row.max.x - trail - 2.0).max(field.min.x), field.max.y)));
         self.paint_galley(vec2(field.min.x + theme.button_padding.x + lead, field.center().y - g.size.y * 0.5), &g, v.text);
         self.clip = saved;
@@ -293,6 +295,10 @@ impl Ui<'_> {
         let node = self.access(&r, Role::ComboBox, text);
         node.value = Some(current.to_string());
         node.expanded = Some(is_open);
+        // (The choice ending with "…" in the field, its whole text is the field's tooltip)
+        if value_cut {
+            self.tooltip(&r, current);
+        }
         if is_open {
             // Placed where it fits in the window: below the field, or above it when there's
             // more room there and it doesn't fit below; taller than the room, it scrolls
@@ -392,6 +398,13 @@ impl Ui<'_> {
         let mut out = ChoicePopup::default();
         let filtering = choices.len() > 8;
         let mut state = std::mem::take(self.ctx.state::<ChoiceState>(id));
+        // (The app stopped drawing it without a pick or a close, the field it's for losing focus, say, and
+        // draws it again: a list just opened, not the last one's filter and choice the keys were on)
+        let frame_no = self.ctx.memory.frame;
+        if state.seen + 1 < frame_no {
+            state = ChoiceState::default();
+        }
+        state.seen = frame_no;
         if !state.opened {
             state.opened = true;
             state.active = if keys { Some(0) } else { current };
@@ -607,6 +620,27 @@ mod tests {
         assert!(closed, "a press outside closes it");
     }
 
+    /// A choice list the app stopped drawing with no pick or close (its field lost focus), drawn again
+    /// later, is a list just opened: its first choice active, not the one the keys were on before.
+    #[test]
+    fn a_choice_list_drawn_again_after_a_while_starts_afresh() {
+        use crate::geom::Rect;
+        use crate::input::{InputEvent, UiInput};
+        let anchor = Rect::from_min_size(vec2(10.0, 10.0), vec2(120.0, 24.0));
+        let keyed = |k: Key| UiInput { events: vec![InputEvent::Key(k)], ..Default::default() };
+        let mut d = Driver::new();
+        d.idle(|ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        d.frame(keyed(Key::Down), |ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        d.frame(keyed(Key::Down), |ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        // Not drawn for a few frames, then drawn again
+        for _ in 0..3 {
+            d.idle(|ui| ui.label("typing elsewhere"));
+        }
+        d.idle(|ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        let (r, _) = d.frame(keyed(Key::Enter), |ui| ui.choice_popup("mention", anchor, &OPTIONS, None, true));
+        assert_eq!(r.picked, Some(0), "the first choice, as when first opened");
+    }
+
     /// In a row, a combo is as wide as its label and widest option, so what follows it in the row
     /// shows beside it; alone, it still takes the whole width. (It took the whole row, leaving the
     /// widgets after it no room.)
@@ -656,10 +690,11 @@ mod tests {
         let field = d.idle(|ui| ui.combo("Quality", &mut quality, &OPTIONS));
         d.click(field.rect.center(), |ui| ui.combo("Quality", &mut quality, &OPTIONS));
         assert!(d.ctx.memory.open_popup.is_some());
-        // The options are listed below it, a row each: the third
-        let row = d.ctx.theme.row_height + d.ctx.theme.item_spacing.y;
-        let at = vec2(field.rect.center().x, field.rect.max.y + 2.0 + d.ctx.theme.group_padding + row * 2.5);
-        let r = d.click(at, |ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        // The third option, where it's listed
+        let (_, out) = d.frame(Default::default(), |ui| ui.combo("Quality", &mut quality, &OPTIONS));
+        let high = out.access.find(Role::ListBoxOption, "High").expect("listed").rect;
+        assert!(high.min.y >= field.rect.max.y, "listed below it: {high:?}");
+        let r = d.click(high.center(), |ui| ui.combo("Quality", &mut quality, &OPTIONS));
         assert_eq!(quality, 2);
         assert!(r.changed());
         assert!(d.ctx.memory.open_popup.is_none(), "picking closes it");
@@ -972,6 +1007,50 @@ mod tests {
         h.click_popup_at(menu.id, copy - popup.rect.min);
         assert_eq!(h.state().1, 1);
         assert!(h.query(Role::Menu, "").is_none());
+    }
+
+    /// A combo narrower than its label and choice, down a page or in a row, stays in the room it has, the field kept
+    /// in it (in a row, the label took all of it, leaving the field none); the label and choice end with "…", their
+    /// whole texts their tooltips, and the field is named with all of its label.
+    #[test]
+    fn a_combos_label_and_choice_cut_short_stay_in_its_room_with_their_whole_texts_as_tooltips() {
+        const LABEL: &str = "Which of the project's servers runs it";
+        const CHOICE: &str = "The one on this computer, started by Task Proxy";
+        for row in [false, true] {
+            let mut h = Harness::new(move |ui| {
+                let mut at = 0;
+                if row {
+                    ui.horizontal(|ui| ui.combo(LABEL, &mut at, &[CHOICE]));
+                } else {
+                    ui.combo(LABEL, &mut at, &[CHOICE]);
+                }
+            });
+            h.ctx().set_separate_popups(true);
+            h.set_size(vec2(260.0, 300.0)).step();
+            let field = h.get(Role::ComboBox, LABEL);
+            assert!(field.rect.max.x <= 260.5 && field.rect.width() > 60.0, "row {row}: the field in the room: {:?}", field.rect);
+            assert_eq!(field.description.as_deref(), Some(CHOICE), "row {row}: the choice cut short as its tooltip");
+            assert!(h.output().popups.is_empty());
+            // Resting on the label shows its whole text
+            h.hover_at(vec2(12.0, field.rect.center().y));
+            h.pass_time(2.0).step();
+            assert_eq!(h.output().popups.len(), 1, "row {row}: the label's tooltip");
+        }
+    }
+
+    /// An option of an open combo ending with "…" before what's drawn at its end (badges) has its whole text as its
+    /// tooltip; one that fits has none.
+    #[test]
+    fn an_option_cut_short_before_its_badges_has_its_whole_text_as_its_tooltip() {
+        const LONG: &str = "The one on this computer, started by Task Proxy";
+        let mut h = Harness::new(|ui| {
+            let mut at = 0;
+            ui.combo_decorated("Server", &mut at, &["Short", LONG], 0.0, |_, _, _| 150.0);
+        });
+        h.set_size(vec2(500.0, 400.0)).step();
+        h.click(Role::ComboBox, "Server").step();
+        assert_eq!(h.get(Role::ListBoxOption, LONG).description.as_deref(), Some(LONG));
+        assert_eq!(h.get(Role::ListBoxOption, "Short").description, None);
     }
 
     #[test]

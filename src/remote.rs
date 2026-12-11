@@ -145,9 +145,13 @@ impl FrameEncoder {
         for id in &added {
             let image = scaled(&out.images[id], self.max_image_side);
             b.extend_from_slice(&id.to_le_bytes());
-            b.extend_from_slice(&image.width.to_le_bytes());
-            b.extend_from_slice(&image.height.to_le_bytes());
-            put_bytes(&mut b, &image.rgba);
+            // (Just the bytes its size says, which the decoder checks; with fewer than that, or
+            // more than a length here holds, it goes as no picture, as a renderer draws it)
+            let need = image.width as u64 * image.height as u64 * 4;
+            let (width, height, rgba) = if need <= u32::MAX as u64 && need <= image.rgba.len() as u64 { (image.width, image.height, &image.rgba[..need as usize]) } else { (0, 0, &[][..]) };
+            b.extend_from_slice(&width.to_le_bytes());
+            b.extend_from_slice(&height.to_le_bytes());
+            put_bytes(&mut b, rgba);
         }
         self.quads = out.quads.clone();
         self.cmds = out.cmds.clone();
@@ -196,6 +200,8 @@ impl std::error::Error for FrameError {}
 
 /// The most the images a decoder keeps may hold together.
 pub const MOST_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+/// The most images a decoder keeps, whatever their size.
+pub const MOST_IMAGES: usize = 65_536;
 
 /// Where the UI shows: each frame back from its bytes.
 #[derive(Default)]
@@ -311,7 +317,7 @@ impl FrameDecoder {
         }
         images.extend(added);
         // (No more than a screen ever needs: one sending image after image is refused, not kept without end)
-        if images.values().map(|i| i.rgba.len() as u64).sum::<u64>() > MOST_IMAGE_BYTES {
+        if images.len() > MOST_IMAGES || images.values().map(|i| i.rgba.len() as u64).sum::<u64>() > MOST_IMAGE_BYTES {
             return Err(FrameError("its images are more than a screen holds"));
         }
         self.images = images;
@@ -534,6 +540,43 @@ mod tests {
         let at = 4 + 1 + 12 + 2 + 4;
         keeps[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
         assert!(FrameDecoder::new().decode(&keeps).is_err());
+    }
+
+    /// Image data made by hand can have more or fewer bytes than its size needs (a renderer draws
+    /// nothing for one with fewer): sent as its size says, or as no picture, so the frame is still
+    /// read and the two sides stay in step.
+    #[test]
+    fn an_image_whose_bytes_arent_its_sizes_still_goes_in_a_frame_that_can_be_read() {
+        let mut fonts = crate::text::test_fonts();
+        for (bytes, shown) in [(20, (2, 2, 16)), (10, (0, 0, 0))] {
+            let (mut enc, mut dec) = (FrameEncoder::new(), FrameDecoder::new());
+            let odd = Arc::new(ImageData { width: 2, height: 2, rgba: vec![7; bytes] });
+            let with = FrameOutput { images: Arc::new(BTreeMap::from([(LOADED_ID, odd)])), ..frame(vec![quad(0.0)]) };
+            let sent = enc.encode(&with, &mut fonts, [10.0, 10.0], 1.0).unwrap();
+            let d = dec.decode(&sent).expect("read");
+            let image = &d.output.images[&LOADED_ID];
+            assert_eq!((image.width, image.height, image.rgba.len()), shown, "{bytes} bytes for 2 by 2");
+        }
+    }
+
+    /// A sender naming image after image with no pixels is refused too: each is kept, and their
+    /// bytes alone would never reach the most a decoder holds.
+    #[test]
+    fn more_images_than_a_screen_shows_are_refused_even_with_no_pixels() {
+        let mut fonts = crate::text::test_fonts();
+        let mut dec = FrameDecoder::new();
+        let mut sent = FrameEncoder::new().encode(&frame(vec![quad(0.0)]), &mut fonts, [10.0, 10.0], 1.0).unwrap();
+        dec.decode(&sent).expect("the frame as it was sent");
+        // The same frame again, adding one image too many, each with no size and no bytes
+        let count = MOST_IMAGES as u32 + 1;
+        let at = sent.len() - 4;
+        sent[at..].copy_from_slice(&count.to_le_bytes());
+        for id in 0..count {
+            for v in [LOADED_ID + id, 0, 0, 0] {
+                sent.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        assert_eq!(dec.decode(&sent).err(), Some(FrameError("its images are more than a screen holds")));
     }
 
     #[test]

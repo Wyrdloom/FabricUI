@@ -55,8 +55,18 @@ impl Found {
         if ranges.is_empty() {
             return ranges;
         }
-        let char_of = |byte: usize| hay[..byte].chars().count();
-        ranges.into_iter().map(|r| char_of(r.start)..char_of(r.end)).collect()
+        // (One pass over the text for them all: counting from its start for each was the text's length times
+        // how many were found)
+        let (mut chars, mut bytes) = (0, 0);
+        let mut char_of = |byte: usize| {
+            chars += hay[bytes..byte].chars().count();
+            bytes = byte;
+            chars
+        };
+        ranges.into_iter().map(|r| {
+            let start = char_of(r.start);
+            start..char_of(r.end)
+        }).collect()
     }
 }
 
@@ -69,29 +79,34 @@ impl RichText {
         if ranges.is_empty() {
             return None;
         }
-        // Where spans are cut: each range's ends
+        // Each span cut at the ends of the places found in it. They're in order, as the spans are, so both are
+        // walked once (looking through every place for each span was the spans times the places, each frame)
         let mut out = self.clone();
         out.spans.clear();
         let mut at = 0;
+        let mut next = 0;
         for span in &self.spans {
             let (start, end) = (at, at + span.text.len());
             at = end;
-            let mut cuts: Vec<usize> = ranges.iter().flat_map(|r| [r.start, r.end]).filter(|&c| c > start && c < end).collect();
-            cuts.dedup();
             let mut from = start;
-            for (k, to) in cuts.into_iter().chain(std::iter::once(end)).enumerate() {
-                if to <= from {
-                    continue;
+            let mut first = true;
+            while from < end {
+                while ranges.get(next).is_some_and(|r| r.end <= from) {
+                    next += 1;
                 }
-                let inside = ranges.iter().any(|r| r.start <= from && to <= r.end);
-                let piece = RichSpan {
+                let (to, inside) = match ranges.get(next) {
+                    Some(r) if r.start <= from => (r.end.min(end), true),
+                    Some(r) => (r.start.min(end), false),
+                    None => (end, false),
+                };
+                out.spans.push(RichSpan {
                     text: span.text[from - start..to - start].to_string(),
                     found: span.found || inside,
                     // (A link cut in pieces is still one link)
-                    link_continued: if k > 0 { span.link.is_some() } else { span.link_continued },
+                    link_continued: if first { span.link_continued } else { span.link.is_some() },
                     ..span.clone()
-                };
-                out.spans.push(piece);
+                });
+                first = false;
                 from = to;
             }
         }
@@ -129,5 +144,27 @@ mod tests {
         assert_eq!(docs.len(), 2);
         assert!(!docs[0].link_continued && docs[1].link_continued, "one link");
         assert!(rich.marked(&Found::new("nowhere", false)).is_none());
+    }
+
+    /// Many places found in a text of many spans are each a span of their own, the text as it was, and counted
+    /// in characters where they are (both walked once, not once for each place found).
+    #[test]
+    fn many_places_found_across_many_spans_are_each_marked() {
+        let mut rich = RichText::new();
+        for i in 0..400 {
+            rich = if i % 2 == 0 { rich.text("é ab") } else { rich.bold("ab é ") };
+        }
+        let found = Found::new("abab", false);
+        let marked = rich.marked(&found).expect("found");
+        assert_eq!(marked.plain_text(), rich.plain_text());
+        let pieces: Vec<&str> = marked.spans.iter().filter(|s| s.found).map(|s| s.text.as_str()).collect();
+        assert_eq!(pieces.len(), 400, "each place found is cut where its two spans meet");
+        assert!(pieces.iter().all(|p| *p == "ab"));
+        assert!(marked.spans.iter().filter(|s| !s.found).all(|s| !s.text.contains("ab")));
+        let text = rich.plain_text();
+        let chars: Vec<char> = text.chars().collect();
+        let ranges = found.char_ranges_in(&text);
+        assert_eq!(ranges.len(), 200);
+        assert!(ranges.iter().all(|r| chars[r.clone()].iter().collect::<String>() == "abab"));
     }
 }

@@ -89,7 +89,10 @@ impl Targets {
 /// How far above the baseline glyph `j` is now, as HarfBuzz reads it placing a mark on it: its
 /// own move ([`own_y`]) with those of the glyphs it's cursively joined to, along the chain to a
 /// glyph that isn't (a mark's chain is the mark alone).
-pub(crate) fn height(buf: &[Glyph], j: usize) -> f32 {
+///
+/// Each glyph along the chain is a unit of work: a chain can be as long as the run, and every
+/// mark placed on a glyph of it follows it again. None once the run's work is spent.
+pub(crate) fn height(buf: &[Glyph], j: usize, work: &Work) -> Option<f32> {
     let mut y = own_y(&buf[j]);
     let mut k = j;
     // (A chain joined in a circle, which HarfBuzz would follow for ever, ends where it comes
@@ -102,10 +105,14 @@ pub(crate) fn height(buf: &[Glyph], j: usize) -> f32 {
         if parent >= buf.len() || parent == j {
             break;
         }
+        if !work.spend(1) {
+            return None;
+        }
+        op();
         k = parent;
         y += own_y(&buf[k]);
     }
-    y
+    Some(y)
 }
 
 /// A glyph's move across the line as HarfBuzz keeps it while positioning: a mark's height when
@@ -520,7 +527,7 @@ fn mark(d: &[u8], s: usize, buf: &mut [Glyph], i: usize, lookup: &Lookup, gdef: 
         sub(d, bases, record_at(bases + 2, base_index.checked_mul(classes)?.checked_add(mark_class)?, 2)?)?
     };
     let base_anchor = anchor(d, base_anchor_at)?;
-    let from = height(buf, target);
+    let from = height(buf, target, work)?;
     // (Too far from its glyph for HarfBuzz to keep the link, it's left as it was)
     if !linkable(i, target) {
         return Some(i + 1);
@@ -780,6 +787,43 @@ mod tests {
         assert_eq!(placed(64), (None, 45.0, 500.0));
     }
 
+    /// Letters each joined to the one before, a mark on each: placing a mark reads its letter's
+    /// height along the whole chain behind it, a step for each glyph of it, which the run wasn't
+    /// charged for, so a long run took the square of its letters in steps whatever its work.
+    #[test]
+    fn following_a_cursive_chain_to_place_a_mark_is_charged_to_the_run() {
+        use crate::layout::ops;
+        use crate::testing::{layout, lookup_list};
+        // Mark 9 on base 1: base anchor (250, 500), mark anchor (50, 0)
+        let d = words(&MARK_ON_BASE);
+        let gpos = layout(b"mark", 1, &[0], lookup_list(&[(4, 0, vec![d])]));
+        let t = Table::parse(&gpos).unwrap();
+        let letters = 2000;
+        let run = || {
+            let mut buf: Vec<Glyph> = (0..2 * letters).map(|k| if k % 2 == 0 { glyph(1, BASE) } else { glyph(9, MARK) }).collect();
+            for k in (2..buf.len()).step_by(2) {
+                buf[k].cursive = Some((k - 2, 1.0));
+            }
+            buf
+        };
+        let mut buf = run();
+        let work = Work::new(usize::MAX);
+        let before = ops();
+        apply_lookup(&t, &Gdef::default(), &mut buf, 0, 1, true, &work, false);
+        let taken = ops() - before;
+        // The last mark is on the last letter, as high as every letter before it put it
+        assert_eq!(buf[2 * letters - 1].attach, Some((2 * letters - 2, 200.0, 500.0 + (letters - 1) as f32)));
+        assert!(taken <= 2 * work.spent(), "{taken} steps for {} units of work", work.spent());
+        // With the work a short run has, the marks past it are left where they are
+        let mut buf = run();
+        let work = Work::new(100_000);
+        let before = ops();
+        apply_lookup(&t, &Gdef::default(), &mut buf, 0, 1, true, &work, false);
+        let taken = ops() - before;
+        assert!(taken <= 200_000, "{taken} steps for 100,000 units of work");
+        assert_eq!((buf[1].attach, buf[2 * letters - 1].attach), (Some((0, 200.0, 500.0)), None));
+    }
+
     /// Glyph 1's exit anchor at (500, 100), glyph 2's entry anchor at (0, 0) and its exit
     /// anchor glyph 1's.
     const CURSIVE: [i32; 17] = [1, 14, 2, 0, 22, 28, 22, 1, 2, 1, 2, 1, 500, 100, 1, 0, 0];
@@ -799,7 +843,7 @@ mod tests {
         join(&mut buf, 1, 0);
         buf[0].y_offset += 50.0;
         buf[1].y_offset += 7.0;
-        assert_eq!(height(&buf, 1), 157.0);
+        assert_eq!(height(&buf, 1, &work()), Some(157.0));
         resolve_attachments(&mut buf, false);
         assert_eq!((buf[0].y_offset, buf[1].y_offset), (50.0, 157.0));
     }

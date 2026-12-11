@@ -33,7 +33,7 @@ fn motion(widget: &gtk::DrawingArea, x: f64, y: f64) -> gdk::Event {
 
 #[test]
 fn the_pointer_stays_where_it_is_in_the_window_when_the_widget_is_placed_elsewhere() {
-    gtk::init().expect("GTK starts (a display)");
+    fabric_ui_e2e::start_gtk();
     let seen: Rc<Cell<Option<Vec2>>> = Rc::default();
     let fabric = {
         let seen = seen.clone();

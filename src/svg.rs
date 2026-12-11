@@ -15,6 +15,11 @@
 //!
 //! Not read: dashes, markers, patterns (their fallback colour is used), `<image>`, text on a path,
 //! and filters' work in linear RGB (they work in sRGB, as `color-interpolation-filters="sRGB"`).
+//!
+//! A file may come from anywhere, so what drawing one takes is bounded whatever it says: the
+//! elements read and drawn, how deep they nest, the points its curves and strokes make, the
+//! style rules matched, the pixels painted over each other, and the layers alive at once (the
+//! constants below). Past a bound the rest isn't drawn, or is drawn without its group's effects.
 
 use crate::geom::{Vec2, vec2};
 use crate::images::DecodedImage;
@@ -39,6 +44,21 @@ const MAX_VISITS: usize = 200_000;
 const MAX_LAYERS: usize = 256;
 /// How far a flattened curve strays from the curve, in pixels.
 const TOLERANCE: f32 = 0.2;
+/// What matching `<style>` rules to elements and giving them their declarations may cost (a rule
+/// tried is 1, a declaration given its bytes): past it, elements keep the style they have.
+const MAX_STYLE_WORK: usize = 1 << 24;
+/// What reading the elements drawn may cost, each time one is drawn (its attributes' and text's
+/// bytes, `Node::weight`): past it, nothing more is drawn.
+const MAX_WORK: usize = 1 << 27;
+/// Pixels painted, over all the shapes and layers, for each pixel of the picture, and in all:
+/// past them, what's left isn't drawn.
+const MAX_OVERDRAW: usize = 1024;
+const MAX_PAINTED: usize = 1 << 30;
+/// The most the layers and filter results alive at once may hold, in bytes: groups past it are
+/// drawn without their opacity, filter, clip or mask.
+const MAX_LAYER_BYTES: usize = 1 << 30;
+/// Canvases a filter makes while it works, besides its named results.
+const FILTER_SPARE: usize = 6;
 
 type Matrix = [f32; 6];
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -87,7 +107,23 @@ pub fn rasterize(text: &str, width: u32, height: u32) -> Result<DecodedImage, Sv
     let (w, h) = (width as usize, height as usize);
     let root = &doc.nodes[doc.root];
     let view = view_transform(vb, [0.0, 0.0, width as f32, height as f32], root.attr("preserveAspectRatio").unwrap_or(""));
-    let mut r = Renderer { doc: &doc, w, h, vp: (vb[2], vb[3]), points: MAX_POINTS, stroke_points: MAX_POINTS, font: None, using: Vec::new(), depth: 0, visits: MAX_VISITS, layers: MAX_LAYERS };
+    let mut r = Renderer {
+        doc: &doc,
+        w,
+        h,
+        vp: (vb[2], vb[3]),
+        points: MAX_POINTS,
+        stroke_points: MAX_POINTS,
+        font: None,
+        using: Vec::new(),
+        depth: 0,
+        visits: MAX_VISITS,
+        layers: MAX_LAYERS,
+        work: MAX_WORK,
+        area: (w * h).saturating_mul(MAX_OVERDRAW).min(MAX_PAINTED),
+        alive: 0,
+        most_alive: most_alive(w, h),
+    };
     let mut out: Canvas = vec![[0.0; 4]; w * h];
     r.render(doc.root, view, &Style::default(), &mut out);
     let mut rgba = Vec::with_capacity(w * h * 4);
@@ -117,6 +153,11 @@ struct Node {
     /// Its style properties: attributes, then `<style>` rules, then its `style` attribute.
     props: HashMap<String, String>,
     children: Vec<Child>,
+    /// What reading it costs each time it's drawn: its attributes', style's and text's bytes, and
+    /// its children's count.
+    weight: usize,
+    /// A `filter`'s steps: its primitives, and each one's own children (a merge's nodes).
+    filter_steps: usize,
 }
 
 impl Node {
@@ -151,6 +192,8 @@ impl Doc {
     fn parse(text: &str) -> Option<Doc> {
         let mut nodes: Vec<Node> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
+        // How many elements of each name are open: a closing tag of a name that isn't looks at none
+        let mut open: HashMap<String, usize> = HashMap::new();
         let add_text = |nodes: &mut Vec<Node>, stack: &[usize], s: String| {
             if let Some(&p) = stack.last() {
                 nodes[p].children.push(Child::Text(s));
@@ -180,8 +223,14 @@ impl Doc {
                 if let Some(close) = tag.strip_prefix('/') {
                     let name = local(close.trim());
                     // (To the element it closes, any left open inside it closed too)
-                    if let Some(at) = stack.iter().rposition(|&n| nodes[n].name == name) {
-                        stack.truncate(at);
+                    if open.get(&name).is_some_and(|n| *n > 0)
+                        && let Some(at) = stack.iter().rposition(|&n| nodes[n].name == name)
+                    {
+                        for n in stack.drain(at..) {
+                            if let Some(count) = open.get_mut(&nodes[n].name) {
+                                *count = count.saturating_sub(1);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -191,7 +240,10 @@ impl Doc {
                 let closed = tag.trim_end().ends_with('/');
                 let (name, attrs) = read_tag(tag.trim_end().trim_end_matches('/'));
                 let id = nodes.len();
-                nodes.push(Node { name, attrs, props: HashMap::new(), children: Vec::new() });
+                if !closed {
+                    *open.entry(name.clone()).or_default() += 1;
+                }
+                nodes.push(Node { name, attrs, props: HashMap::new(), children: Vec::new(), weight: 0, filter_steps: 0 });
                 if let Some(&p) = stack.last() {
                     nodes[p].children.push(Child::El(id));
                 }
@@ -214,19 +266,39 @@ impl Doc {
             }
         }
         let rules = parse_css(&css);
+        let mut style_work = MAX_STYLE_WORK;
         let mut ids = HashMap::new();
         for (i, n) in nodes.iter_mut().enumerate() {
             let mut props: HashMap<String, String> = n.attrs.iter().cloned().collect();
             let classes: Vec<&str> = n.attr("class").map(|c| c.split_whitespace().collect()).unwrap_or_default();
-            for r in rules.iter().filter(|r| r.matches(&n.name, n.attr("id"), &classes)) {
-                props.extend(r.decls.iter().cloned());
+            for r in &rules {
+                // (Past what styling may cost, the rules left give nothing more, to this element or any after)
+                let tried = 1 + r.classes.len() * classes.len();
+                let cost = if r.matches(&n.name, n.attr("id"), &classes) { tried + r.weight } else { tried };
+                let Some(left) = style_work.checked_sub(cost) else {
+                    style_work = 0;
+                    break;
+                };
+                style_work = left;
+                if cost > tried {
+                    props.extend(r.decls.iter().cloned());
+                }
             }
             if let Some(s) = n.attr("style") {
                 props.extend(parse_decls(s));
             }
+            let text: usize = n.children.iter().map(|c| if let Child::Text(t) = c { t.len() } else { 0 }).sum();
+            let said: usize = n.attrs.iter().map(|(k, v)| k.len() + v.len() + 8).sum::<usize>() + props.iter().map(|(k, v)| k.len() + v.len() + 8).sum::<usize>();
+            n.weight = 16 + said + text + 4 * n.children.len();
             n.props = props;
             if let Some(id) = n.attr("id") {
                 ids.entry(id.to_string()).or_insert(i);
+            }
+        }
+        for i in 0..nodes.len() {
+            if nodes[i].name == "filter" {
+                let steps = nodes[i].elements().map(|p| 1 + nodes[p].elements().count()).sum();
+                nodes[i].filter_steps = steps;
             }
         }
         Some(Doc { nodes, root, ids })
@@ -305,7 +377,8 @@ fn decode_entities(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let Some(end) = tail.find(';').filter(|e| *e < 12) else {
+        // (An entity is short: its end is looked for only that far, not through all the text after each `&`)
+        let Some(end) = tail.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -345,7 +418,10 @@ struct Rule {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    decls: Vec<(String, String)>,
+    /// Its declarations, shared with the other selectors of its block.
+    decls: std::rc::Rc<[(String, String)]>,
+    /// What giving an element its declarations costs (`MAX_STYLE_WORK`).
+    weight: usize,
 }
 
 impl Rule {
@@ -374,12 +450,13 @@ fn parse_css(css: &str) -> Vec<Rule> {
         if sels.contains('@') {
             continue;
         }
-        let decls = parse_decls(body);
+        let decls: std::rc::Rc<[(String, String)]> = parse_decls(body).into();
+        let weight = decls.iter().map(|(k, v)| k.len() + v.len() + 32).sum();
         for sel in sels.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if sel.contains(|c: char| c.is_whitespace() || ">+~:[".contains(c)) {
                 continue;
             }
-            let mut rule = Rule { tag: None, id: None, classes: Vec::new(), decls: decls.clone() };
+            let mut rule = Rule { tag: None, id: None, classes: Vec::new(), decls: decls.clone(), weight };
             let mut part = String::new();
             let mut kind = ' ';
             let push = |kind: char, part: &str, rule: &mut Rule| match kind {
@@ -611,7 +688,11 @@ fn parse_paint(v: &str) -> Option<Paint> {
     if let Some(r) = v.strip_prefix("url(") {
         let close = r.find(')')?;
         let id = r[..close].trim().trim_matches(|c| c == '"' || c == '\'').trim_start_matches('#').to_string();
-        let fallback = parse_paint(&r[close + 1..]).unwrap_or(Paint::None);
+        // (What's painted when there's no such gradient is a colour, never another gradient)
+        let fallback = match r[close + 1..].trim() {
+            "currentColor" | "currentcolor" => Paint::Current,
+            c => color(c).map_or(Paint::None, Paint::Color),
+        };
         return Some(Paint::Url(id, Box::new(fallback)));
     }
     color(v).map(Paint::Color)
@@ -877,6 +958,18 @@ struct Renderer<'a> {
     /// Elements still to be drawn, and layers (`MAX_VISITS`, `MAX_LAYERS`).
     visits: usize,
     layers: usize,
+    /// What reading the elements drawn may still cost (`MAX_WORK`), and the pixels that may still
+    /// be painted (`MAX_OVERDRAW`).
+    work: usize,
+    area: usize,
+    /// Layers and filter results alive now, and the most that may be (`MAX_LAYER_BYTES`).
+    alive: usize,
+    most_alive: usize,
+}
+
+/// How many canvases of a picture `w` by `h` may be alive at once (`MAX_LAYER_BYTES`).
+fn most_alive(w: usize, h: usize) -> usize {
+    MAX_LAYER_BYTES / (w.max(1) * h.max(1) * std::mem::size_of::<[f32; 4]>())
 }
 
 /// Elements that draw nothing where they are.
@@ -892,10 +985,30 @@ impl Renderer<'_> {
         vec![[0.0; 4]; self.w * self.h]
     }
 
+    /// Takes `cost` from the work left: false, and nothing more is drawn, when there isn't that much.
+    fn spend(&mut self, cost: usize) -> bool {
+        match self.work.checked_sub(cost) {
+            Some(left) => {
+                self.work = left;
+                true
+            }
+            None => {
+                self.work = 0;
+                self.visits = 0;
+                false
+            }
+        }
+    }
+
+    /// Takes what reading `node` costs (`Node::weight`) from the work left.
+    fn charge(&mut self, node: usize) -> bool {
+        self.spend(self.doc.nodes[node].weight)
+    }
+
     fn render(&mut self, node: usize, ctm: Matrix, parent: &Style, out: &mut Canvas) {
         let doc = self.doc;
         let n = &doc.nodes[node];
-        if self.depth >= MAX_DEPTH || self.visits == 0 || NOT_DRAWN.contains(&n.name.as_str()) || n.prop("display") == Some("none") {
+        if self.depth >= MAX_DEPTH || self.visits == 0 || NOT_DRAWN.contains(&n.name.as_str()) || n.prop("display") == Some("none") || !self.charge(node) {
             return;
         }
         self.visits -= 1;
@@ -924,11 +1037,17 @@ impl Renderer<'_> {
         };
         let clip = clip.and_then(|c| doc.get(c)).filter(|&c| doc.nodes[c].name == "clipPath");
         self.depth += 1;
-        let steps = 1 + filter.map_or(0, |f| doc.nodes[f].children.len()) + usize::from(mask.is_some());
-        if (alpha >= 1.0 && filter.is_none() && clip.is_none() && mask.is_none()) || self.layers < steps {
+        let steps = 1 + filter.map_or(0, |f| doc.nodes[f].filter_steps) + usize::from(mask.is_some());
+        // (Each step works over the whole canvas, and the canvases it keeps meanwhile must fit memory)
+        let painted = steps.saturating_mul(self.w * self.h);
+        let canvases = 1 + if filter.is_some() { FILTER_SPARE } else { 0 } + usize::from(mask.is_some());
+        let plain = alpha >= 1.0 && filter.is_none() && clip.is_none() && mask.is_none();
+        if plain || self.layers < steps || self.area < painted || self.alive + canvases > self.most_alive {
             self.contents(node, m, &style, out);
         } else {
             self.layers -= steps;
+            self.area -= painted;
+            self.alive += 1;
             let mut layer = self.blank();
             self.contents(node, m, &style, &mut layer);
             let bbox = if filter.is_some() || clip.is_some() || mask.is_some() { self.bbox(node, IDENTITY) } else { None };
@@ -949,6 +1068,7 @@ impl Renderer<'_> {
                     }
                 }
             }
+            self.alive -= 1;
         }
         self.depth -= 1;
     }
@@ -983,7 +1103,7 @@ impl Renderer<'_> {
                 let t = &doc.nodes[target];
                 let at = mul(m, translate(self.len_x(n.attr("x")), self.len_y(n.attr("y"))));
                 if t.name == "symbol" || t.name == "svg" {
-                    if t.prop("display") != Some("none") {
+                    if t.prop("display") != Some("none") && self.charge(target) {
                         let s = style.inside(t, self.diag());
                         let inner = self.symbol_view(t, n, at);
                         let inner = mul(inner, t.attr("transform").map_or(IDENTITY, parse_transform));
@@ -1127,7 +1247,7 @@ impl Renderer<'_> {
     fn bbox(&mut self, node: usize, m: Matrix) -> Option<[f32; 4]> {
         let doc = self.doc;
         let n = &doc.nodes[node];
-        if self.depth >= MAX_DEPTH || self.visits == 0 {
+        if self.depth >= MAX_DEPTH || self.visits == 0 || !self.charge(node) {
             return None;
         }
         self.visits -= 1;
@@ -1215,19 +1335,23 @@ impl Renderer<'_> {
     }
 
     /// What a paint paints with: None for nothing.
-    fn source(&self, p: &Paint, current: [f32; 4], bbox: Option<[f32; 4]>, m: Matrix) -> Option<Source> {
+    fn source(&mut self, p: &Paint, current: [f32; 4], bbox: Option<[f32; 4]>, m: Matrix) -> Option<Source> {
         match p {
             Paint::None => None,
             Paint::Color(c) => Some(Source::Solid(*c)),
             Paint::Current => Some(Source::Solid(current)),
             Paint::Url(id, fallback) => match self.doc.get(id) {
                 Some(g) if matches!(self.doc.nodes[g].name.as_str(), "linearGradient" | "radialGradient") => self.gradient(g, bbox, m),
-                _ => self.source(fallback, current, bbox, m),
+                _ => match **fallback {
+                    Paint::Color(c) => Some(Source::Solid(c)),
+                    Paint::Current => Some(Source::Solid(current)),
+                    _ => None,
+                },
             },
         }
     }
 
-    fn gradient(&self, g: usize, bbox: Option<[f32; 4]>, m: Matrix) -> Option<Source> {
+    fn gradient(&mut self, g: usize, bbox: Option<[f32; 4]>, m: Matrix) -> Option<Source> {
         let doc = self.doc;
         // It, then the gradients it takes what it doesn't say from
         let mut chain = vec![g];
@@ -1238,7 +1362,15 @@ impl Renderer<'_> {
             chain.push(next);
         }
         let attr = |k: &str| chain.iter().find_map(|&c| doc.nodes[c].attr(k));
+        // (Read each time it paints: its own attributes, those it takes from, and every stop)
+        let read: usize = chain.iter().map(|&c| doc.nodes[c].weight).sum();
+        if !self.spend(read) {
+            return None;
+        }
         let stop_node = chain.iter().copied().find(|&c| doc.nodes[c].elements().any(|s| doc.nodes[s].name == "stop"))?;
+        if !self.spend(doc.nodes[stop_node].elements().map(|s| doc.nodes[s].weight).sum()) {
+            return None;
+        }
         let mut stops: Vec<(f32, [f32; 4])> = Vec::new();
         for s in doc.nodes[stop_node].elements().map(|s| &doc.nodes[s]).filter(|s| s.name == "stop") {
             let off = s.attr("offset").and_then(opacity).unwrap_or(0.0).max(stops.last().map_or(0.0, |l| l.0));
@@ -1305,8 +1437,11 @@ impl Renderer<'_> {
     }
 
     /// The coverage of `polys` (in pixels, y down), anti-aliased.
-    fn coverage(&self, polys: &[&[Vec2]], even_odd: bool) -> Cov {
+    fn coverage(&mut self, polys: &[&[Vec2]], even_odd: bool) -> Cov {
         let (w, h) = (self.w, self.h);
+        if self.area == 0 {
+            return Cov::NONE;
+        }
         let (fw, fh) = (w as f32, h as f32);
         let mut o = Outline::default();
         for poly in polys {
@@ -1322,6 +1457,8 @@ impl Renderer<'_> {
             return Cov::NONE;
         }
         let mask = rasterize_filled(&o, 1.0, 0.0, if even_odd { FillRule::EvenOdd } else { FillRule::NonZero });
+        // (At least a pixel each, so shapes that cover nothing end too)
+        self.area = self.area.saturating_sub((mask.width as usize * mask.height as usize).max(1));
         // The mask's row 0 is at `top` (y up): from the top of the canvas, that's h - top
         let (mx0, my0) = (mask.left as i64, h as i64 - mask.top as i64);
         let (x0, y0) = (mx0.clamp(0, w as i64), my0.clamp(0, h as i64));
@@ -1346,11 +1483,18 @@ impl Renderer<'_> {
         if self.font.is_none() {
             self.font = Some(Font::from_bytes(crate::text::DEFAULT_FONT, 0).ok());
         }
+        let diag = self.diag();
         let Some(Some(font)) = self.font.as_ref() else { return Vec::new() };
-        let mut t = TextLayout { font, runs: Vec::new(), pen: Vec2::ZERO, chunk_start: 0, chunk_x: 0.0, anchor: style.anchor, space_before: true };
-        t.walk(self.doc, node, style, self.diag());
+        let mut t = TextLayout { font, runs: Vec::new(), pen: Vec2::ZERO, chunk_start: 0, chunk_x: 0.0, anchor: style.anchor, space_before: true, work: self.work, points: self.points };
+        t.walk(self.doc, node, style, diag, 0);
         t.end_chunk();
-        t.runs.into_iter().map(|(segs, s, _)| (segs, s)).collect()
+        let (work, points, runs) = (t.work, t.points, t.runs);
+        // (Each piece of outline made is a point taken, here as when it's flattened)
+        (self.points, self.work) = (points, work);
+        if work == 0 {
+            self.visits = 0;
+        }
+        runs.into_iter().map(|(segs, s, _)| (segs, s)).collect()
     }
 
     fn filter(&mut self, src: Canvas, f: usize, bbox: Option<[f32; 4]>, m: Matrix) -> Canvas {
@@ -1386,6 +1530,8 @@ impl Renderer<'_> {
         let (ux, uy) = if prim_obb { (bw, bh) } else { (1.0, 1.0) };
         let (sx, sy) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
         let source = crop(src);
+        // (Named results are kept only while memory has room for them: one left out is the last result instead)
+        let room = self.most_alive.saturating_sub(self.alive + FILTER_SPARE);
         let mut results: HashMap<String, Canvas> = HashMap::new();
         let mut last: Option<Canvas> = None;
         let (cw, ch) = (self.w, self.h);
@@ -1446,8 +1592,10 @@ impl Renderer<'_> {
                 _ => input(p.attr("in")),
             };
             let made = crop(made);
-            if let Some(name) = p.attr("result") {
-                results.insert(name.trim().to_string(), made.clone());
+            if let Some(name) = p.attr("result").map(str::trim)
+                && (results.len() < room || results.contains_key(name))
+            {
+                results.insert(name.to_string(), made.clone());
             }
             last = Some(made);
         }
@@ -1473,11 +1621,17 @@ impl Renderer<'_> {
             if kn.prop("display") == Some("none") {
                 continue;
             }
+            if !self.charge(k) {
+                break;
+            }
             let mut km = mul(cm, kn.attr("transform").map_or(IDENTITY, parse_transform));
             let mut style = base.inside(kn, self.diag());
             // (A `use` in a clip path is of one shape or text)
             if kn.name == "use" {
                 let Some(t) = kn.href().and_then(|id| doc.get(id)) else { continue };
+                if !self.charge(t) {
+                    break;
+                }
                 km = mul(mul(km, translate(self.len_x(kn.attr("x")), self.len_y(kn.attr("y")))), doc.nodes[t].attr("transform").map_or(IDENTITY, parse_transform));
                 style = style.inside(&doc.nodes[t], self.diag());
                 k = t;
@@ -1537,9 +1691,11 @@ impl Renderer<'_> {
         let mut canvas = self.blank();
         let style = Style::default().inside(kn, self.diag());
         self.depth += 1;
+        self.alive += 1;
         for c in kn.elements() {
             self.render(c, cm, &style, &mut canvas);
         }
+        self.alive -= 1;
         self.depth -= 1;
         let inv = invert(m);
         let alpha = kn.prop("mask-type") == Some("alpha");
@@ -1724,6 +1880,10 @@ struct TextLayout<'f> {
     chunk_x: f32,
     anchor: f32,
     space_before: bool,
+    /// The renderer's work and points left (`Renderer::work`, `Renderer::points`), taken from as
+    /// tspans are read and outlines made: past them, the text left isn't laid out.
+    work: usize,
+    points: usize,
 }
 
 impl TextLayout<'_> {
@@ -1747,7 +1907,7 @@ impl TextLayout<'_> {
         self.chunk_start = self.runs.len();
     }
 
-    fn walk(&mut self, doc: &Doc, node: usize, style: &Style, diag: f32) {
+    fn walk(&mut self, doc: &Doc, node: usize, style: &Style, diag: f32, depth: usize) {
         let n = &doc.nodes[node];
         let first = |k: &str| n.attr(k).map(numbers).and_then(|v| v.first().copied());
         let (x, y) = (first("x"), first("y"));
@@ -1776,8 +1936,13 @@ impl TextLayout<'_> {
                     let k = style.font_size / f32::from(self.font.units_per_em().max(1));
                     let mut segs = Vec::new();
                     for ch in s.chars() {
+                        if self.points == 0 {
+                            break;
+                        }
                         let g = self.font.glyph_index(ch);
+                        self.points -= 1;
                         if let Some(o) = self.font.outline(g) {
+                            self.points = self.points.saturating_sub(o.segments.len());
                             let at = |x: f32, y: f32| vec2(self.pen.x + x * k, self.pen.y - y * k);
                             for seg in &o.segments {
                                 segs.push(match *seg {
@@ -1796,11 +1961,16 @@ impl TextLayout<'_> {
                 }
                 Child::El(c) => {
                     let cn = &doc.nodes[*c];
-                    if !matches!(cn.name.as_str(), "tspan" | "a" | "textPath") || cn.prop("display") == Some("none") {
+                    if !matches!(cn.name.as_str(), "tspan" | "a" | "textPath") || cn.prop("display") == Some("none") || depth + 1 >= MAX_DEPTH {
                         continue;
                     }
+                    let Some(left) = self.work.checked_sub(cn.weight) else {
+                        self.work = 0;
+                        return;
+                    };
+                    self.work = left;
                     let s = style.inside(cn, diag);
-                    self.walk(doc, *c, &s, diag);
+                    self.walk(doc, *c, &s, diag, depth + 1);
                 }
             }
         }
@@ -1887,7 +2057,8 @@ fn box_line(src: &[[f32; 4]], out: &mut [[f32; 4]], left: usize, right: usize) {
 
 /// Moved `dx`, `dy` pixels (to the nearest).
 fn offset(c: &Canvas, w: usize, h: usize, dx: f32, dy: f32) -> Canvas {
-    let (dx, dy) = (dx.round() as isize, dy.round() as isize);
+    // (No further than off the canvas: a move past what an isize holds overflowed taking it from a pixel's place)
+    let (dx, dy) = (dx.round().clamp(-(w as f32), w as f32) as isize, dy.round().clamp(-(h as f32), h as f32) as isize);
     let mut out = vec![[0.0; 4]; w * h];
     for y in 0..h as isize {
         let sy = y - dy;
@@ -2138,6 +2309,122 @@ mod tests {
         }
         svg += r##"</defs><use href="#l9"/></svg>"##;
         assert_eq!(pixel(&draw(&svg, 10), 10, 5, 5), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn svg_closing_tags_that_close_nothing_cost_nothing_more() {
+        // Many elements left open, then many closing tags of an element that was never opened: each
+        // read by itself, not by looking through every open element
+        let mut svg = String::from(r#"<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/>"#);
+        svg += &"<g>".repeat(60_000);
+        svg += &"</x>".repeat(400_000);
+        assert_eq!(pixel(&draw(&svg, 10), 10, 5, 5), [255, 0, 0, 255]);
+        // And a closing tag still closes its element and those left open inside it
+        let nested = r#"<svg viewBox="0 0 10 10"><g fill="red"><g fill="blue"><g></g></x></g></g><rect width="10" height="10"/></svg>"#;
+        assert_eq!(pixel(&draw(nested, 10), 10, 5, 5), [0, 0, 0, 255], "the rect is outside both groups");
+        let unclosed = r#"<svg viewBox="0 0 10 10"><g fill="red"><g fill="blue"><a></g><rect width="10" height="10"/></g></svg>"#;
+        assert_eq!(pixel(&draw(unclosed, 10), 10, 5, 5), [255, 0, 0, 255], "closing the inner group closed the a in it");
+    }
+
+    #[test]
+    fn svg_ampersands_that_start_no_entity_are_read_in_one_pass() {
+        let svg = format!(r#"<svg viewBox="0 0 10 10"><title>{}</title><rect width="10" height="10" fill="red"/></svg>"#, "&".repeat(3_000_000));
+        assert_eq!(pixel(&draw(&svg, 10), 10, 5, 5), [255, 0, 0, 255]);
+        assert_eq!(decode_entities("a &amp; b &#65;&#x42; &nope; &lt"), "a & b AB &nope; &lt");
+        assert_eq!(decode_entities("&averyveryverylongname;&amp;"), "&averyveryverylongname;&", "an entity is short");
+    }
+
+    #[test]
+    fn svg_a_rule_for_many_selectors_keeps_one_copy_of_its_declarations() {
+        // 200,000 selectors sharing 200 KB of declarations: 40 GB, were each given its own copy
+        let decls = "fill:red;".to_string() + &"stroke-dasharray:1 2 3 4 5 6 7 8;".repeat(6000);
+        let svg = format!(r#"<svg viewBox="0 0 10 10"><style>{}rect{{{decls}}}</style><rect width="10" height="10"/></svg>"#, "a,".repeat(200_000));
+        assert_eq!(pixel(&draw(&svg, 10), 10, 5, 5), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn svg_style_rules_stop_at_a_limit() {
+        // 5,000 rules for each of 4,000 elements: the first are styled, and past the limit the rest
+        // are drawn as their attributes say
+        let mut svg = String::from(r#"<svg viewBox="0 0 20 10"><style>"#);
+        svg += &".c{fill:red}".repeat(5000);
+        svg += r#"</style><rect class="c" width="10" height="10"/>"#;
+        svg += &r#"<g class="c"/>"#.repeat(4000);
+        svg += r#"<rect class="c" x="10" width="10" height="10"/></svg>"#;
+        let rgba = rasterize(&svg, 20, 10).unwrap().rgba;
+        let at = |x: usize| [rgba[(5 * 20 + x) * 4], rgba[(5 * 20 + x) * 4 + 1], rgba[(5 * 20 + x) * 4 + 2], rgba[(5 * 20 + x) * 4 + 3]];
+        assert_eq!(at(5), [255, 0, 0, 255], "styled by the rules");
+        assert_eq!(at(15), [0, 0, 0, 255], "past the limit: black, as a rect with no fill is");
+    }
+
+    #[test]
+    fn svg_a_paint_of_many_urls_is_one_url_and_what_follows_it() {
+        // (Read one inside the next, 200,000 deep, this overflowed the stack)
+        let svg = format!(r#"<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="{}"/></svg>"#, "url(#a)".repeat(200_000));
+        assert_eq!(pixel(&draw(&svg, 10), 10, 5, 5)[3], 0, "no such gradient, and no colour after it: nothing");
+        assert_eq!(parse_paint("url(#a) red"), Some(Paint::Url("a".into(), Box::new(Paint::Color([1.0, 0.0, 0.0, 1.0])))));
+        assert_eq!(parse_paint("url('#a') currentColor"), Some(Paint::Url("a".into(), Box::new(Paint::Current))));
+        assert_eq!(parse_paint("url(#a)"), Some(Paint::Url("a".into(), Box::new(Paint::None))));
+    }
+
+    #[test]
+    fn svg_tspans_nested_without_end_stop_at_a_depth() {
+        // (Each walked inside the one round it, 50,000 deep, this overflowed the stack)
+        let svg = format!(r#"<svg viewBox="0 0 40 20"><text y="15" font-size="16" fill="red">{}deep{}Hi</text></svg>"#, "<tspan>".repeat(50_000), "</tspan>".repeat(50_000));
+        let rgba = rasterize(&svg, 40, 20).unwrap().rgba;
+        assert!(rgba.as_chunks::<4>().0.contains(&[255, 0, 0, 255]), "the text outside the tspans is still drawn");
+    }
+
+    #[test]
+    fn svg_an_offset_past_any_pixel_moves_everything_away() {
+        for d in ["-1e30", "1e30", "-inf", "inf", "NaN"] {
+            let svg = format!(r#"<svg viewBox="0 0 10 10"><filter id="f" x="-10" y="-10" width="30" height="30"><feOffset dx="{d}" dy="{d}"/></filter><rect width="10" height="10" fill="red" filter="url(#f)"/></svg>"#);
+            let p = pixel(&draw(&svg, 10), 10, 5, 5);
+            // (A move that isn't a number, as one without end times no scale is, moves nothing)
+            assert!(p[3] == 0 || !d.contains("e30"), "{d}: moved off the picture, {p:?}");
+        }
+    }
+
+    #[test]
+    fn svg_elements_long_to_read_stop_being_drawn_at_a_limit() {
+        // An element with a megabyte of attributes, used 400 times: each use reads it again, so
+        // past the limit nothing more is drawn (the blue square over the red one, here)
+        let mut svg = format!(r#"<svg viewBox="0 0 10 10"><defs><rect id="r" width="10" height="10" fill="red" data-long="{}"/></defs>"#, "x".repeat(1 << 20));
+        svg += &r##"<use href="#r"/>"##.repeat(400);
+        svg += r#"<rect width="10" height="10" fill="blue"/></svg>"#;
+        assert_eq!(pixel(&draw(&svg, 10), 10, 5, 5), [255, 0, 0, 255]);
+        // Used a few times, what follows is drawn
+        let few = svg.replacen(&r##"<use href="#r"/>"##.repeat(400), &r##"<use href="#r"/>"##.repeat(4), 1);
+        assert_eq!(pixel(&draw(&few, 10), 10, 5, 5), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn svg_shapes_painted_over_each_other_stop_at_a_limit() {
+        // 3,000 squares each covering the whole picture, then a blue one: more paint than the
+        // picture is given, so the last isn't drawn
+        let mut svg = String::from(r#"<svg viewBox="0 0 8 8">"#);
+        svg += &r#"<rect width="8" height="8" fill="red"/>"#.repeat(3000);
+        svg += r#"<rect width="8" height="8" fill="blue"/></svg>"#;
+        assert_eq!(pixel(&draw(&svg, 8), 8, 4, 4), [255, 0, 0, 255]);
+        let few = svg.replacen(&r#"<rect width="8" height="8" fill="red"/>"#.repeat(3000), &r#"<rect width="8" height="8" fill="red"/>"#.repeat(30), 1);
+        assert_eq!(pixel(&draw(&few, 8), 8, 4, 4), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn svg_merge_nodes_count_as_filter_steps() {
+        // A merge of more nodes than a picture has layers for: drawn without its filter
+        let svg = |nodes: usize| format!(r#"<svg viewBox="0 0 10 10"><filter id="f"><feFlood flood-color="blue" result="b"/><feMerge>{}</feMerge></filter><rect width="10" height="10" fill="red" filter="url(#f)"/></svg>"#, r#"<feMergeNode in="b"/>"#.repeat(nodes));
+        assert_eq!(pixel(&draw(&svg(3), 10), 10, 5, 5), [0, 0, 255, 255], "a few merged: the flood");
+        assert_eq!(pixel(&draw(&svg(MAX_LAYERS + 1), 10), 10, 5, 5), [255, 0, 0, 255], "too many: the shape as it is");
+    }
+
+    #[test]
+    fn svg_layers_alive_at_once_fit_memory_whatever_the_pictures_size() {
+        for side in [1usize, 64, 512, 1024, MAX_SIDE as usize] {
+            let most = most_alive(side, side);
+            assert!(most * side * side * std::mem::size_of::<[f32; 4]>() <= MAX_LAYER_BYTES, "{side}: {most} canvases");
+            assert!(most > FILTER_SPARE + 2, "{side}: room for a filter in a group");
+        }
     }
 
     #[test]

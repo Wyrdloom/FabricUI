@@ -716,16 +716,16 @@ impl Painter {
         self.layers[0].quads.len()
     }
 
-    /// What's been drawn in the background layer since `mark`, each quad with its clip rect: drawn
-    /// again later with `redraw`. Only the font texture's quads (text, shapes, patterns): an image's
-    /// texture may be gone by then.
-    pub(crate) fn drawn_since(&self, mark: usize) -> Vec<(Rect, Quad)> {
-        let mut out = Vec::new();
-        self.layers[0].drawn_from(mark, &mut out);
-        out
+    /// What's been drawn in the background layer since `mark`, each quad with its clip rect, put into
+    /// `out` (emptied first, so a caller asking every frame keeps one allocation): drawn again later
+    /// with `redraw`. Only the font texture's quads (text, shapes, patterns): an image's texture may
+    /// be gone by then.
+    pub(crate) fn drawn_since_into(&self, mark: usize, out: &mut Vec<(Rect, Quad)>) {
+        out.clear();
+        self.layers[0].drawn_from(mark, out);
     }
 
-    /// Draws what `drawn_since` gave in the background layer again.
+    /// Draws what `drawn_since_into` gave in the background layer again.
     pub(crate) fn redraw(&mut self, drawn: &[(Rect, Quad)]) {
         for (clip, q) in drawn {
             self.layers[0].push(*clip, TextureId::FONT, *q);
@@ -763,7 +763,7 @@ impl Painter {
 
     /// What popup area `index` has drawn, each quad with its clip rect, into `out` (emptied
     /// first): drawn again later with `redraw_area`. Only the font texture's quads, as
-    /// `drawn_since`.
+    /// `drawn_since_into`.
     pub(crate) fn area_drawn(&self, index: usize, out: &mut Vec<(Rect, Quad)>) {
         out.clear();
         if let Some(a) = self.areas.get(index) {
@@ -978,6 +978,27 @@ mod tests {
                 assert_eq!(p.finish().0.len(), drawn, "every one in view drawn");
             }
         }
+    }
+
+    /// What's drawn since a mark is given the same into a buffer kept from before (emptied first) as in a new one.
+    #[test]
+    fn what_was_drawn_since_a_mark_is_the_same_into_a_kept_buffer() {
+        let mut p = Painter::default();
+        let clip = Rect::from_min_size(vec2(0.0, 0.0), vec2(100.0, 100.0));
+        let at = |x: f32| Rect::from_min_size(vec2(x, 10.0), vec2(5.0, 5.0));
+        p.rect(LayerId::Background, clip, at(1.0), Color::WHITE, 0.0);
+        let mark = p.background_len();
+        p.rect(LayerId::Background, clip, at(2.0), Color::WHITE, 0.0);
+        p.rect(LayerId::Background, Rect::EVERYTHING, at(3.0), Color::WHITE, 0.0);
+        // (An image's quad is left out of both)
+        p.image(LayerId::Background, clip, TextureId(7), at(4.0), at(0.0), Color::WHITE);
+        let mut fresh = Vec::new();
+        p.drawn_since_into(mark, &mut fresh);
+        let mut kept = vec![(clip, Quad::default()); 5];
+        p.drawn_since_into(mark, &mut kept);
+        let key = |d: &[(Rect, Quad)]| d.iter().map(|(c, q)| (*c, q.rect)).collect::<Vec<_>>();
+        assert_eq!(key(&kept), key(&fresh));
+        assert_eq!(key(&fresh), vec![(clip, [2.0, 10.0, 7.0, 15.0]), (Rect::EVERYTHING, [3.0, 10.0, 8.0, 15.0])]);
     }
 
     #[test]

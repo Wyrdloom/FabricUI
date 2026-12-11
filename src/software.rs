@@ -18,7 +18,7 @@ use crate::context::{FrameOutput, ImageData, LoadedImages};
 use crate::geom::Color;
 use crate::offscreen::{FrameRenderer, ImageFormat, Layer, OffscreenError, target_layout};
 use crate::paint::{DrawCmd, Quad, TextureId};
-use crate::render::{Apply, AtlasKey, apply_update, drawn, image_fits, scissor, to_upload};
+use crate::render::{Apply, AtlasKey, apply_update, drawn, image_fits, region_written, scissor, to_upload};
 use crate::text::{AtlasHeld, AtlasUpdate, Fonts};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -108,6 +108,10 @@ impl SoftwareLayer {
     pub fn apply_atlas_updates(&mut self, updates: &[AtlasUpdate]) {
         let mut guard = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
         for u in updates {
+            // (An atlas larger than a texture is left out, as the GPU's renderer leaves it)
+            if u.size == 0 || u.size > self.max_side {
+                continue;
+            }
             let key = AtlasKey { id: u.atlas, size: u.size, generation: u.generation };
             match apply_update(guard.as_ref().map(|a| (a.of, a.seen)), u) {
                 Apply::Drop => {
@@ -124,8 +128,7 @@ impl SoftwareLayer {
                 }
             }
             let Some(a) = guard.as_mut() else { continue };
-            let (w, h) = (u.region[2].saturating_sub(u.region[0]), u.region[3].saturating_sub(u.region[1]));
-            if w > 0 && h > 0 && u.data.len() >= w as usize * h as usize * 4 {
+            if let Some([w, _]) = region_written(u) {
                 write_rows(&mut a.pixels, a.of.size, u.region, &u.data, w as usize * 4);
             }
         }
@@ -995,6 +998,20 @@ mod tests {
     fn at(pixels: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
         let i = (y * w + x) * 4;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    }
+
+    /// An atlas update made by hand, larger than any texture is, is left out as the GPU's renderer
+    /// leaves it out: its pixels were asked for all the same, and counting them overflowed.
+    #[test]
+    fn an_atlas_update_larger_than_a_texture_is_left_out() {
+        let mut image = SoftwareRenderer::new([4, 4], ImageFormat::Rgba8);
+        let whole = crate::text::test_fonts().atlas_mut().update_since(None).unwrap();
+        for size in [u32::MAX, MAX_SIDE + 1, 0] {
+            let mut update = whole.clone();
+            (update.size, update.region, update.data) = (size, [0, 0, size, size], Vec::new());
+            image.layer(0).apply_atlas_updates(&[update]);
+            assert_eq!(image.layer(0).atlas_held(), None, "{size}");
+        }
     }
 
     #[test]

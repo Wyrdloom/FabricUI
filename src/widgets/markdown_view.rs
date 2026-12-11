@@ -110,15 +110,167 @@ thread_local! {
     /// How many top-level blocks were drawn on this thread, for tests that check those out of
     /// sight aren't.
     pub(crate) static BLOCKS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a top-level block's text was made from its blocks on this thread (for a
+    /// screen reader's group, its height's estimate, or a search), for tests that check it's
+    /// made once and kept.
+    static TEXTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many columns' places were made in tables' rows on this thread (a cell's, or the room
+    /// a row leaves for the columns it has no cells for), for tests that check a row costs what
+    /// it holds.
+    static COLUMNS_PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The heights a document's top-level blocks took when last drawn, by the blocks (where they
-/// are and how many) and the width they were drawn in.
+/// What's kept of a document's top-level blocks between frames, by each block's content
+/// (`content_key`), at the width and text size they were drawn in. By content, never by where
+/// the list of blocks is or how long: another document read into the same place, or a block
+/// changed where it is, keeps nothing of what was there (kept by the list's address and length,
+/// the heights of the blocks before stood for others until they were scrolled to).
 #[derive(Default)]
 struct Heights {
-    key: (usize, usize),
     width: f32,
-    heights: Vec<Option<f32>>,
+    text_size: f32,
+    blocks: std::collections::HashMap<u64, KeptBlock>,
+}
+
+/// What's kept of a block: the height it took when last drawn, its height as estimated before
+/// that, and its text as a screen reader hears it while it's out of sight, each made once.
+#[derive(Clone, Default)]
+struct KeptBlock {
+    height: Option<f32>,
+    estimate: Option<f32>,
+    text: Option<std::sync::Arc<str>>,
+}
+
+impl KeptBlock {
+    /// `block`'s text, made the first time it's asked for.
+    fn text(&mut self, block: &MarkdownBlock) -> std::sync::Arc<str> {
+        self.text
+            .get_or_insert_with(|| {
+                #[cfg(test)]
+                TEXTS_MADE.with(|n| n.set(n.get() + 1));
+                block.plain_text().into()
+            })
+            .clone()
+    }
+}
+
+/// A number for `block`'s content: what it says and how it's laid out (its kind, text, sizes,
+/// fonts, weights, links and what it holds), so two blocks with the same number take the same
+/// room and read the same. Read from the block each frame, one pass over its bytes with nothing
+/// made or copied: what tells a block changed where it is from the one before.
+fn content_key(block: &MarkdownBlock) -> u64 {
+    let mut fold = Fold(0x9E37_79B9_7F4A_7C15);
+    fold.block(block);
+    // (Mixed once more, so nearby contents' numbers are far apart)
+    let mut h = fold.0;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^ (h >> 33)
+}
+
+/// `content_key`'s sum as it's folded together, eight bytes at a time.
+struct Fold(u64);
+
+impl Fold {
+    fn word(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(26) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn text(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        self.word(bytes.len() as u64);
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.word(u64::from_le_bytes(*chunk));
+        }
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.word(u64::from_le_bytes(last));
+        }
+    }
+
+    fn rich(&mut self, rich: &RichText) {
+        self.word(rich.spans.len() as u64 ^ (u64::from(rich.no_wrap) << 63));
+        for span in &rich.spans {
+            self.text(&span.text);
+            let flags = [span.italic, span.underline, span.strikethrough, span.code, span.link_continued, span.link.is_some()];
+            self.word(flags.iter().fold(0, |bits, on| bits << 1 | u64::from(*on)));
+            self.word(span.size.map_or(u64::MAX, |size| u64::from(size.to_bits())));
+            self.word(span.font.map_or(u64::MAX, |font| font.0 as u64));
+            self.word(u64::from(span.weight.unwrap_or(0)) | u64::from(span.heading.unwrap_or(0)) << 16);
+            self.word(u64::from(span.letter_spacing.to_bits()));
+            if let Some(link) = &span.link {
+                self.text(link);
+            }
+        }
+    }
+
+    fn blocks(&mut self, blocks: &[MarkdownBlock]) {
+        self.word(blocks.len() as u64);
+        for block in blocks {
+            self.block(block);
+        }
+    }
+
+    fn block(&mut self, block: &MarkdownBlock) {
+        match block {
+            MarkdownBlock::Heading { level, text } => {
+                self.word(1 | u64::from(*level) << 8);
+                self.rich(text);
+            }
+            MarkdownBlock::Text(text) => {
+                self.word(2);
+                self.rich(text);
+            }
+            MarkdownBlock::Quote(inner) => {
+                self.word(3);
+                self.blocks(inner);
+            }
+            MarkdownBlock::Alert { kind, blocks } => {
+                self.word(4 | (*kind as u64) << 8);
+                self.blocks(blocks);
+            }
+            MarkdownBlock::Table { header, align, rows } => {
+                self.word(5 | (header.len() as u64) << 8);
+                header.iter().for_each(|cell| self.rich(cell));
+                self.word(align.len() as u64);
+                align.iter().for_each(|a| self.word(*a as u64));
+                self.word(rows.len() as u64);
+                for row in rows {
+                    self.word(row.len() as u64);
+                    row.iter().for_each(|cell| self.rich(cell));
+                }
+            }
+            MarkdownBlock::Code { language, title, code } => {
+                self.word(6);
+                self.text(language);
+                self.text(title);
+                self.text(code);
+            }
+            MarkdownBlock::List { start, tight, items } => {
+                self.word(7 | u64::from(*tight) << 8 | u64::from(start.is_some()) << 9);
+                self.word(start.unwrap_or(0));
+                self.word(items.len() as u64);
+                for item in items {
+                    self.word(match item.task {
+                        None => 0,
+                        Some(false) => 1,
+                        Some(true) => 2,
+                    });
+                    self.blocks(&item.blocks);
+                }
+            }
+            MarkdownBlock::Rule => self.word(8),
+            MarkdownBlock::FrontMatter(fields) => {
+                self.word(9 | (fields.len() as u64) << 8);
+                for (key, value) in fields {
+                    self.text(key);
+                    self.text(value);
+                }
+            }
+        }
+    }
 }
 
 /// What a markdown view did this frame (`Ui::markdown_view_response`).
@@ -136,8 +288,8 @@ pub struct MarkdownResponse {
 impl Ui<'_> {
     /// Draws markdown's `blocks` (from `markdown_blocks`) as `style` says, code blocks drawn by
     /// `hooks` when it draws them. A link clicked in it, as written. Blocks far out of sight are
-    /// passed over at their height as last drawn, so keep `blocks` where they are (read once,
-    /// not every frame) for that to hold.
+    /// passed over at their height as last drawn, kept by each block's content: read `blocks`
+    /// once and keep them, not every frame, since reading them is the costly part.
     pub fn markdown_view(&mut self, blocks: &[MarkdownBlock], style: &MarkdownStyle, hooks: &mut dyn MarkdownHooks) -> Option<String> {
         self.markdown_view_response(blocks, style, hooks).clicked
     }
@@ -177,29 +329,40 @@ impl Draw<'_> {
     /// (or as estimated, for a few a frame), with a group naming their text in their place.
     fn top(&mut self, ui: &mut Ui, id: Id, blocks: &[MarkdownBlock]) {
         let mut seen: Heights = ui.ctx.take_state(id);
-        let key = (blocks.as_ptr() as usize, blocks.len());
         let width = ui.available_width();
-        if seen.key != key || (seen.width - width).abs() > 0.5 {
-            seen = Heights { key, width, heights: vec![None; blocks.len()] };
+        let text_size = ui.theme().text_size;
+        if (seen.width - width).abs() > 0.5 || seen.text_size != text_size {
+            seen = Heights { width, text_size, blocks: Default::default() };
         }
+        // What's kept of the blocks there are now: that of blocks gone goes with them
+        let mut kept_now: std::collections::HashMap<u64, KeptBlock> = std::collections::HashMap::with_capacity(blocks.len());
         let clip = ui.clip_rect();
         let spacing = ui.theme().item_spacing.y;
-        let text_size = ui.theme().text_size;
         let mut measured = 0;
         for (k, block) in blocks.iter().enumerate() {
             if k > 0 {
                 self.gap(ui, block, self.style.block_gap);
             }
             let start = ui.cursor();
-            let known = seen.heights[k];
-            let height = known.unwrap_or_else(|| estimate(block, text_size, width));
+            // (Blocks alike share what's kept: they take the same room and read the same)
+            let key = content_key(block);
+            let mut kept = kept_now.get(&key).cloned().or_else(|| seen.blocks.remove(&key)).unwrap_or_default();
+            let known = kept.height;
+            let height = match (known, kept.estimate) {
+                (Some(h), _) | (None, Some(h)) => h,
+                (None, None) => {
+                    let text = kept.text(block);
+                    *kept.estimate.insert(estimate(block, &text, text_size, width))
+                }
+            };
             let away = start.y > clip.max.y + SIGHT_MARGIN || start.y + height < clip.min.y - SIGHT_MARGIN;
             // (One holding what was found is drawn, so where it is is known)
-            let holds_found = self.style.found.as_ref().is_some_and(|f| !f.ranges_in(&block.plain_text()).is_empty());
+            let holds_found = self.style.found.as_ref().is_some_and(|f| !f.ranges_in(&kept.text(block)).is_empty());
             if away && !holds_found && (known.is_some() || measured >= MEASURED_A_FRAME) {
                 let rect = Rect::from_min_size(start, vec2(width, (height - spacing).max(0.0)));
                 ui.reserve(rect);
-                ui.access_node(id.with(("block", k)), rect, Role::Group, &block.plain_text());
+                ui.access_node(id.with(("block", k)), rect, Role::Group, &kept.text(block));
+                kept_now.insert(key, kept);
                 continue;
             }
             if away {
@@ -208,8 +371,10 @@ impl Draw<'_> {
             #[cfg(test)]
             BLOCKS_DRAWN.with(|n| n.set(n.get() + 1));
             ui.push_id(("block", k), |ui| self.block(ui, block));
-            seen.heights[k] = Some(ui.cursor().y - start.y);
+            kept.height = Some(ui.cursor().y - start.y);
+            kept_now.insert(key, kept);
         }
+        seen.blocks = kept_now;
         *ui.ctx.state::<Heights>(id) = seen;
     }
 
@@ -470,11 +635,25 @@ impl Draw<'_> {
                     .collect()
             })
             .collect();
-        let natural: Vec<f32> = (0..cols).map(|c| cells.iter().filter_map(|row| row.get(c)).map(|(_, w)| *w).fold(0.0, f32::max)).collect();
+        // (Each cell looked at once: a row costs the cells it holds, not the columns there are)
+        let mut natural = vec![0.0f32; cols];
+        for row in &cells {
+            for (c, (_, w)) in row.iter().enumerate() {
+                natural[c] = natural[c].max(*w);
+            }
+        }
         // The room for the cells' text: the padding and the gaps between columns taken first
         let room = (ui.available_width() - spacing * (cols - 1) as f32 - pad_x * 2.0 * cols as f32).max(cols as f32 * MIN_COLUMN);
         let widths: Vec<f32> = fit_columns(&natural, room).into_iter().map(|w| w + pad_x * 2.0).collect();
         let table_w: f32 = widths.iter().sum::<f32>() + spacing * (cols - 1) as f32;
+        // Where each column ends, from the table's left: the room a short row leaves for the
+        // columns it has no cells for is kept in one piece, not a place made for each
+        let mut ends = Vec::with_capacity(cols);
+        let mut end = 0.0;
+        for (c, width) in widths.iter().enumerate() {
+            end += width + if c > 0 { spacing } else { 0.0 };
+            ends.push(end);
+        }
         let item_y = theme.item_spacing.y;
         let mut whole: Option<Rect> = None;
         for (r, row) in cells.iter().enumerate() {
@@ -487,12 +666,13 @@ impl Draw<'_> {
                 ui.vertical_sized(table_w, |ui| {
                     ui.frame(bg, 0.0, |ui| {
                         ui.horizontal(|ui| {
-                            for (c, width) in widths.iter().enumerate() {
+                            for (c, ((rich, natural), width)) in row.iter().zip(&widths).enumerate() {
+                                #[cfg(test)]
+                                COLUMNS_PLACED.with(|n| n.set(n.get() + 1));
                                 ui.vertical_sized(*width, |ui| {
                                     // (The column's whole width, whatever its cell holds)
                                     ui.allocate(vec2(*width, 0.0));
                                     ui.add_space(pad_y - item_y);
-                                    let Some((rich, natural)) = row.get(c) else { return };
                                     let inner = width - pad_x * 2.0;
                                     let shown = natural.min(inner);
                                     let lead = match align.get(c).copied().unwrap_or_default() {
@@ -507,23 +687,32 @@ impl Draw<'_> {
                                     ui.add_space(pad_y - item_y);
                                 });
                             }
+                            // The columns after the row's last cell: their room, as empty cells take
+                            let held = row.len().min(cols);
+                            let rest = table_w - held.checked_sub(1).map_or(0.0, |last| ends[last] + spacing);
+                            if held < cols && rest > 0.0 {
+                                #[cfg(test)]
+                                COLUMNS_PLACED.with(|n| n.set(n.get() + 1));
+                                ui.vertical_sized(rest, |ui| {
+                                    ui.allocate(vec2(rest, 0.0));
+                                    ui.add_space(pad_y - item_y);
+                                });
+                            }
                         });
                     })
                 })
             });
-            // (A line under each row, and between its cells)
+            // (A line under each row)
             ui.paint_rect(Rect::from_min_size(vec2(rect.min.x, rect.max.y - 1.0), vec2(rect.width(), 1.0)), theme.separator, 0.0);
-            let mut x = rect.min.x;
-            for width in widths.iter().take(cols - 1) {
-                x += width + spacing / 2.0;
-                ui.paint_rect(Rect::from_min_max(vec2(x - 0.5, rect.min.y), vec2(x + 0.5, rect.max.y)), theme.separator, 0.0);
-                x += spacing / 2.0;
-            }
             whole = Some(whole.map_or(rect, |w| w.union(&rect)));
             ui.add_space(-item_y);
         }
-        // (And round the whole table)
+        // (A line between the columns, down all the rows at once, and one round the whole table)
         if let Some(whole) = whole {
+            for end in ends.iter().take(cols - 1) {
+                let x = whole.min.x + end + spacing / 2.0;
+                ui.paint_rect(Rect::from_min_max(vec2(x - 0.5, whole.min.y), vec2(x + 0.5, whole.max.y)), theme.separator, 0.0);
+            }
             ui.paint_stroke(whole, theme.separator, 0.0, 1.0);
         }
         ui.add_space(item_y);
@@ -552,9 +741,8 @@ fn fit_columns(natural: &[f32], room: f32) -> Vec<f32> {
     widths
 }
 
-/// About how tall `block` draws `width` wide, before it has been.
-fn estimate(block: &MarkdownBlock, text_size: f32, width: f32) -> f32 {
-    let text = block.plain_text();
+/// About how tall `block`, whose text is `text`, draws `width` wide, before it has been.
+fn estimate(block: &MarkdownBlock, text: &str, text_size: f32, width: f32) -> f32 {
     let per_line = (width / (text_size * 0.5)).max(10.0);
     let lines: f32 = text.split('\n').map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum();
     let size = match block {
@@ -680,6 +868,88 @@ mod tests {
         assert!(wrapped.rect.max.x <= 520.0, "and the table fits: {:?}", wrapped.rect);
     }
 
+    /// A table's row costs the cells it holds, not the columns the table has: rows shorter than
+    /// the header keep the room of the columns they lack in one piece, and still lie under the
+    /// header's columns (a header of thousands of columns over thousands of rows of one cell,
+    /// a few kilobytes of markdown, placed a column for each of each row every frame, and the
+    /// window stopped answering).
+    #[test]
+    fn a_tables_short_rows_cost_their_own_cells_not_every_column() {
+        let n = 60;
+        let md = format!("{}\n{}\n{}", "a|".repeat(n), "-|".repeat(n), "| b |\n".repeat(n));
+        let blocks = read(&md);
+        let MarkdownBlock::Table { header, rows, .. } = &blocks[0] else { panic!("{:?}", blocks[0]) };
+        assert_eq!((header.len(), rows.len(), rows[0].len()), (n, n, 1));
+        let mut h = Harness::new(move |ui| {
+            ui.markdown_view(&blocks, &MarkdownStyle::default(), &mut ());
+        });
+        h.set_size(vec2(4000.0, 4000.0)).step();
+        COLUMNS_PLACED.with(|c| c.set(0));
+        h.step();
+        let placed = COLUMNS_PLACED.with(|c| c.get());
+        assert!(placed <= 3 * n, "{placed} columns placed for {n} header cells and {n} rows of one cell");
+        // Every cell is still there, each row's under the header's first column
+        let (heads, cells) = (h.all(Role::Paragraph).into_iter().filter(|p| p.label == "a").collect::<Vec<_>>(), h.all(Role::Paragraph).into_iter().filter(|p| p.label == "b").collect::<Vec<_>>());
+        assert_eq!((heads.len(), cells.len()), (n, n));
+        assert!(cells.iter().all(|c| c.rect.min.x == heads[0].rect.min.x), "the rows' cells are in the first column");
+        assert!(cells.windows(2).all(|w| w[1].rect.min.y > w[0].rect.min.y), "a row under the one before");
+    }
+
+    /// A block out of sight keeps the text a screen reader hears of it, made once: a frame
+    /// drawing the document unchanged makes no block's text again (each frame joined every
+    /// out-of-sight block's text anew, a long file's whole text every frame), and it's still
+    /// what's heard.
+    #[test]
+    fn out_of_sight_blocks_keep_their_text_made_once() {
+        let md: String = (0..400).map(|k| format!("Paragraph number {k} of many.\n\n")).collect();
+        let blocks = read(&md);
+        let mut h = Harness::new(move |ui| {
+            ui.scroll_area("doc", 400.0, |ui| {
+                ui.markdown_view(&blocks, &MarkdownStyle::default(), &mut ());
+            });
+        });
+        h.steps(2);
+        TEXTS_MADE.with(|n| n.set(0));
+        h.steps(3);
+        assert_eq!(TEXTS_MADE.with(|n| n.get()), 0, "kept, not made again");
+        let tree = h.tree().dump();
+        assert!(tree.contains("Paragraph number 399 of many.") && tree.contains("Paragraph number 200 of many."), "out of sight, still read");
+    }
+
+    /// What's kept of a block (its height, its text) is kept for that block's content: another
+    /// block put where it was, the list in the same place and as long, is measured afresh and
+    /// read as itself (kept by where the list is and how long, the block before's height stood
+    /// for it until it was scrolled to: a gap, or text over text).
+    #[test]
+    fn a_block_changed_where_it_is_keeps_nothing_of_the_one_before() {
+        let md: String = (0..400).map(|k| format!("Paragraph number {k} of many.\n\n")).collect();
+        let mut h = Harness::new_state(
+            |ui, blocks: &mut Vec<MarkdownBlock>| {
+                ui.scroll_area("doc", 400.0, |ui| {
+                    ui.markdown_view(blocks, &MarkdownStyle::default(), &mut ());
+                });
+            },
+            read(&md),
+        );
+        // (Every block measured: a few out of sight each frame)
+        h.steps(60);
+        BLOCKS_DRAWN.with(|n| n.set(0));
+        h.step();
+        let steady = BLOCKS_DRAWN.with(|n| n.get());
+        assert!(steady < 120, "{steady} of 400 drawn");
+        let place = h.state().as_ptr();
+        h.state_mut()[300] = read(&"Another paragraph, long enough to take many rows where it's drawn. ".repeat(40)).remove(0);
+        assert_eq!((h.state().as_ptr(), h.state().len()), (place, 400), "the same list, as long");
+        BLOCKS_DRAWN.with(|n| n.set(0));
+        h.step();
+        assert_eq!(BLOCKS_DRAWN.with(|n| n.get()), steady + 1, "the new block is measured");
+        assert!(h.tree().dump().contains("Another paragraph, long enough"), "and read as itself");
+        // The others keep theirs
+        BLOCKS_DRAWN.with(|n| n.set(0));
+        h.step();
+        assert_eq!(BLOCKS_DRAWN.with(|n| n.get()), steady);
+    }
+
     /// Columns that fit keep their widths; otherwise those narrower than an even share keep
     /// theirs and the rest share what's left.
     #[test]
@@ -690,8 +960,6 @@ mod tests {
         assert_eq!(fit_columns(&[100.0, 100.0], 10.0), [MIN_COLUMN, MIN_COLUMN]);
     }
 
-    /// A code block's hook draws it in the app's way, and a link clicked in a list item, a quote
-    /// or a table is given back.
     /// GitHub's alerts: a quote whose first line is `[!WARNING]` (any case) is an alert of that
     /// kind, its title shown and its marker never; another quote is a quote.
     #[test]
@@ -709,6 +977,8 @@ mod tests {
         assert!(tree.contains("Warning") && tree.contains("Releases go out on") && !tree.contains("[!warning]"), "{tree}");
     }
 
+    /// A code block's hook draws it in the app's way, and a link clicked in a list item, a quote
+    /// or a table is given back.
     #[test]
     fn hooks_draw_code_and_links_are_given_back_from_inside_blocks() {
         struct Mine(usize);
@@ -813,3 +1083,4 @@ mod tests {
         assert!(h.tree().dump().contains("Paragraph number 399 of many."), "out of sight, still read");
     }
 }
+

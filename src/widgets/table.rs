@@ -121,10 +121,10 @@ pub struct TableSort {
     pub direction: SortDirection,
 }
 
-/// The cell being drawn, as the cell closure gets it.
 /// What `Ui::table_with_detail` draws under one row: the row, and what draws there.
 pub type RowDetail<'d> = (usize, &'d mut dyn FnMut(&mut Ui));
 
+/// The cell being drawn, as the cell closure gets it.
 #[derive(Copy, Clone, Debug)]
 pub struct TableCell {
     pub row: usize,

@@ -1037,19 +1037,25 @@ impl Ui<'_> {
         }
         let start = self.cursor();
         let w = self.available_width();
-        let bar_rect = Rect::from_min_size(start, vec2(w, theme.row_height + 4.0));
-        self.paint_rect(bar_rect, theme.header_bg, 0.0);
-        self.access_node(id, bar_rect, Role::MenuBar, "");
+        // Titles that don't fit on one row go on to another (they ran on past the bar's end, out of sight): the bar
+        // grows to hold them, drawn behind them once they're placed
+        let first_row = Rect::from_min_size(start, vec2(w, theme.row_height + 4.0));
+        let bg = self.ctx.painter.placeholder(self.layer, self.clip);
+        self.access_node(id, first_row, Role::MenuBar, "");
         let saved = rt(self.ctx).bar.replace(BarFrame { id, ..Default::default() });
         // Its menus keep where focus goes back to in the bar's state as they're drawn (a click
         // on a title): theirs is the one kept, not the one from before them (2026-12-03: Escape
         // on a title, and F10, sent focus where it was before the click)
         self.ctx.state::<BarState>(id).return_focus = st.return_focus;
-        let r = {
-            let mut child = self.child_ui(bar_rect.expand(-2.0), Direction::Horizontal { wrap: false });
+        let (r, used) = {
+            let mut child = self.child_ui(first_row.expand(-2.0), Direction::Horizontal { wrap: true });
             child.access_parent = id;
-            f(&mut child)
+            let r = f(&mut child);
+            (r, child.used_rect())
         };
+        let bar_rect = Rect::from_min_max(start, vec2(start.x + w, (used.max.y + 2.0).max(first_row.max.y)));
+        self.ctx.painter.fill_placeholder(self.layer, bg, bar_rect, theme.header_bg, 0.0);
+        self.set_access_rect(id, bar_rect);
         st.return_focus = self.ctx.state::<BarState>(id).return_focus;
         self.allocate(bar_rect.size());
         let bf = std::mem::replace(&mut rt(self.ctx).bar, saved).unwrap_or_default();
@@ -1165,7 +1171,19 @@ impl Ui<'_> {
             return self.submenu(title, f);
         };
         let galley = self.layout_text(title, theme.text_size, None);
-        let rect = self.allocate(vec2(galley.size.x + theme.button_padding.x * 2.0, theme.row_height));
+        // A title wider than what's left of the bar ends with "…" in it (it ran on past the bar's end), as narrow as
+        // "…" at least; its whole text is its tooltip, and what a screen reader reads
+        let pad = theme.button_padding.x;
+        let natural = galley.size.x + pad * 2.0;
+        let room = match self.layout.dir {
+            Direction::Horizontal { wrap: false } => self.available_width(),
+            _ => self.layout.max_rect.width(),
+        };
+        let least = self.layout_text("\u{2026}", theme.text_size, None).size.x + pad * 2.0;
+        let w = if room.is_finite() && natural > room + 0.5 { room.max(least).min(natural) } else { natural };
+        let cut = w < natural - 0.5;
+        let galley = if cut { self.layout_text_fitted(title, theme.text_size, w - pad * 2.0).0 } else { galley };
+        let rect = self.allocate(vec2(w, theme.row_height));
         let id = self.make_id(("menu", title));
         let menu_id = id.with("menu");
         let bar_rect = self.ctx.state::<BarState>(bar).rect;
@@ -1226,6 +1244,9 @@ impl Ui<'_> {
         let color = if open { theme.button_on.idle.text } else { theme.text };
         self.paint_galley(rect.center() - galley.size * 0.5, &galley, color);
         self.access(&r, Role::MenuItem, title).expanded = Some(open);
+        if cut {
+            self.tooltip(&r, title);
+        }
         if let Some(b) = rt(self.ctx).bar.as_mut() {
             b.titles.push((id, menu_id, title.chars().next().and_then(|c| c.to_lowercase().next())));
         }
@@ -1535,6 +1556,38 @@ mod tests {
         h.click(Role::MenuItem, "View");
         h.click(Role::MenuItem, "View");
         assert!(h.query(Role::Menu, "View").is_none());
+    }
+
+    /// Titles that don't fit along a narrow bar go on to another row of it, the bar growing to hold them and what's
+    /// after it placed below (they ran on past the bar's end, out of sight); a title wider than the whole bar ends with
+    /// "…" in it, its whole text its tooltip and what a screen reader reads.
+    #[test]
+    fn a_narrow_menu_bar_wraps_its_titles_and_ends_one_too_wide_with_an_ellipsis() {
+        const LONG: &str = "Tools for this project's pages, scripts and parts";
+        let mut h = Harness::new(|ui| {
+            ui.menu_bar(|ui| {
+                for t in ["File", "Edit", "View", "Window", "Help", LONG] {
+                    ui.menu(t, |ui| {
+                        ui.menu_item("Item");
+                    });
+                }
+            });
+            ui.button("Body");
+        });
+        h.set_size(vec2(200.0, 400.0)).step();
+        let bar = h.get(Role::MenuBar, "").rect;
+        let titles = h.all(Role::MenuItem);
+        assert_eq!(titles.len(), 6);
+        for t in &titles {
+            assert!(t.rect.max.x <= 200.5 && bar.contains(t.rect.min) && bar.contains(t.rect.max), "{} at {:?} outside the bar {bar:?}", t.label, t.rect);
+        }
+        assert!(titles.iter().any(|t| t.rect.min.y > titles[0].rect.max.y), "on more than one row: {titles:?}");
+        assert!(h.get(Role::Button, "Body").rect.min.y >= bar.max.y, "what's after it below it");
+        assert_eq!(h.get(Role::MenuItem, LONG).description.as_deref(), Some(LONG), "its whole text as its tooltip");
+        assert_eq!(h.get(Role::MenuItem, "File").description, None, "one that fits is left whole");
+        // Its menu opens under its own row
+        h.click(Role::MenuItem, LONG);
+        assert!(h.get(Role::Menu, LONG).rect.min.y >= h.get(Role::MenuItem, LONG).rect.max.y);
     }
 
     #[test]

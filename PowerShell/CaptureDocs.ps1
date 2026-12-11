@@ -40,24 +40,27 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Website) { $Website = $env:WYRDLOOM_WEBSITE }
-if (-not $Website -or -not (Test-Path (Join-Path $Website 'webapp/root_files'))) {
+# (Paths as they are: a folder named with [ ] is never read as a wildcard)
+if (-not $Website -or -not (Test-Path -LiteralPath (Join-Path $Website 'webapp/root_files'))) {
     throw "Give -Website (or set WYRDLOOM_WEBSITE): where the Wyrdloom website's repository is checked out."
 }
-$Website = (Resolve-Path $Website).Path
+$Website = (Resolve-Path -LiteralPath $Website).Path
 foreach ($tool in 'cargo', 'ffmpeg', 'magick') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool isn't installed." }
 }
 $work = Join-Path $HOME '.cache/fabric-ui-docs'
-if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 
-Push-Location $root
+# (Back with Set-Location -LiteralPath: Pop-Location reads [ ] in a folder's name as a wildcard, 2026-12-10)
+$startedIn = (Get-Location).ProviderPath
+Set-Location -LiteralPath $root
 try {
     cargo build --release --example docs
     if ($LASTEXITCODE) { throw 'The docs example did not build.' }
     & (Join-Path $root 'target/release/examples/docs') $work @Only
     if ($LASTEXITCODE) { throw 'The docs example failed.' }
 } finally {
-    Pop-Location
+    Set-Location -LiteralPath $startedIn
 }
 
 $public = Join-Path $Website 'webapp/root_files'
@@ -69,32 +72,32 @@ $dest = @{
 $dest.Values | ForEach-Object { New-Item -ItemType Directory -Force -Path $_ | Out-Null }
 
 $made = @{ img = @(); video = @(); code = @() }
-foreach ($ppm in Get-ChildItem (Join-Path $work 'img') -Filter '*.ppm') {
+foreach ($ppm in Get-ChildItem -LiteralPath (Join-Path $work 'img') -Filter '*.ppm') {
     $to = Join-Path $dest.img "$($ppm.BaseName).webp"
     magick $ppm.FullName -define webp:lossless=true $to
     if ($LASTEXITCODE) { throw "Converting $($ppm.Name) failed." }
     $made.img += "$($ppm.BaseName).webp"
 }
-foreach ($mp4 in Get-ChildItem (Join-Path $work 'video') -Filter '*.mp4') {
-    Copy-Item $mp4.FullName (Join-Path $dest.video $mp4.Name) -Force
+foreach ($mp4 in Get-ChildItem -LiteralPath (Join-Path $work 'video') -Filter '*.mp4') {
+    Copy-Item -LiteralPath $mp4.FullName -Destination (Join-Path $dest.video $mp4.Name) -Force
     magick (Join-Path $work "video/$($mp4.BaseName).ppm") -define webp:lossless=true (Join-Path $dest.video "$($mp4.BaseName).webp")
     if ($LASTEXITCODE) { throw "Converting $($mp4.BaseName)'s poster failed." }
     $made.video += $mp4.Name, "$($mp4.BaseName).webp"
 }
-foreach ($rs in Get-ChildItem (Join-Path $work 'code') -Filter '*.rs') {
-    Copy-Item $rs.FullName (Join-Path $dest.code $rs.Name) -Force
+foreach ($rs in Get-ChildItem -LiteralPath (Join-Path $work 'code') -Filter '*.rs') {
+    Copy-Item -LiteralPath $rs.FullName -Destination (Join-Path $dest.code $rs.Name) -Force
     $made.code += $rs.Name
 }
 
 # What no example makes any more goes (only when every shot was made)
 if (-not $Only) {
     foreach ($kind in 'img', 'video') {
-        Get-ChildItem $dest[$kind] -File | Where-Object { $made[$kind] -notcontains $_.Name } | ForEach-Object {
+        Get-ChildItem -LiteralPath $dest[$kind] -File | Where-Object { $made[$kind] -notcontains $_.Name } | ForEach-Object {
             Write-Host "Removed $($_.Name), which no example makes now"
-            Remove-Item $_.FullName
+            Remove-Item -LiteralPath $_.FullName
         }
     }
 }
-Get-ChildItem $dest.code -File | Where-Object { $made.code -notcontains $_.Name } | Remove-Item
+Get-ChildItem -LiteralPath $dest.code -File | Where-Object { $made.code -notcontains $_.Name } | Remove-Item
 
 Write-Host "Fabric UI docs: $($made.img.Count) pictures, $($made.video.Count / 2) videos and $($made.code.Count) code files in $public"

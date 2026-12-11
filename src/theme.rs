@@ -571,9 +571,10 @@ impl Theme {
 
     /// The theme with every size and space scaled by `factor`: text, padding, spacing, row
     /// heights, indents, radii, scroll bars and the focus ring, so a larger text size keeps
-    /// widgets in proportion.
+    /// widgets in proportion. A factor is kept between a tenth and a hundred, and one that isn't a number or is
+    /// infinite changes nothing (sizes that aren't numbers can't be laid out).
     pub fn scaled(&self, factor: f32) -> Theme {
-        let f = factor.max(0.1);
+        let f = if factor.is_finite() { factor.clamp(0.1, 100.0) } else { 1.0 };
         Theme {
             text_size: self.text_size * f,
             small_text_size: self.small_text_size * f,
@@ -936,6 +937,24 @@ pub(crate) mod tests {
             assert!(contrast(c.border, c.bg) >= 3.0, "{v:?} stripe: {}", contrast(c.border, c.bg));
         }
         assert!(contrast(t.badge.text, t.badge.bg) >= 4.5, "badge: {}", contrast(t.badge.text, t.badge.bg));
+    }
+
+    #[test]
+    fn a_scale_that_is_not_one_leaves_sizes_a_ui_can_be_laid_out_in() {
+        let t = Theme::dark();
+        for factor in [f32::INFINITY, f32::NAN, f32::MAX, -3.0, 0.0] {
+            let scaled = t.scaled(factor);
+            assert!(scaled.text_size.is_finite() && scaled.text_size > 0.0 && scaled.row_height.is_finite(), "{factor}: {}", scaled.text_size);
+            let mut h = crate::Harness::new_state(|ui, v: &mut f32| {
+                ui.heading("Lights");
+                ui.button("Save");
+                ui.slider(v, 0.0..=1.0, "Level");
+            }, 0.5);
+            h.ctx().theme = scaled;
+            h.step();
+            let r = h.get(crate::Role::Button, "Save").rect;
+            assert!(r.min.x.is_finite() && r.max.y.is_finite(), "{factor}: {r:?}");
+        }
     }
 
     #[test]

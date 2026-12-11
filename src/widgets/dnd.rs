@@ -43,6 +43,16 @@ pub(crate) struct DragState {
     places: Vec<Rect>,
     /// Dropped from the keyboard this frame.
     drop_now: bool,
+    /// How big what the app drew following the pointer (`Ui::drag_ghost`) was last frame, whole (what in it was
+    /// narrowed to fit the room counted): it's placed where that fits in the window.
+    ghost_size: crate::geom::Vec2,
+}
+
+/// Where what follows the pointer at `p`, `size` big, goes: below it and to its right, moved left and up as far as
+/// it takes to stay in `window`, never past its left or top.
+fn ghost_at(p: crate::geom::Vec2, size: crate::geom::Vec2, window: Rect) -> crate::geom::Vec2 {
+    let at = p + vec2(12.0, 8.0);
+    vec2(at.x.min(window.max.x - size.x).max(window.min.x), at.y.min(window.max.y - size.y).max(window.min.y))
 }
 
 /// Where what's dragged from the keyboard is drawn: over the place it's over, or where it was
@@ -174,12 +184,17 @@ pub(crate) fn end_frame(ctx: &mut Context) {
     draw_label(ctx, &label, p);
 }
 
-/// The dragged widget's label drawn by point `p`, above everything.
+/// The dragged widget's label drawn by point `p`, above everything: kept in the window, a label wider than it wrapping
+/// (it ran on past the window's edge).
 fn draw_label(ctx: &mut Context, label: &str, p: crate::geom::Vec2) {
     let theme = ctx.theme.clone();
-    let g = ctx.fonts.layout(if label.is_empty() { " " } else { label }, crate::text::FontId::DEFAULT, theme.text_size, None);
     let pad = theme.button_padding;
-    let r = Rect::from_min_size(p + vec2(12.0, 8.0), g.size + pad * 2.0);
+    let window = ctx.window_rect().unwrap_or(Rect::EVERYTHING);
+    let most = window.width() - pad.x * 2.0;
+    let wrap = (most.is_finite() && most > 0.0).then_some(most);
+    let g = ctx.fonts.layout(if label.is_empty() { " " } else { label }, crate::text::FontId::DEFAULT, theme.text_size, wrap);
+    let size = g.size + pad * 2.0;
+    let r = Rect::from_min_size(ghost_at(p, size, window), size);
     let area = ctx.painter.begin_area(DND.with("ghost"), true);
     ctx.painter.rect(LayerId::Tooltip, Rect::EVERYTHING, r, theme.popup_bg.alpha(0.92), theme.radius);
     ctx.painter.rect_stroke(LayerId::Tooltip, Rect::EVERYTHING, r, theme.accent, theme.radius, 1.0);
@@ -234,19 +249,32 @@ impl Ui<'_> {
         }
         let at = if st.keyboard { Some(keyboard_point(st)) } else { self.ctx.input.pointer };
         let Some(p) = at else { return };
-        drag(self.ctx).ghost_drawn = true;
+        let st = drag(self.ctx);
+        let last = st.ghost_size;
+        st.ghost_drawn = true;
         let theme = self.theme().clone();
         let pad = theme.button_padding;
-        let room = Rect::from_min_size(p + vec2(12.0, 8.0) + pad, vec2(4096.0, 4096.0));
-        self.popup_area_at(DND.with("ghost"), room, false, true, |ui| {
+        // Placed where it fits in the window as last drawn, in the room from there to the window's edge (what's in it
+        // ran on past the window's edge); what in it is narrowed to that room is counted in its size for next frame
+        let window = self.ctx.window_rect().unwrap_or(Rect::EVERYTHING);
+        let at = ghost_at(p, last, window) + pad;
+        let room = Rect::from_min_max(at, vec2((window.max.x - pad.x).min(at.x + 4096.0).max(at.x + 1.0), at.y + 4096.0));
+        let outer = super::containers::narrowed_begin(self.ctx);
+        let size = self.popup_area_at(DND.with("ghost"), room, false, true, |ui| {
             let bg = ui.ctx.painter.placeholder(LayerId::Popup, Rect::EVERYTHING);
             ui.horizontal(add);
             let used = ui.used_rect();
             let frame = Rect::from_min_max(used.min - pad, used.max + pad);
             ui.ctx.painter.fill_placeholder(LayerId::Popup, bg, frame, theme.popup_bg.alpha(0.92), theme.radius);
             ui.ctx.painter.rect_stroke(LayerId::Popup, Rect::EVERYTHING, frame, theme.accent, theme.radius, 1.0);
-            ((), frame)
+            (frame.size(), frame)
         });
+        let narrowed = super::containers::narrowed_end(self.ctx, outer);
+        let size = vec2(size.x + narrowed, size.y);
+        if (size - last).length() > 0.5 {
+            drag(self.ctx).ghost_size = size;
+            self.ctx.output.needs_repaint = true;
+        }
     }
 
     /// `drop_target` without its highlight: for a target that shows where a drop would go
@@ -506,6 +534,40 @@ mod tests {
         assert!(h.state().clicked.is_empty(), "a cancelled drag is no click either");
         h.click(Role::Button, "Apples");
         assert_eq!(h.state().clicked, vec!["Apples"], "the next press clicks");
+    }
+
+    /// What follows the pointer to the window's edge stays in the window (it ran on past it): moved left as far as it
+    /// takes, so a label that fits the window shows whole, one wider than it wrapping (the dragged widget's label) or
+    /// ending with "…" (one the app draws).
+    #[test]
+    fn what_follows_the_pointer_to_the_windows_edge_stays_in_the_window() {
+        const LONG: &str = "3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47.md in .taskproxy/pages, and more besides";
+        const MIDDLING: &str = "Moved to another list";
+        for (app_drawn, label) in [(false, LONG), (true, LONG), (true, MIDDLING)] {
+            let mut h = Harness::new(move |ui| {
+                let r = ui.button("Item");
+                // (Named for what it carries: the label drawn following the pointer)
+                ui.access(&r, Role::Button, LONG);
+                if ui.drag_source(&r, 1u32) && app_drawn {
+                    ui.drag_ghost(|ui| {
+                        ui.label(label);
+                    });
+                }
+            });
+            h.ctx().set_separate_popups(true);
+            h.set_size(vec2(300.0, 300.0)).step();
+            let from = h.get(Role::Button, LONG).rect.center();
+            h.drag_hold(from, vec2(290.0, 280.0));
+            h.steps(2);
+            let window = crate::geom::Rect::from_min_size(vec2(0.0, 0.0), vec2(300.0, 300.0));
+            let ghost = h.output().popups.iter().find(|p| p.id == super::DND.with("ghost")).expect("drawn").rect;
+            assert!(window.contains(ghost.min) && ghost.max.x <= 300.5 && ghost.max.y <= 300.5, "{label}: {ghost:?}");
+            if app_drawn {
+                let shown = h.get(Role::Label, label);
+                assert!(shown.rect.max.x <= 300.5, "{label}: {:?}", shown.rect);
+                assert_eq!(shown.description.is_none(), label == MIDDLING, "{label}: whole when it fits the window");
+            }
+        }
     }
 
     #[test]

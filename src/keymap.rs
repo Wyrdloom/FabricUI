@@ -22,7 +22,13 @@ pub struct KeyChord {
 }
 
 impl KeyChord {
-    pub fn new(mods: Modifiers, key: Key) -> KeyChord {
+    /// `key` with `mods` held, as an adapter gives them for a key pressed or as a binding is written. Off macOS,
+    /// Control is the key shortcuts use (`Modifiers::command`), so Control held with it says nothing more and is left
+    /// out: the keys pressed and the same keys written are one chord, written once ("Ctrl+S").
+    pub fn new(mut mods: Modifiers, key: Key) -> KeyChord {
+        if mods.command && !cfg!(target_os = "macos") {
+            mods.ctrl = false;
+        }
         KeyChord { mods, key }
     }
 
@@ -70,7 +76,7 @@ impl KeyChord {
                 _ => return None,
             }
         }
-        Some(KeyChord { mods, key: key_named(last)? })
+        Some(KeyChord::new(mods, key_named(last)?))
     }
 }
 
@@ -381,6 +387,25 @@ mod tests {
         assert_eq!(Binding::parse("Alt+["), Some(Binding::key(Modifiers::ALT, Key::BracketLeft)));
         assert_eq!(Binding::parse("Hyper+F"), None);
         assert_eq!(Binding::parse("A B C"), None, "at most two chords");
+    }
+
+    /// A binding made from the modifiers held as a key was pressed is the one written with those keys. Off macOS
+    /// Control is the key shortcuts use, so the modifiers held say both: kept as both, a binding set by pressing
+    /// Ctrl+S was written "Control+Ctrl+S", and was never the same as Ctrl+S, so no conflict with it was found.
+    #[test]
+    fn a_binding_made_from_the_keys_pressed_is_the_one_written_with_them() {
+        let held = Modifiers { ctrl: true, ..Modifiers::COMMAND };
+        let pressed = Binding::key(held, Key::S);
+        if cfg!(target_os = "macos") {
+            assert_eq!(pressed.to_string(), "Control+Ctrl+S", "Control and Command are two keys there");
+            return;
+        }
+        assert_eq!(pressed, Binding::parse("Ctrl+S").unwrap());
+        assert_eq!(pressed.to_string(), "Ctrl+S");
+        assert_eq!(keymap().conflicts("new", "everywhere", &pressed), ["save"]);
+        assert_eq!(Binding::parse("Control+Ctrl+S"), Binding::parse("Ctrl+S"), "one saved with both reads as it");
+        let mut k = keymap();
+        assert_eq!(k.press(&["files"], held, Key::S, 0.0), Press::Action(String::from("save")), "and is pressed by them");
     }
 
     #[test]

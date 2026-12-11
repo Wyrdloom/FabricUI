@@ -115,6 +115,55 @@ fn scroll_for(want: Rect, view: Rect, seen: Rect, offset: f32, max_offset: f32) 
 #[derive(Default)]
 struct FittedWidths(Vec<f32>);
 
+/// While one of `fitted_boxes`' boxes is drawn: the most a widget in it was narrowed by to fit the room it had (text
+/// ended with "…" or wrapped), which the box needs on top of what it took to show it whole. Kept in memory at
+/// `NATURAL` only while a box is drawn.
+#[derive(Default)]
+struct Narrowed(f32);
+
+/// Where `Narrowed` is kept.
+fn natural_id() -> Id {
+    Id::new("fabric-ui narrowed in a fitted box")
+}
+
+/// What one measuring what's drawn in it put aside: the one round it, if any (`narrowed_end` puts it back).
+pub(crate) struct NarrowedOuter(Option<Box<dyn std::any::Any + Send>>);
+
+/// Starts hearing `note_narrowed` from what's drawn next, for a container sized to what's in it (what's drawn in it
+/// fits itself to the room it's given, so what it took is the room, not what it needs).
+pub(crate) fn narrowed_begin(ctx: &mut crate::context::Context) -> NarrowedOuter {
+    NarrowedOuter(ctx.memory.data.insert(natural_id(), Box::new(Narrowed::default())))
+}
+
+/// The most a widget drawn since `narrowed_begin` was narrowed by, the one round it heard again.
+pub(crate) fn narrowed_end(ctx: &mut crate::context::Context, outer: NarrowedOuter) -> f32 {
+    let narrowed = ctx.memory.data.remove(&natural_id()).and_then(|b| b.downcast::<Narrowed>().ok()).map_or(0.0, |n| n.0);
+    if let Some(outer) = outer.0 {
+        ctx.memory.data.insert(natural_id(), outer);
+    }
+    narrowed
+}
+
+impl Ui<'_> {
+    /// A widget drawn `shown` wide that is `natural` wide with room to spare (its text cut short with "…", or
+    /// wrapped): told to a fitted box being drawn round it, which takes what the widget took as its width (a widget
+    /// fitted to the room it's given would otherwise keep the box in that room, never moving it where it shows whole).
+    pub(crate) fn note_narrowed(&mut self, natural: f32, shown: f32) {
+        let more = natural - shown;
+        if more > 0.5
+            && let Some(n) = self.ctx.memory.data.get_mut(&natural_id()).and_then(|b| b.downcast_mut::<Narrowed>())
+        {
+            n.0 = n.0.max(more);
+        }
+    }
+
+    /// Whether a fitted box is being drawn round what's drawn now, so `note_narrowed` is heard (a widget measures
+    /// its natural width for it only then).
+    pub(crate) fn measuring_natural(&self) -> bool {
+        self.ctx.memory.data.contains_key(&natural_id())
+    }
+}
+
 /// The Tab stops a section's or tree row's body placed when it was last drawn open, and the
 /// widget focused in it then when that isn't one (a menu's item, its menu opened from a widget
 /// in it); kept at its id `.with("body")` only while there are any.
@@ -184,15 +233,19 @@ impl Ui<'_> {
             let inner = Rect::from_min_max(vec2(x + pad, y + pad), vec2(x + room - pad, y + pad + 1e5));
             let node = self.next_id();
             self.access_node(node, Rect::from_min_size(vec2(x, y), vec2(room, 0.0)), Role::Group, "");
+            // (What's in it fits itself to the room it's given, its text ending with "…" or wrapping; what it was
+            // narrowed by is told here, so the box takes its whole width, not the room it was given)
+            let outer = narrowed_begin(self.ctx);
             let used = {
                 let mut child = self.child_ui(inner, Direction::Vertical);
                 child.access_parent = node;
                 child.push_id(("box", at), |ui| f(at, ui));
                 child.used_rect()
             };
+            let narrowed = narrowed_end(self.ctx, outer);
             let (w, h) = if used.min.x.is_finite() { (used.max.x - inner.min.x, used.max.y - inner.min.y) } else { (0.0, 0.0) };
-            // With room to spare it took what it needs; filling the room, it needs that at least
-            let measured = if w < inner.width() - 0.5 { w } else { w.max(*known) };
+            // With room to spare it took what it needs; filling the room, or narrowed to fit it, it needs that at least
+            let measured = if narrowed <= 0.0 && w < inner.width() - 0.5 { w } else { (w + narrowed).max(*known) };
             if (measured - *known).abs() > 0.5 {
                 *known = measured;
                 changed = true;
@@ -252,7 +305,19 @@ impl Ui<'_> {
             }
             // Titles are in the heading font, and in capitals spaced out when headings are
             let g = self.layout_titled(t, theme.text_size);
+            // (A title wider than its bar ends with "…": it ran on past the panel. A screen reader reads all of it)
+            let room = w - pad * 2.0;
+            let cut = room.is_finite() && room > 0.0 && g.size.x > room + 0.5;
+            if cut {
+                self.note_narrowed(g.size.x, room);
+            }
+            let g = if cut { self.layout_titled_fitted(t, theme.text_size, room).0 } else { g };
             self.paint_galley(vec2(bar.min.x + pad, bar.center().y - g.size.y * 0.5), &g, theme.strong_text);
+            // (Its whole text the bar's tooltip when cut, and the panel's description to a screen reader)
+            if cut {
+                let r = self.interact(bar, node, Sense::HOVER);
+                self.tooltip(&r, t);
+            }
             top = start.y + h + pad;
         }
         let inner = Rect::from_min_max(vec2(start.x + pad, top), vec2(start.x + w - pad, top + 1e5));
@@ -352,9 +417,18 @@ impl Ui<'_> {
         let a = theme.text_size * 0.5;
         let arrow = Rect::from_min_size(vec2(row.min.x + 4.0, row.center().y - a * 0.5), vec2(a, a));
         self.ctx.painter.triangle(self.layer, self.clip, arrow, theme.weak_text, open);
-        let g = self.layout_text(title, theme.text_size, None);
+        // (A title wider than its row ends with "…", its whole text the header's tooltip: it ran on past the row)
+        let room = row.max.x - arrow.max.x - 8.0 - 4.0;
+        let (g, cut) = self.layout_text_fitted(title, theme.text_size, room);
+        if cut && self.measuring_natural() {
+            let whole = self.layout_text(title, theme.text_size, None).size.x;
+            self.note_narrowed(whole, room);
+        }
         self.paint_galley(vec2(arrow.max.x + 8.0, row.center().y - g.size.y * 0.5), &g, theme.strong_text);
         self.access(&header, Role::Button, title).expanded = Some(open);
+        if cut {
+            self.tooltip(&header, title);
+        }
         // (Its body's ids from its own, so opening or shutting it doesn't move the ids of the
         // widgets after it)
         let body = self.section_body(id, id, open, |ui| ui.with_access_parent(id, |ui| ui.push_id(id, |ui| ui.indent(f))));
@@ -683,6 +757,51 @@ mod tests {
         assert!(third.min.y > short.max.y, "wrapped onto another row when narrow: {short:?} {third:?}");
     }
 
+    /// A box whose widget fits itself to the room it's given (a button, label or heading ending with "…", a
+    /// checkbox's label or wrapped text wrapping, a combo in a row) still takes the widget's whole width: one whose text
+    /// grows past what's left of its row goes to a row of its own, where it shows whole, rather than staying cut short
+    /// beside the others (it took the room it was given as its width, and kept it).
+    #[test]
+    fn a_fitted_box_whose_widget_fits_itself_to_its_room_still_moves_where_it_shows_whole() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        const WIDE: &str = "Only the tasks of this project and its parts";
+        for kind in 0..6 {
+            let mut h = Harness::new_state(
+                move |ui: &mut crate::ui::Ui, text: &mut &'static str| {
+                    let text = *text;
+                    let bg = ui.theme().group_bg;
+                    ui.fitted_boxes("filters", 2, bg, None, |at, ui| {
+                        if at == 0 {
+                            ui.button("Filters on this side");
+                            return;
+                        }
+                        match kind {
+                            0 => drop(ui.button(text)),
+                            1 => drop(ui.label(text)),
+                            2 => drop(ui.heading(text)),
+                            3 => drop(ui.checkbox(&mut false, text)),
+                            4 => drop(ui.wrapped_label(text)),
+                            _ => drop(ui.horizontal(|ui| ui.combo(text, &mut 0, &["One"]))),
+                        }
+                    });
+                },
+                "Mine",
+            );
+            h.set_size(crate::geom::vec2(400.0, 400.0)).steps(2);
+            let first = h.get(Role::Button, "Filters on this side").rect;
+            let roles = [Role::Button, Role::Label, Role::Heading, Role::CheckBox, Role::Label, Role::ComboBox];
+            let short = h.get(roles[kind], "Mine").rect;
+            assert!((short.min.y - first.min.y).abs() < 20.0, "kind {kind}: a short one beside the first: {short:?}");
+            *h.state_mut() = WIDE;
+            h.steps(4);
+            let node = h.get(roles[kind], WIDE);
+            assert!(node.rect.min.y > first.max.y, "kind {kind} on a row of its own: {:?} after {first:?}", node.rect);
+            assert_eq!(node.description, None, "kind {kind} shown whole, not ending with \u{2026}");
+            assert!(node.rect.height() < 40.0, "kind {kind} on one line: {:?}", node.rect);
+        }
+    }
+
     /// Content wider than the room scrolls sideways with the wheel's sideways turn (or Shift with
     /// the wheel), clipped to the room, and content that fits doesn't move.
     #[test]
@@ -899,6 +1018,33 @@ mod tests {
         assert_eq!(h.ctx().open_sections().len(), 1);
     }
 
+    /// A panel's title and a section's wider than what holds them end with "…" inside it (they ran on past it):
+    /// no letter is drawn past the window's edge, a screen reader reads each whole, and the section's is its
+    /// header's tooltip.
+    #[test]
+    fn a_panels_and_a_sections_title_wider_than_their_room_stay_inside_it() {
+        use crate::access::Role;
+        use crate::harness::Harness;
+        use crate::paint::kind;
+        const LONG: &str = "3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47.md in .taskproxy/pages";
+        let mut h = Harness::new(|ui| {
+            ui.panel(LONG, |ui| {
+                ui.label("in it");
+            });
+            ui.collapsing(LONG, false, |ui| {
+                ui.label("under it");
+            });
+            ui.collapsing("Short", false, |_| {});
+        });
+        h.set_size(vec2(160.0, 300.0)).step();
+        let glyphs: Vec<[f32; 4]> = h.output().quads.iter().filter(|q| q.kind == kind::GLYPH).map(|q| q.rect).collect();
+        assert!(glyphs.len() > 20, "the titles are drawn");
+        assert!(glyphs.iter().all(|r| r[2] <= 160.5), "a letter past the window's edge");
+        assert_eq!(h.get(Role::Region, LONG).description.as_deref(), Some(LONG), "the panel's whole title as its tooltip");
+        assert_eq!(h.get(Role::Button, LONG).description.as_deref(), Some(LONG), "its whole text as its tooltip");
+        assert_eq!(h.get(Role::Button, "Short").description, None, "one that fits is left whole");
+    }
+
     #[test]
     fn collapsing_opens_on_click_and_remembers() {
         let mut ctx = Context::new();
@@ -963,12 +1109,10 @@ mod tests {
         let mut ctx = Context::new();
         ctx.begin_frame(UiInput::default());
         let mut ui = ctx.ui(Rect::from_min_size(Vec2::ZERO, vec2(200.0, 300.0)), "t");
-        ui.group(|ui| {
-            ui.label("a");
-            ui.label("b");
-        });
+        let (a, b) = ui.group(|ui| (ui.label("a").rect, ui.label("b").rect));
         let after = ui.cursor().y;
-        assert!(after > 40.0 && after < 90.0, "{after}");
+        assert!(b.min.y >= a.max.y && after > b.max.y, "what follows goes under all of it: {a:?} {b:?} {after}");
+        assert!(after < b.max.y + 40.0, "and only under it, not far down: {b:?} {after}");
     }
 
     #[test]

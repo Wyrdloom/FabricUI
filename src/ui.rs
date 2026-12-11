@@ -41,7 +41,7 @@ pub struct Sense {
 impl Sense {
     pub const HOVER: Sense = Sense { click: false, drag: false, focusable: false, tab: false };
     pub const CLICK: Sense = Sense { click: true, drag: false, focusable: false, tab: true };
-    /// Dragged, and not in the Tab order (a scrollbar, a picker's square).
+    /// Dragged, and not in the Tab order (a scrollbar).
     pub const DRAG: Sense = Sense { click: true, drag: true, focusable: false, tab: false };
     pub const FOCUS: Sense = Sense { click: true, drag: true, focusable: true, tab: true };
     /// Clicked, and not in the Tab order (a part of a widget that Tab reaches another way).

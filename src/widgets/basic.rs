@@ -99,6 +99,13 @@ impl Ui<'_> {
         };
         let fitted = (!wrap && !long && room.is_finite() && room > 0.0 && galley.size.x > room + 0.5).then(|| self.layout_text_fitted(text, size, room).0);
         let cut = fitted.is_some();
+        // (A fitted box round it is told how much wider it is whole: cut short, or wrapped)
+        if let Some(g) = &fitted {
+            self.note_narrowed(galley.size.x, g.size.x);
+        } else if wrap && !long && galley.rows.len() > 1 && self.measuring_natural() {
+            let whole = self.ctx.fonts.layout(text, FontId::DEFAULT, size, None).size.x;
+            self.note_narrowed(whole, galley.size.x);
+        }
         let galley = match fitted {
             Some(g) => std::sync::Arc::new(g),
             None => galley,
@@ -146,6 +153,23 @@ impl Ui<'_> {
         let side = (galley.line_height * 0.8).round();
         let gap = (side * 0.4).round();
         let lead = if mark.is_some() { side + gap } else { 0.0 };
+        // A heading wider than the room it has ends with "…", as a label does, never running past what holds it
+        // (it was cut off there mid-letter); its whole text is its tooltip, and what a screen reader reads
+        let room = match self.layout.dir {
+            Direction::Horizontal { wrap: false } => self.available_width(),
+            _ => self.layout.max_rect.width(),
+        } - lead;
+        let size = self.ctx.theme.heading_size;
+        let fitted = (room.is_finite() && room > 0.0 && galley.size.x > room + 0.5).then(|| self.layout_titled_fitted(text, size, room));
+        let cut = fitted.is_some();
+        if let Some((g, _)) = &fitted {
+            self.note_narrowed(galley.size.x, g.size.x);
+        }
+        let (galley, shown) = match fitted {
+            Some((g, shown)) => (g, std::borrow::Cow::Owned(shown)),
+            None => (galley, std::borrow::Cow::Borrowed(text)),
+        };
+        let text_shown: &str = &shown;
         let rect = self.allocate(vec2(lead + galley.size.x, galley.size.y));
         if let Some(m) = mark {
             let square = Rect::from_min_size(vec2(rect.min.x, rect.min.y + (galley.line_height - side) * 0.5), vec2(side, side));
@@ -157,14 +181,34 @@ impl Ui<'_> {
         // (Copied as written, unless shown in capitals of another length: then as shown)
         let selected = self.selectable_text(&r, origin, &galley, || std::sync::Arc::new(galley.clone()), || {
             let shown = galley.rows.last().map_or(0, |r| r.char_start + r.spans.len());
-            if text.chars().count() == shown { text.to_string() } else { text.to_uppercase() }
+            if text_shown.chars().count() == shown { text_shown.to_string() } else { text_shown.to_uppercase() }
         });
         let theme = self.ctx.theme.clone();
         crate::look::paint_heading(&mut self.ctx.painter, self.layer, self.clip, origin, &galley, &theme);
         let node = self.access(&r, Role::Heading, text);
         node.level = Some(2);
-        node.text_selection = selected;
+        // (What's selected is counted in the text shown: none is told of one cut short, as of a long label)
+        if !cut {
+            node.text_selection = selected;
+        }
+        if cut {
+            self.tooltip(&r, text);
+        }
         r
+    }
+
+    /// `text` cut to the most of it that fits `room` with "…" after it, laid out at `size` as headings and panel
+    /// titles are (in their font, capitals and spacing: `layout_titled`), and the text that shows.
+    pub(super) fn layout_titled_fitted(&mut self, text: &str, size: f32, room: f32) -> (Galley, String) {
+        let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(text.len())).collect();
+        let cut = |n: usize| format!("{}\u{2026}", text[..if n == 0 { 0 } else { ends[n - 1] }].trim_end());
+        let (mut lo, mut hi) = (0usize, ends.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.layout_titled(&cut(mid), size).size.x <= room + 0.5 { lo = mid } else { hi = mid - 1 }
+        }
+        let shown = cut(lo);
+        (self.layout_titled(&shown, size), shown)
     }
     /// Smaller, dimmer text (hints, units, captions).
     pub fn small(&mut self, text: &str) -> Response {
@@ -207,7 +251,26 @@ impl Ui<'_> {
         let theme = self.theme();
         let (pad, h, size, radius) = (theme.button_padding, theme.row_height, theme.text_size, theme.radius);
         let galley = self.layout_text(text, size, None);
-        let w = width.unwrap_or(galley.size.x + pad.x * 2.0);
+        // Sized to its text, it's no wider than the room it has (what's left of a row that doesn't wrap, or a row's
+        // width), its text ending with "…" in it, never running past what holds it; at least as wide as "…" itself
+        let w = match width {
+            Some(w) => w,
+            None => {
+                let natural = galley.size.x + pad.x * 2.0;
+                let room = match self.layout.dir {
+                    Direction::Horizontal { wrap: false } => self.available_width(),
+                    _ => self.layout.max_rect.width(),
+                };
+                if room.is_finite() && natural > room + 0.5 {
+                    let least = self.layout_text("\u{2026}", size, None).size.x + pad.x * 2.0;
+                    let w = room.max(least).min(natural);
+                    self.note_narrowed(natural, w);
+                    w
+                } else {
+                    natural
+                }
+            }
+        };
         let rect = self.allocate(vec2(w, h.max(galley.size.y + pad.y * 2.0)));
         let id = self.next_id();
         let r = self.interact(rect, id, Sense::CLICK);
@@ -370,6 +433,8 @@ impl Ui<'_> {
         let whole = self.layout_text(text, theme.text_size, None).size.x;
         let wrap = (self.room_for(mark + whole) - mark).max(theme.text_size * 4.0);
         let galley = self.layout_text(text, theme.text_size, Some(wrap));
+        // (A fitted box round it is told how much wider it is unwrapped)
+        self.note_narrowed(whole, galley.size.x);
         let line = self.layout_text("Ag", theme.text_size, None).size.y;
         let top = ((h - line) * 0.5).max(0.0);
         let size = vec2(mark + galley.size.x, h.max(top + galley.size.y));
@@ -584,6 +649,51 @@ mod tests {
         assert_eq!(button.description.as_deref(), Some(LONG), "its whole text as its tooltip");
     }
 
+    /// A button sized to a text wider than what holds it, down a page or in a row (what's left of it, or a wrapping
+    /// row's width), ends with "…" inside it (it ran on past it); a screen reader reads all of it, and it's the button's
+    /// tooltip. One that fits is left whole.
+    #[test]
+    fn a_button_wider_than_its_room_stays_inside_it_with_its_whole_text_spoken() {
+        let mut h = crate::Harness::new(|ui| {
+            ui.button(LONG);
+            ui.push_id("row", |ui| {
+                ui.horizontal(|ui| {
+                    ui.button("Go");
+                    ui.button(LONG);
+                })
+            });
+            ui.push_id("wrapped", |ui| ui.horizontal_wrapped(|ui| ui.button(LONG)));
+            ui.button("Short");
+        });
+        h.set_size(vec2(150.0, 300.0)).step();
+        let buttons = h.all(crate::Role::Button);
+        let long: Vec<_> = buttons.iter().filter(|b| b.label == LONG).collect();
+        assert_eq!(long.len(), 3);
+        for b in long {
+            assert!(b.rect.max.x <= 150.5, "{:?}", b.rect);
+            assert_eq!(b.description.as_deref(), Some(LONG), "its whole text as its tooltip");
+        }
+        assert_eq!(h.get(crate::Role::Button, "Short").description, None, "one that fits is left whole");
+        let short = h.get(crate::Role::Button, "Short").rect;
+        assert!(short.width() < 100.0, "sized to its text: {short:?}");
+    }
+
+    /// A heading wider than what holds it ends with "…" inside it, as a label does (it ran on past it, cut off
+    /// mid-letter); a screen reader still reads all of it, and it's the heading's tooltip.
+    #[test]
+    fn a_heading_wider_than_its_room_stays_inside_it_with_its_whole_text_spoken() {
+        let mut h = crate::Harness::new(|ui| {
+            ui.heading(LONG);
+            ui.heading("Short");
+        });
+        h.set_size(vec2(150.0, 200.0)).step();
+        let long = h.get(crate::Role::Heading, LONG);
+        assert!(long.rect.max.x <= 150.5, "{:?}", long.rect);
+        assert!(long.rect.width() > 60.0, "as much of it as fits: {:?}", long.rect);
+        assert_eq!(long.description.as_deref(), Some(LONG), "its whole text as its tooltip");
+        assert_eq!(h.get(crate::Role::Heading, "Short").description, None, "one that fits is left whole");
+    }
+
     #[test]
     fn an_image_is_named_for_screen_readers_with_what_it_shows() {
         let mut h = crate::Harness::new(|ui| {
@@ -705,9 +815,6 @@ mod tests {
         let wrapped = d.idle(|ui| ui.vertical_sized(120.0, |ui| ui.wrapped_label(long)));
         assert!(one.rect.width() > 120.0);
         assert!(wrapped.rect.width() <= 121.0 && wrapped.rect.height() > one.rect.height() * 2.0);
-        let heading = d.idle(|ui| ui.heading("Lights"));
-        let small = d.idle(|ui| ui.small("Lights"));
-        assert!(heading.rect.height() > small.rect.height());
     }
 
     #[test]

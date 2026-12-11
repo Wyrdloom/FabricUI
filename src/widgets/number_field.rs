@@ -13,16 +13,22 @@ fn number_of(text: &str) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-/// `at` stepped `by` steps of `step` within `range`, landing on a multiple of `step` from the range's start.
+/// `at` stepped `by` steps of `step` within `range`, landing on a multiple of `step` from the range's start (from 0
+/// when it has no start: a range open below). The range's ends hold it whichever way round they're given, and one
+/// that's NaN doesn't (`f64::clamp` panics on either); what can't be worked out is `at`, never NaN or infinite.
 fn stepped(at: f64, by: i64, step: f64, range: &RangeInclusive<f64>) -> f64 {
-    let (lo, hi) = (*range.start(), *range.end());
-    let landed = lo + ((at - lo) / step).round() * step;
-    (landed + by as f64 * step).clamp(lo, hi)
+    let a = if range.start().is_nan() { f64::NEG_INFINITY } else { *range.start() };
+    let b = if range.end().is_nan() { f64::INFINITY } else { *range.end() };
+    let (lo, hi) = (a.min(b), a.max(b));
+    let from = if lo.is_finite() { lo } else { 0.0 };
+    let landed = from + ((at - from) / step).round() * step;
+    let next = (landed + by as f64 * step).max(lo).min(hi);
+    if next.is_finite() { next } else { at }
 }
 
-/// A number shown without a fraction when it has none.
+/// A number shown without a fraction when it has none (one past what a whole number type holds as it's written).
 fn shown(v: f64) -> String {
-    if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
+    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
 impl Ui<'_> {
@@ -58,7 +64,7 @@ impl Ui<'_> {
                 }
             }
         });
-        if by != 0 && step > 0.0 {
+        if by != 0 && step > 0.0 && step.is_finite() {
             let at = number_of(text).unwrap_or(empty);
             let next = shown(stepped(at, by, step, &range));
             if next != *text {
@@ -90,6 +96,29 @@ mod tests {
         assert_eq!(stepped(10.0, -3, 10.0, &range), 10.0);
         assert_eq!(number_of("300,000"), Some(300_000.0));
         assert_eq!(number_of("lots"), None);
+    }
+
+    /// A range with no ends, given the wrong way round, or that isn't a number steps to a number, never to NaN or
+    /// a panic (an open range stepped to NaN, which was written into the field; the others panicked).
+    #[test]
+    fn a_range_open_reversed_or_not_a_number_still_steps_to_a_number() {
+        assert_eq!(stepped(5.0, 1, 1.0, &(f64::NEG_INFINITY..=f64::INFINITY)), 6.0);
+        assert_eq!(stepped(5.0, -1, 2.0, &(f64::NEG_INFINITY..=4.0)), 4.0);
+        assert_eq!(stepped(5.0, 1, 1.0, &(10.0..=0.0)), 6.0);
+        assert_eq!(stepped(50.0, 1, 1.0, &(10.0..=0.0)), 10.0);
+        assert_eq!(stepped(5.0, 1, 1.0, &(f64::NAN..=f64::NAN)), 6.0);
+        assert_eq!(stepped(5.0, 1, 1.0, &(0.0..=f64::NAN)), 6.0);
+        assert_eq!(stepped(f64::MAX, 1, f64::MAX, &(f64::NEG_INFINITY..=f64::INFINITY)), f64::MAX);
+        assert_eq!(shown(1e30), "1000000000000000000000000000000");
+        assert_eq!(shown(-3.0), "-3");
+        let mut h = Harness::new_state(
+            |ui, text: &mut String| {
+                ui.number_field(text, 5.0, f64::NEG_INFINITY..=f64::INFINITY, 1.0, "Any");
+            },
+            String::new(),
+        );
+        h.click(Role::Button, "More: Any");
+        assert_eq!(h.state(), "6");
     }
 
     /// Typed in, or stepped by its buttons (from what it shows faintly while empty), within its range.

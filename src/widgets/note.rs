@@ -28,6 +28,9 @@ pub(crate) struct Notes {
     /// widget's own, and never shown, 2026-12-03).
     row_of: HashMap<Id, Id>,
     drawn: HashMap<Id, u64>,
+    /// The widgets each row held as last drawn: those it no longer holds leave `row_of` then (a row
+    /// drawn every frame whose widgets' ids change kept every one it ever held).
+    members: HashMap<Id, Vec<Id>>,
 }
 
 impl Notes {
@@ -40,6 +43,7 @@ impl Notes {
         self.drawn.retain(|_, &mut s| now.saturating_sub(s) < after);
         let drawn = &self.drawn;
         self.row_of.retain(|_, row| drawn.contains_key(row));
+        self.members.retain(|row, _| drawn.contains_key(row));
     }
 
     /// Row `row` drawn (or given a note) this frame.
@@ -84,7 +88,14 @@ impl Ui<'_> {
         let frame = self.ctx.memory.frame;
         let n = self.notes();
         n.drawn.insert(row, frame);
-        n.row_of.extend(inside.into_iter().map(|w| (w, row)));
+        if n.members.get(&row) != Some(&inside) {
+            for w in n.members.insert(row, inside.clone()).unwrap_or_default() {
+                if n.row_of.get(&w) == Some(&row) {
+                    n.row_of.remove(&w);
+                }
+            }
+            n.row_of.extend(inside.into_iter().map(|w| (w, row)));
+        }
         n.saw(row);
         let note = self.notes().by_row.get(&row).cloned();
         if let Some((text, variant)) = note {
@@ -236,6 +247,33 @@ mod tests {
         h.steps(2);
         let note = h.get(Role::Alert, "Came back.");
         assert_eq!(note.parent, h.get(Role::Button, "Fetch").parent, "in the button's row");
+    }
+
+    /// A row drawn every frame whose widgets' ids change (a button for each of a list's items, the items
+    /// changing) remembers only the widgets it holds now, not every one it ever held; a note reported for one
+    /// of them before the row is drawn still shows under it.
+    #[test]
+    fn a_row_whose_widgets_change_keeps_only_those_it_holds() {
+        let mut h = Harness::new_state(
+            |ui, s: &mut (u64, Option<crate::ui::Response>, bool)| {
+                if let Some(r) = s.1.filter(|_| s.2) {
+                    ui.action_note(&r, "Done.", Variant::Success);
+                }
+                ui.action_row(|ui| {
+                    ui.push_id(s.0, |ui| s.1 = Some(ui.button("Run")));
+                });
+            },
+            (0u64, None, false),
+        );
+        for item in 0..60 {
+            h.state_mut().0 = item;
+            h.step();
+        }
+        let widgets = h.ctx().memory.data.get(&super::NOTES).and_then(|d| d.downcast_ref::<super::Notes>()).map_or(0, |n| n.row_of.len());
+        assert!(widgets <= 2, "{widgets} widgets remembered for a row of one button");
+        h.state_mut().2 = true;
+        h.steps(2);
+        assert_eq!(h.get(Role::Alert, "Done.").parent, h.get(Role::Button, "Run").parent, "in the button's row");
     }
 
     #[test]

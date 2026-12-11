@@ -55,7 +55,8 @@ $rgxVersion = '(?m)^(version\s*=\s*")([0-9]+)\.([0-9]+)\.([0-9]+)(")'
 # resolves them (globs, comments and all), each in its folder (a crate only some apps use, as fabric_gtk, is a member
 # but in no other crate's dependencies). Each manifest is named by its place under $root, so the root package's is
 # the workspace's, written once with both changes.
-$workspaceText = Get-Content -Path $workspace -Raw
+# (Paths as they are: a folder named with [ ] is never read as a wildcard)
+$workspaceText = Get-Content -LiteralPath $workspace -Raw
 $global:LASTEXITCODE = 0
 $json = cargo metadata --no-deps --format-version 1 --manifest-path $workspace
 if ($LASTEXITCODE) { throw "cargo metadata failed with exit code $LASTEXITCODE for $workspace; nothing was changed." }
@@ -84,7 +85,7 @@ function Get-Dependencies([string]$text) {
 }
 $dependents = @{}
 foreach ($crate in $manifests.Keys) {
-    foreach ($dependency in Get-Dependencies (Get-Content -Path $manifests[$crate] -Raw)) {
+    foreach ($dependency in Get-Dependencies (Get-Content -LiteralPath $manifests[$crate] -Raw)) {
         if (-not $dependents[$dependency]) { $dependents[$dependency] = @() }
         $dependents[$dependency] += $crate
     }
@@ -146,7 +147,7 @@ if ($SkipIncremented) {
             continue
         }
         $was = Get-Version ($committed -join "`n")
-        $now = Get-Version (Get-Content -Path $path -Raw)
+        $now = Get-Version (Get-Content -LiteralPath $path -Raw)
         if (-not $was -or -not $now -or $was -eq $now) { continue }
         if (Test-Incremented $was $now $bumps[$crate]) {
             Write-Host "${crate}: $now already, from $was in the last commit" -ForegroundColor DarkGray
@@ -163,7 +164,7 @@ $writes = [ordered]@{}
 $newVersions = [ordered]@{}
 foreach ($crate in $bumps.Keys) {
     $path = $manifests[$crate]
-    $text = if ($writes.Contains($path)) { $writes[$path] } else { Get-Content -Path $path -Raw }
+    $text = if ($writes.Contains($path)) { $writes[$path] } else { Get-Content -LiteralPath $path -Raw }
     # The package's version: the first line starting with version, which is in [package]
     $found = [regex]::Match($text, $rgxVersion)
     if (-not $found.Success) { throw "No version was found in $path; nothing was changed." }
@@ -194,6 +195,6 @@ foreach ($crate in $newVersions.Keys) {
 if ($workspaceNew -ne $workspaceText) { $writes[$workspace] = $workspaceNew }
 
 foreach ($path in $writes.Keys) {
-    Set-Content -Path $path -Value $writes[$path] -NoNewline -Encoding utf8NoBOM
+    Set-Content -LiteralPath $path -Value $writes[$path] -NoNewline -Encoding utf8NoBOM
     Write-Host "Updated - $path" -ForegroundColor Green
 }

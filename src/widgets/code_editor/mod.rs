@@ -127,6 +127,13 @@ pub(crate) enum Count {
     Squiggles,
     /// Marks of errors and warnings drawn beside the scrollbar.
     ScrollMarks,
+    /// Diagnostics gone through to find which pixel rows of the scrollbar are marked.
+    MarksPlaced,
+    /// Rows whose line's tone was drawn behind its number only (`ToneArea::Gutter`), across the
+    /// whole gutter (`ToneArea::Line`), and behind its code (`ToneArea::Line`).
+    ToneNumbers,
+    ToneGutter,
+    ToneCode,
 }
 
 #[cfg(test)]
@@ -162,6 +169,10 @@ fn count_name(which: Count) -> &'static str {
         Count::WrapBytes => "wrap bytes",
         Count::Squiggles => "squiggles",
         Count::ScrollMarks => "scroll marks",
+        Count::MarksPlaced => "marks placed",
+        Count::ToneNumbers => "tone numbers",
+        Count::ToneGutter => "tone gutter",
+        Count::ToneCode => "tone code",
     }
 }
 
@@ -517,7 +528,9 @@ pub struct EditorView {
     primary: usize,
     view: ViewState,
     wrapping: Option<wrap::Wrap>,
-    /// The text's step (`History::top`) when the view was taken.
+    /// The text's revision (`CodeEditor::revision`) when the view was taken: no other text has
+    /// it, an editor's own set afresh or another editor's (the last step done, `History::top`,
+    /// is none for both, so text set afresh read as the text the view was of).
     at: u64,
 }
 
@@ -553,6 +566,12 @@ pub struct CodeEditor {
     diagnostics: Vec<Diagnostic>,
     /// The most lines a diagnostic reaches past the one it starts on.
     diagnostic_span: usize,
+    /// Counts the times the diagnostics were set (`set_diagnostics`): with the text's revision,
+    /// what tells the diagnostics now from those the scrollbar's marks were found for.
+    diagnostics_set: u64,
+    /// The marks beside the scrollbar as last found, and what they were found for
+    /// (`view::MarksFor`): kept until any of it changes.
+    marks_kept: Option<(view::MarksFor, Arc<view::ScrollMarks>)>,
     /// What a search found (`set_marks`), drawn on the theme's found tint: in order, none
     /// overlapping, each inside the text.
     marks: Vec<(Pos, Pos)>,
@@ -595,15 +614,15 @@ impl CodeEditor {
         let mut view = self.view.clone();
         // (Kept with the text, which edits keep up to date, never with a view)
         view.widths = None;
-        EditorView { sels: self.sels.clone(), primary: self.primary, view, wrapping: self.wrapping.clone(), at: self.history.top() }
+        EditorView { sels: self.sels.clone(), primary: self.primary, view, wrapping: self.wrapping.clone(), at: self.revision }
     }
 
     /// Shows `view` of the text: its selections (clipped into the text as it is now), scrolling and state. When the
-    /// text changed since the view was taken (in the other place), its drag ends and its wrapped rows are counted
-    /// again.
+    /// text changed since the view was taken (in the other place, or set afresh, or the view is of another
+    /// editor's text), its drag ends and its wrapped rows are counted again.
     pub fn put_view(&mut self, view: EditorView) {
         let widths = self.view.widths.take();
-        let changed = view.at != self.history.top();
+        let changed = view.at != self.revision;
         self.view = view.view;
         self.view.widths = widths;
         if changed {
@@ -669,6 +688,8 @@ impl CodeEditor {
             asked: BTreeSet::new(),
             diagnostics: Vec::new(),
             diagnostic_span: 0,
+            diagnostics_set: 0,
+            marks_kept: None,
             marks: Vec::new(),
             line_tones: BTreeMap::new(),
             tone_area: ToneArea::Gutter,
@@ -986,6 +1007,7 @@ impl CodeEditor {
         // (Collected in place from the list given, and maybe cut down: kept, so no room for more)
         list.shrink_to_fit();
         self.diagnostic_span = list.iter().map(|d| d.to.line - d.from.line).max().unwrap_or(0);
+        self.diagnostics_set = self.diagnostics_set.wrapping_add(1);
         self.diagnostics = list;
     }
 
@@ -1429,5 +1451,45 @@ mod tests {
         e.put_view(first);
         assert_eq!(e.primary_selection().head, Pos::new(1, 0));
         assert!(e.view.edited, "the text changed under it: its drag ends");
+    }
+
+    /// A view put back after the text was set afresh (a file read again while two panes show
+    /// it), or one taken of another editor's text, is of text that's gone: its wrapped rows are
+    /// counted again and its drag ends. Both texts have no step to undo, so the last step done
+    /// never told them apart: the rows kept were the old text's, more than the new text has, and
+    /// drawing them read lines that aren't there.
+    #[test]
+    fn a_view_put_back_over_other_text_is_wrapped_again() {
+        let long = format!("{}\nsecond {}\nthird", "word ".repeat(40), "word ".repeat(40));
+        let mut e = CodeEditor::new(&long);
+        e.wrap = true;
+        e.set_wrap_columns(Some(20));
+        assert!(e.row_count() > 3, "the long lines wrap");
+        let view = e.take_view();
+        e.set_text("new");
+        e.put_view(view.clone());
+        e.set_wrap_columns(Some(20));
+        assert_eq!(e.row_count(), 1, "one short line takes one row");
+        assert_eq!(e.row_line(0), (0, 0));
+        assert!(e.view.edited, "the text changed under it: its drag ends");
+        e.move_rows(1, false);
+        assert_eq!(e.primary_selection().head, Pos::new(0, 3));
+        // Another editor's view, neither text edited
+        let mut other = CodeEditor::new("a\nb");
+        other.wrap = true;
+        other.set_wrap_columns(Some(20));
+        other.put_view(view);
+        other.set_wrap_columns(Some(20));
+        assert_eq!(other.row_count(), 2);
+        assert_eq!((other.row_line(0), other.row_line(1)), ((0, 0), (1, 0)));
+        // A view of the text as it is keeps its rows
+        let mut same = CodeEditor::new(&long);
+        same.wrap = true;
+        same.set_wrap_columns(Some(20));
+        let rows = same.row_count();
+        let kept = same.take_view();
+        same.put_view(kept);
+        assert!(!same.view.edited, "nothing changed: nothing ended");
+        assert_eq!(same.row_count(), rows);
     }
 }

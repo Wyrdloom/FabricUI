@@ -98,12 +98,14 @@ pub enum Shade {
 }
 
 /// What an SVG element's children take from it: its paint, stroke width and fill rule, and
-/// whether it shows (none of it is SVG's `style`, which isn't read).
-#[derive(Clone, Debug)]
+/// whether it shows (none of it is SVG's `style`, which isn't read). Small and copied, whatever
+/// the file's values hold: one is kept for every element open, so a long value in a deep file
+/// can't be kept once for each.
+#[derive(Clone, Copy, Debug)]
 struct SvgStyle {
     /// `fill`, `stroke`: None when not said (filled, not stroked).
-    fill: Option<String>,
-    stroke: Option<String>,
+    fill: Option<Paint>,
+    stroke: Option<Paint>,
     width: Option<f32>,
     even_odd: bool,
     /// `stroke-linejoin="miter"`: sharp corners.
@@ -187,9 +189,24 @@ impl Default for SvgStyle {
     }
 }
 
-/// A paint that draws nothing.
-fn no_paint(v: &str) -> bool {
-    matches!(v.trim(), "none" | "transparent")
+/// A `fill` or `stroke` as read: what it paints with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paint {
+    /// `none` or `transparent`: draws nothing.
+    Nothing,
+    /// A colour read (`svg_color`).
+    Color([u8; 4]),
+    /// A paint that isn't read (`currentColor`, a gradient): the colour it's drawn in.
+    Unread,
+}
+
+impl Paint {
+    fn read(v: &str) -> Paint {
+        if matches!(v.trim(), "none" | "transparent") {
+            return Paint::Nothing;
+        }
+        svg_color(v).map_or(Paint::Unread, Paint::Color)
+    }
 }
 
 /// Property `name`'s value in a `style` attribute's declarations (`fill-rule: evenodd; fill: red`),
@@ -209,12 +226,12 @@ impl SvgStyle {
         // (A property in its `style` comes before the attribute of the same name, as CSS has it)
         let style = svg_attr(tag, "style");
         let attr = |n: &str| style.as_deref().and_then(|s| style_property(s, n)).or_else(|| svg_attr(tag, n));
-        let mut s = self.clone();
+        let mut s = *self;
         if let Some(f) = attr("fill") {
-            s.fill = Some(f);
+            s.fill = Some(Paint::read(&f));
         }
         if let Some(f) = attr("stroke") {
-            s.stroke = Some(f);
+            s.stroke = Some(Paint::read(&f));
         }
         // (A width that isn't a number, or is less than none, is passed over, as SVG does,
         // 2026-12-03: NaN or a negative was taken)
@@ -385,10 +402,10 @@ impl Icon {
                 }
                 continue;
             }
-            let style = styles.last().cloned().unwrap_or_default().inside(tag);
+            let style = styles.last().copied().unwrap_or_default().inside(tag);
             if opens {
                 depth += 1;
-                styles.push(style.clone());
+                styles.push(style);
             }
             let attr = |n: &str| svg_attr(tag, n);
             let num = |n: &str| number(attr(n)).unwrap_or(0.0);
@@ -451,8 +468,8 @@ impl Icon {
             }
             // (An open polyline is filled as SVG fills it, as if closed; a line has nothing inside)
             let shows = !style.gone && !style.hidden;
-            let fill = shows && !style.fill_clear && style.fill.as_deref().is_none_or(|f| !no_paint(f)) && name != "line";
-            let stroked = shows && !style.stroke_clear && style.stroke.as_deref().is_some_and(|s| !no_paint(s));
+            let fill = shows && !style.fill_clear && style.fill != Some(Paint::Nothing) && name != "line";
+            let stroked = shows && !style.stroke_clear && style.stroke.is_some_and(|s| s != Paint::Nothing);
             let width = style.width.unwrap_or(1.0).min(widest_stroke(viewbox));
             let stroke = Some(width).filter(|w| stroked && *w > 0.0);
             // (Read only when it draws: a shape that draws nothing never refuses the icon,
@@ -462,15 +479,16 @@ impl Icon {
             }
             let segs = parse(&d).map_err(|error| IconError::BadPath { path: paths.len(), error })?;
             // Its colours, as SVG paints them: a fill not given is black; each with its opacities
-            let paint = |given: Option<&str>, default: Option<[u8; 4]>, alpha: f32| {
+            let paint = |given: Option<Paint>, default: Option<[u8; 4]>, alpha: f32| {
                 let base = match given {
-                    Some(v) => svg_color(v),
+                    Some(Paint::Color(c)) => Some(c),
+                    Some(_) => None,
                     None => default,
                 }?;
                 Some([base[0], base[1], base[2], (f32::from(base[3]) * alpha.clamp(0.0, 1.0)).round() as u8])
             };
-            let fill_color = paint(style.fill.as_deref(), Some([0, 0, 0, 255]), style.fill_alpha * style.alpha);
-            let stroke_color = paint(style.stroke.as_deref(), None, style.stroke_alpha * style.alpha);
+            let fill_color = paint(style.fill, Some([0, 0, 0, 255]), style.fill_alpha * style.alpha);
+            let stroke_color = paint(style.stroke, None, style.stroke_alpha * style.alpha);
             paths.push(IconPath { d, segs, fill, even_odd: style.even_odd, stroke, sharp: style.sharp, shade: Shade::Primary, own_width: false, fill_color, stroke_color });
         }
         Ok(Icon { viewbox, paths, transform: IDENTITY, cuts: Vec::new(), key: 0 }.keyed())
@@ -521,8 +539,9 @@ impl Icon {
         let mut start = 0;
         for i in 1..=self.paths.len() {
             if i == self.paths.len() || self.paths[i].shade != self.paths[start].shade {
-                let mut icon = self.clone();
-                icon.paths = self.paths[start..i].to_vec();
+                // (Only the run's own paths are copied: copying the whole icon for each run was its paths times
+                // its runs, for a file of many lines of alternating shades)
+                let icon = Icon { viewbox: self.viewbox, paths: self.paths[start..i].to_vec(), transform: self.transform, cuts: self.cuts.clone(), key: 0 };
                 out.push((self.paths[start].shade, icon.keyed()));
                 start = i;
             }
@@ -598,6 +617,17 @@ impl Icon {
         }
         self.key = h.finish();
         self
+    }
+
+    /// Stands for what `IconStyle::layers` makes of it: its look, and each path's shade and whether its
+    /// width is its own (which its look leaves out, as they don't change what's rasterized).
+    pub(super) fn layers_key(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.key.hash(&mut h);
+        for p in &self.paths {
+            (p.shade, p.own_width).hash(&mut h);
+        }
+        h.finish()
     }
 
     /// Whether it has colours of its own (an SVG's fills and strokes), which `rasterize_rgba`
@@ -1204,6 +1234,25 @@ bi|20|M0 22Q0 28 -1 33Q-4 42 -18 54Q-34 66 -34 70Q-34 66 -18 54Q-4 42 0 22z
         // Rasterized once for each size it's drawn at
         let cached = h.ctx().state::<IconCache>(ICON_CACHE).placed.len();
         assert_eq!(cached, 2, "24 points, and the button's size");
+    }
+
+    /// What an SVG's open elements each keep is small and copied, never a copy of a value of the file's (a long
+    /// `fill` in a deeply nested file was kept once for each element open); and paints are read as they were.
+    #[test]
+    fn an_svgs_open_elements_keep_no_copy_of_its_values() {
+        fn copied<T: Copy>() {}
+        copied::<SvgStyle>();
+        assert_eq!(Paint::read(" none "), Paint::Nothing);
+        assert_eq!(Paint::read("transparent"), Paint::Nothing);
+        assert_eq!(Paint::read("#ff0000"), Paint::Color([255, 0, 0, 255]));
+        assert_eq!(Paint::read("currentColor"), Paint::Unread);
+        // A long fill round many nested groups: the shape inside is still painted by it
+        let long = format!("url(#{})", "g".repeat(4096));
+        let nested = format!(r#"<svg viewBox="0 0 10 10" fill="{long}">{}<rect width="10" height="10"/>{}</svg>"#, "<g>".repeat(500), "</g>".repeat(500));
+        let icon = Icon::from_svg(&nested).unwrap();
+        assert_eq!(icon.path_count(), 1);
+        assert!(!icon.has_colors(), "a paint that isn't read is the colour it's drawn in");
+        assert_eq!(icon.rasterize(10)[55], 255);
     }
 
     /// A Web UI icon of `n` curves whose handles reach far out of its box, stroked 1000 wide.

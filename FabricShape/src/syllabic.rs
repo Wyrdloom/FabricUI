@@ -140,32 +140,46 @@ impl Machine {
         }
     }
 
+    /// A set of states, none in it yet.
+    fn set(&self) -> Vec<bool> {
+        #[cfg(test)]
+        tests::SETS_MADE.with(|n| n.set(n.get() + 1));
+        vec![false; self.states.len()]
+    }
+
     /// The longest match of any rule from `cats[from..]` (at least one glyph): its length and
-    /// the first rule matching that far. None once the work is spent.
-    fn longest(&self, cats: &[u8], from: usize, work: &Work) -> Option<(usize, usize)> {
-        let n = self.states.len();
-        let mut list = Vec::new();
-        self.close(self.start, &mut vec![false; n], &mut list);
+    /// the first rule matching that far. None once the work is spent. The states it's in are kept
+    /// in `at`, the run's (see [`At`]), emptied of the syllable before by the states listed, not
+    /// by going through the whole set.
+    fn longest(&self, cats: &[u8], from: usize, work: &Work, at: &mut At) -> Option<(usize, usize)> {
+        for s in at.list.drain(..) {
+            at.set[s] = false;
+        }
+        self.close(self.start, &mut at.set, &mut at.list);
         let mut best: Option<(usize, usize)> = None;
         let mut len = 0;
-        while from + len < cats.len() && !list.is_empty() {
-            if !work.spend(list.len()) {
+        while from + len < cats.len() && !at.list.is_empty() {
+            if !work.spend(at.list.len()) {
                 return None;
             }
             let c = cats[from + len];
-            let (mut next, mut next_list) = (vec![false; n], Vec::new());
-            for &s in &list {
+            for &s in &at.list {
                 if let Some((on, to)) = &self.states[s].on
                     && on.as_ref().is_none_or(|cats| cats.contains(&c))
                 {
-                    self.close(*to, &mut next, &mut next_list);
+                    self.close(*to, &mut at.next, &mut at.next_list);
                 }
             }
             len += 1;
-            if let Some(rule) = next_list.iter().filter_map(|&s| self.states[s].accepts).min() {
+            if let Some(rule) = at.next_list.iter().filter_map(|&s| self.states[s].accepts).min() {
                 best = Some((len, rule));
             }
-            list = next_list;
+            // The states after this glyph become the ones it's in, and the others are emptied
+            for s in at.list.drain(..) {
+                at.set[s] = false;
+            }
+            std::mem::swap(&mut at.set, &mut at.next);
+            std::mem::swap(&mut at.list, &mut at.next_list);
         }
         Some(best.unwrap_or((1, self.kinds.len().saturating_sub(1))))
     }
@@ -174,14 +188,26 @@ impl Machine {
     /// another, covering the run.
     pub fn syllables(&self, cats: &[u8], work: &Work) -> Vec<(usize, usize, u8)> {
         let mut out = Vec::new();
+        let mut states = At { set: self.set(), list: Vec::new(), next: self.set(), next_list: Vec::new() };
         let mut at = 0;
         while at < cats.len() {
-            let (len, rule) = self.longest(cats, at, work).unwrap_or((cats.len() - at, self.kinds.len() - 1));
+            let (len, rule) = self.longest(cats, at, work, &mut states).unwrap_or((cats.len() - at, self.kinds.len() - 1));
             out.push((at, at + len, self.kinds[rule]));
             at += len;
         }
         out
     }
+}
+
+/// The states a machine is in as it reads a run, and those it's in after the next glyph: each a
+/// set (whether each state is in it) and a list of the states in it. Made once for a run and used
+/// for every glyph of it, as each set is as large as the machine (a set made for each glyph
+/// cost more than the steps the run was charged for it).
+struct At {
+    set: Vec<bool>,
+    list: Vec<usize>,
+    next: Vec<bool>,
+    next_list: Vec<usize>,
 }
 
 /// Numbers syllables as HarfBuzz does: (serial << 4) | kind, serials 1 to 15 and round again.
@@ -458,6 +484,41 @@ mod tests {
         // Plus needs one; alternatives either
         let m = Machine::new(vec![(seq(vec![plus(is(&[4])), alt(vec![is(&[5]), is(&[6])])]), 0), (P::Any, 1)]);
         assert_eq!(m.syllables(&[5, 4, 4, 6, 4], &work), vec![(0, 1, 1), (1, 4, 0), (4, 5, 1)]);
+    }
+
+    thread_local! {
+        /// How many sets of states were made on this test's thread.
+        pub(super) static SETS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A run's syllables are found in two sets of states, used again for every glyph: a new
+    /// set, as large as the machine, was made for each glyph looked at and one more for each
+    /// syllable, which the run's work didn't count.
+    #[test]
+    fn a_runs_syllables_are_found_without_a_set_of_states_for_each_glyph() {
+        let work = Work::new(1 << 24);
+        // Rule 0: 1 2* 3; rule 1: 1 2*; rule 2: any. Long syllables, short ones, and one that
+        // reads to the end of the run for a 3 that isn't there
+        let m = Machine::new(vec![(seq(vec![is(&[1]), star(is(&[2])), is(&[3])]), 0), (seq(vec![is(&[1]), star(is(&[2]))]), 1), (P::Any, 2)]);
+        let mut cats = Vec::new();
+        for k in 0..200 {
+            cats.push(1);
+            cats.extend(std::iter::repeat_n(2, k % 7));
+            cats.extend([3, 9].iter().take(k % 3));
+        }
+        cats.extend([1, 2, 2, 2]);
+        SETS_MADE.with(|n| n.set(0));
+        let found = m.syllables(&cats, &work);
+        let made = SETS_MADE.with(|n| n.get());
+        assert!(made <= 2, "{made} sets of states made for {} glyphs", cats.len());
+        // The same syllables as each found on its own, with sets of its own
+        assert!(found.windows(2).all(|w| w[0].1 == w[1].0) && found[0].0 == 0 && found.last().unwrap().1 == cats.len());
+        for &(start, end, kind) in &found {
+            let alone = m.syllables(&cats[start..], &work)[0];
+            assert_eq!((alone.1, alone.2), (end - start, kind), "the syllable at {start}");
+        }
+        assert_eq!(found[..4], [(0, 1, 1), (1, 4, 0), (4, 8, 0), (8, 9, 2)]);
+        assert_eq!(found.last(), Some(&(cats.len() - 4, cats.len(), 1)));
     }
 
     /// `lookup` and `word_ends` binary-search the generated tables, which only works on ranges

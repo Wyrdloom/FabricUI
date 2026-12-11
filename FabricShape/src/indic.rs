@@ -513,19 +513,29 @@ fn initial_consonant_syllable(ind: &Indic, ctx: &Ctx, info: &mut [Glyph], start:
         }
     }
 
-    // A ZWNJ turns half forms off back to the consonant before it
+    zwnj_turns_half_forms_off(info, start, end, ind.masks[M_HALF]);
+}
+
+/// A ZWNJ turns half forms off (`half`, their mask) back to the consonant before it, in the
+/// syllable `start..end`. Each goes back no further than the ZWNJ before it, which turned off
+/// the rest, so a syllable of any number of joiners is gone through once: going back to the
+/// consonant from each, as HarfBuzz does, took the square of a run of joiners in steps, charged
+/// to nothing (a consonant, 100,000 ZWNJ and a vowel sign: five thousand million). What it
+/// turns off is the same.
+fn zwnj_turns_half_forms_off(info: &mut [Glyph], start: usize, end: usize, half: u32) {
+    let is_zwnj = |g: &Glyph| is_joiner(g) && g.category == cat::ZWNJ;
     for i in start + 1..end {
-        if is_joiner(&info[i]) {
-            let non_joiner = info[i].category == cat::ZWNJ;
-            let mut j = i;
-            loop {
-                j -= 1;
-                if non_joiner {
-                    info[j].mask &= !ind.masks[M_HALF];
-                }
-                if j <= start || is_consonant(&info[j]) {
-                    break;
-                }
+        // (A ZWJ turns nothing off)
+        if !is_zwnj(&info[i]) {
+            continue;
+        }
+        let mut j = i;
+        loop {
+            j -= 1;
+            crate::layout::done(1);
+            info[j].mask &= !half;
+            if j <= start || is_consonant(&info[j]) || is_zwnj(&info[j]) {
+                break;
             }
         }
     }
@@ -847,6 +857,69 @@ mod tests {
         let deva = [(0x905, 1), (0x945, 2), (0x25CC, 3)];
         let circle_to_9 = words(&[1, 6, 6, 1, 1, 3]);
         assert_eq!(shaped(b"dev2", b"deva", &deva, "\u{905}\u{945}", &[(b"ccmp", &[0])], &[(1, 0x02, vec![circle_to_9])]), vec![(1, 0), (9, 1), (2, 1)]);
+    }
+
+    /// A consonant then thousands of ZWNJ: each went back to the consonant, the square of them
+    /// in steps, which no work was charged for. What's turned off is as HarfBuzz turns it off:
+    /// from each ZWNJ back to the consonant before it, and that consonant.
+    #[test]
+    fn a_run_of_joiners_is_gone_through_once_turning_half_forms_off() {
+        use super::{HALF, cat, zwnj_turns_half_forms_off};
+        use crate::layout::done_so_far;
+        use crate::testing::glyph;
+        let of = |cats: &[u8]| -> Vec<crate::Glyph> {
+            cats.iter()
+                .map(|&c| {
+                    let mut g = glyph(1, 0);
+                    (g.category, g.mask) = (c, HALF | 1);
+                    g
+                })
+                .collect()
+        };
+        // As HarfBuzz's loop has it
+        let reference = |info: &mut [crate::Glyph]| {
+            for i in 1..info.len() {
+                if super::is_joiner(&info[i]) {
+                    let non_joiner = info[i].category == cat::ZWNJ;
+                    let mut j = i;
+                    loop {
+                        j -= 1;
+                        if non_joiner {
+                            info[j].mask &= !HALF;
+                        }
+                        if j == 0 || super::is_consonant(&info[j]) {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let n = 4000;
+        let mut cats = vec![cat::ZWNJ; n];
+        cats[0] = cat::C;
+        let mut info = of(&cats);
+        let before = done_so_far();
+        zwnj_turns_half_forms_off(&mut info, 0, n, HALF);
+        let taken = done_so_far() - before;
+        assert!(taken <= 2 * n, "{taken} steps for {n} glyphs");
+        assert!(info[..n - 1].iter().all(|g| g.mask == 1) && info[n - 1].mask == HALF | 1);
+        // Joiners of both kinds, consonants, matras and a ZWNJ that ligated (no longer a joiner),
+        // in every order of six
+        let kinds = [cat::C, cat::ZWNJ, cat::ZWJ, cat::M];
+        for code in 0..kinds.len().pow(6) {
+            let cats: Vec<u8> = (0..6).map(|k| kinds[code / kinds.len().pow(k) % kinds.len()]).collect();
+            for ligated in [None, Some(2), Some(4)] {
+                let (mut ours, mut theirs) = (of(&cats), of(&cats));
+                if let Some(k) = ligated {
+                    ours[k].props |= crate::LIGATED;
+                    theirs[k].props |= crate::LIGATED;
+                }
+                zwnj_turns_half_forms_off(&mut ours, 0, 6, HALF);
+                reference(&mut theirs);
+                let masks = |v: &[crate::Glyph]| v.iter().map(|g| g.mask).collect::<Vec<_>>();
+                assert_eq!(masks(&ours), masks(&theirs), "{cats:?}, {ligated:?} ligated");
+            }
+        }
     }
 
     #[test]

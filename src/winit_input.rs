@@ -188,6 +188,12 @@ pub fn cursor_icon(c: CursorIcon) -> winit::window::CursorIcon {
     }
 }
 
+/// Pixels per point `s`, for turning the window's pixels into points: 1 when it isn't a scale (0, as
+/// `WinitInput::default()` leaves it, negative or not a number), and never under a tenth.
+fn scale(s: f32) -> f32 {
+    if s.is_finite() && s > 0.0 { s.max(0.1) } else { 1.0 }
+}
+
 /// Collects window events between frames.
 ///
 /// Events can come faster than frames, and reach the UI in the order they happened: a frame
@@ -358,7 +364,7 @@ impl WinitInput {
                 self.pixels_per_point = *scale_factor as f32;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let k = 1.0 / self.pixels_per_point.max(0.1);
+                let k = 1.0 / scale(self.pixels_per_point);
                 i.pointer = Some(vec2(position.x as f32 * k, position.y as f32 * k) - self.origin);
             }
             WindowEvent::CursorLeft { .. } => i.pointer = None,
@@ -393,7 +399,7 @@ impl WinitInput {
                 self.alt_tap.other_pressed();
                 let d = match delta {
                     MouseScrollDelta::LineDelta(x, y) => vec2(*x, *y) * 40.0,
-                    MouseScrollDelta::PixelDelta(p) => vec2(p.x as f32, p.y as f32) * (1.0 / self.pixels_per_point.max(0.1)),
+                    MouseScrollDelta::PixelDelta(p) => vec2(p.x as f32, p.y as f32) * (1.0 / scale(self.pixels_per_point)),
                 };
                 // Where the pointer is now, not when the frame runs
                 self.queue.wheel(d, i.modifiers, i.pointer);
@@ -587,6 +593,19 @@ mod tests {
         assert_eq!(w.take(1.0).pointer, Some(crate::geom::vec2(40.0, 20.0)));
         w.on_event(&WindowEvent::CursorLeft { device_id: device() });
         assert_eq!(w.take(1.1).pointer, None);
+    }
+
+    /// An adapter made with `default()`, or given a scale that isn't one, takes the window's pixels as points (it
+    /// took them as ten times as many).
+    #[test]
+    fn with_no_scale_given_the_pointer_and_wheel_are_in_the_windows_pixels() {
+        for scale in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let mut w = WinitInput { pixels_per_point: scale, ..Default::default() };
+            w.on_event(&WindowEvent::CursorMoved { device_id: device(), position: PhysicalPosition::new(100.0, 40.0) });
+            w.on_event(&WindowEvent::MouseWheel { device_id: device(), delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 12.0)), phase: winit::event::TouchPhase::Moved });
+            let input = w.take(1.0);
+            assert_eq!((input.pointer, input.wheel), (Some(vec2(100.0, 40.0)), vec2(0.0, 12.0)), "scale {scale}");
+        }
     }
 
     /// A file dropped from another app comes as `Dropped`, where the pointer was last seen.

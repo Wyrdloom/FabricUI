@@ -5,13 +5,13 @@
 //! as the compositor is ready for them. What the area decides is also checked without GTK, in
 //! fabric_gtk's unit tests (`frames`, `waiting`).
 
-use fabric_gtk::{Gpu, e2e, gtk};
+use fabric_gtk::{Gpu, e2e};
 
 /// GTK on one thread (it can be started on only one): each check in turn. It fails without a
 /// display, a GPU, or (for the last) Wayland.
 #[test]
 fn in_real_gtk_windows() {
-    gtk::init().expect("GTK starts (a display)");
+    fabric_ui_e2e::start_gtk();
     Gpu::shared().expect("a GPU");
     e2e::a_closed_popup_fades_out_taking_no_input_then_its_widget_goes();
     e2e::an_idle_window_painted_by_cairo_draws_no_frames();

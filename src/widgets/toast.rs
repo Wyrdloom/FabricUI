@@ -16,6 +16,10 @@ const TOASTS: Id = Id(0x00fa_b51c_7057_0001);
 const SLIDE: f64 = super::animate::ENTER;
 /// How far a toast slides, coming and going.
 const SLIDE_BY: f32 = 40.0;
+/// The most toasts kept: with more, the oldest go. (Those with no room wait their turn, their time not
+/// counting, so an app reporting the same failure again and again while its window isn't drawn would keep
+/// every one, and show them for days after.)
+const MOST_KEPT: usize = 100;
 
 /// A message to show for a while (`Context::toast`).
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +159,7 @@ impl Toasts {
 impl Context {
     /// Shows `toast` (drawn by `Ui::show_toasts`), returning its number (to `dismiss_toast`).
     pub fn toast(&mut self, toast: Toast) -> u64 {
+        let still = self.theme.reduce_motion;
         let t = self.state::<Toasts>(TOASTS);
         t.next += 1;
         let id = t.next;
@@ -162,6 +167,11 @@ impl Context {
         // until closed.)
         let left = if toast.duration.is_nan() { Toast::new("").duration } else { toast.duration };
         t.shown.push(Shown { id, left, toast, born: None, rect: Rect::NOTHING });
+        let extra = t.shown.len().saturating_sub(MOST_KEPT);
+        if extra > 0 {
+            let gone: Vec<Shown> = t.shown.drain(..extra).collect();
+            t.go(gone, still);
+        }
         id
     }
 
@@ -253,14 +263,17 @@ impl Ui<'_> {
         // top, its Dismiss out of reach and the pointer kept from what was under it)
         let room = (screen.height() - margin * 2.0 - pad * 2.0).max(close_w);
         let wrap = w - pad * 2.0 - close_w - 4.0;
-        let galleys: Vec<_> = list.iter().map(|(_, t, _)| fit_lines(self, &t.text, theme.text_size, wrap, room)).collect();
+        // (Only those there's room for are laid out, not every one waiting)
+        let mut galleys: Vec<Option<Galley>> = list.iter().map(|_| None).collect();
         let mut y = screen.max.y - margin;
         let mut rects = vec![Rect::NOTHING; list.len()];
         for i in (0..list.len()).rev() {
-            let h = galleys[i].size.y.max(close_w) + pad * 2.0;
+            let galley = fit_lines(self, &list[i].1.text, theme.text_size, wrap, room);
+            let h = galley.size.y.max(close_w) + pad * 2.0;
             if i + 1 < list.len() && y - h < screen.min.y + margin {
                 break;
             }
+            galleys[i] = Some(galley);
             // Sliding in from the right as it comes (not when motion is reduced)
             let p = ((now - list[i].2) / SLIDE).clamp(0.0, 1.0) as f32;
             let slide = if theme.reduce_motion { 0.0 } else { (1.0 - super::animate::ease_out(p)) * SLIDE_BY };
@@ -273,14 +286,12 @@ impl Ui<'_> {
         self.popup_area_at(TOASTS, all, true, true, |ui| {
             for (i, (id, toast, _)) in list.iter().enumerate() {
                 let r = rects[i];
-                if r == Rect::NOTHING {
-                    continue;
-                }
+                let Some(galley) = galleys[i].as_ref().filter(|_| r != Rect::NOTHING) else { continue };
                 let v = theme.variant(toast.variant);
                 let node_id = TOASTS.with(id);
                 ui.ctx.painter.rect(LayerId::Popup, Rect::EVERYTHING, r, v.bg, theme.radius);
                 ui.ctx.painter.rect(LayerId::Popup, Rect::EVERYTHING, Rect::from_min_size(r.min, vec2(4.0, r.height())), v.border, theme.radius);
-                ui.ctx.painter.text(LayerId::Popup, Rect::EVERYTHING, r.min + vec2(pad + 2.0, pad), &galleys[i], v.text);
+                ui.ctx.painter.text(LayerId::Popup, Rect::EVERYTHING, r.min + vec2(pad + 2.0, pad), galley, v.text);
                 ui.access_node(node_id, r, Role::Status, &toast.text);
                 ui.with_access_parent(node_id, |ui| {
                     let c = Rect::from_min_size(vec2(r.max.x - close_w - pad * 0.5, r.min.y + pad), vec2(close_w, close_w));
@@ -388,6 +399,21 @@ mod tests {
             ui.ctx().toast(Toast::error("Couldn't save"));
         }
         ui.show_toasts();
+    }
+
+    /// Toasts made again and again while none is drawn (the same failure reported while the window isn't) are
+    /// kept only up to a number, the oldest going: the newest shows, and the rest don't wait for days.
+    #[test]
+    fn toasts_made_without_end_keep_only_the_newest() {
+        let mut h = Harness::new(|ui| ui.show_toasts());
+        for i in 0..super::MOST_KEPT + 50 {
+            h.ctx().toast(Toast::new(format!("Failed {i}")));
+        }
+        assert_eq!(h.ctx().toasts().len(), super::MOST_KEPT);
+        h.step();
+        let newest = format!("Failed {}", super::MOST_KEPT + 49);
+        assert!(h.query(Role::Status, &newest).is_some(), "the newest shows");
+        assert!(h.query(Role::Status, "Failed 0").is_none(), "the oldest went");
     }
 
     /// Once in, a toast asks for no frames until its time is up; closed, it slides out taking no

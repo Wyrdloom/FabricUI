@@ -51,7 +51,7 @@ fn key_a(widget: &gtk::DrawingArea) -> gdk::Event {
 
 #[test]
 fn signals_that_come_while_a_frame_runs_wait_for_it_and_go_on_in_order() {
-    gtk::init().expect("GTK starts (a display)");
+    fabric_ui_e2e::start_gtk();
     let area: Rc<RefCell<Option<(gtk::DrawingArea, FabricArea)>>> = Rc::default();
     let text = Rc::new(RefCell::new(String::new()));
     let frames = Rc::new(Cell::new(0));

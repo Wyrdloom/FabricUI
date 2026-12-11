@@ -15,6 +15,23 @@ const IN: f64 = 0.3;
 /// How far a page shrinks as it goes (Web UI's `scale(0.97)`).
 const SHRINK: f32 = 0.03;
 
+#[cfg(test)]
+thread_local! {
+    /// Times what the page shown drew was kept in a new allocation.
+    static KEPT_ANEW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What the page shown drew since `mark`, kept in `last` (its allocation kept from frame to frame).
+fn keep_drawn(painter: &crate::paint::Painter, mark: usize, last: &mut Vec<(Rect, Quad)>) {
+    #[cfg(test)]
+    let before = last.as_ptr();
+    painter.drawn_since_into(mark, last);
+    #[cfg(test)]
+    if last.as_ptr() != before {
+        KEPT_ANEW.with(|n| n.set(n.get() + 1));
+    }
+}
+
 #[derive(Default)]
 struct Transition {
     /// The page shown, and when it last changed.
@@ -66,7 +83,8 @@ impl Ui<'_> {
             Some(k) if k != key => {
                 // (Changing again while the old page is still going keeps it going)
                 if now - st.since >= HOLD {
-                    st.old = std::mem::take(&mut st.last);
+                    // (Swapped, so the page shown next keeps the old one's allocation)
+                    std::mem::swap(&mut st.old, &mut st.last);
                     st.since = now;
                 }
                 st.key = Some(key);
@@ -92,14 +110,14 @@ impl Ui<'_> {
             Some((false, opacity, scale)) => {
                 st.old.clear();
                 let out = f(self);
-                st.last = self.ctx.painter.drawn_since(mark);
+                keep_drawn(&self.ctx.painter, mark, &mut st.last);
                 self.ctx.painter.fade_since(mark, centre, opacity, scale);
                 self.ctx.output.needs_repaint = true;
                 out
             }
             None => {
                 let out = f(self);
-                st.last = self.ctx.painter.drawn_since(mark);
+                keep_drawn(&self.ctx.painter, mark, &mut st.last);
                 out
             }
         };
@@ -154,5 +172,22 @@ mod tests {
         }
         assert!(red(&h.output().quads, 1.0) && !red(&h.output().quads, 0.5), "the next page, as it is");
         assert!(!h.output().needs_repaint, "and nothing more to draw");
+    }
+
+    /// A page drawn frame after frame keeps what it drew in the one allocation, not a new one each frame (it copied
+    /// all of the page's quads into a new one every frame).
+    #[test]
+    fn a_page_drawn_again_keeps_what_it_drew_in_one_allocation() {
+        let mut h = Harness::new(|ui| {
+            ui.page_transition("t", 1, |ui| {
+                for i in 0..20 {
+                    ui.label(&format!("Line {i}"));
+                }
+            });
+        });
+        h.steps(2);
+        let before = KEPT_ANEW.with(|n| n.get());
+        h.steps(10);
+        assert_eq!(KEPT_ANEW.with(|n| n.get()) - before, 0);
     }
 }

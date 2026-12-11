@@ -170,6 +170,7 @@ impl Ui<'_> {
         let saved = self.clip;
         self.clip = self.clip.intersect(&field.expand(-1.0));
         let current = names.get(*selected).copied();
+        let mut name_cut = false;
         match current {
             Some(name) => {
                 let side = if look.icon_only { em * 2.0 } else { pic };
@@ -189,7 +190,8 @@ impl Ui<'_> {
                     self.clip = inside;
                     // (The name ends with "…" where it meets them)
                     let end = row.max.x - if badge > 0.0 { badge + em } else { 0.0 };
-                    let (g, _) = self.layout_text_fitted(name, em, end - row.min.x);
+                    let (g, cut) = self.layout_text_fitted(name, em, end - row.min.x);
+                    name_cut = cut;
                     let clip = self.clip;
                     self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2(end.max(row.min.x), row.max.y)));
                     self.paint_galley(vec2(row.min.x, line.center().y - g.size.y * 0.5), &g, text_color);
@@ -197,7 +199,9 @@ impl Ui<'_> {
                 }
             }
             None => {
-                let g = self.layout_text(look.placeholder, em, None);
+                // (Ending with "…" inside the field, not cut off mid-letter at its edge)
+                let (g, cut) = self.layout_text_fitted(look.placeholder, em, field.width() - pad * 2.0);
+                name_cut = cut;
                 self.paint_galley(vec2(field.min.x + pad, field.center().y - g.size.y * 0.5), &g, theme.weak_text);
             }
         }
@@ -212,11 +216,14 @@ impl Ui<'_> {
         node.value = current.map(String::from);
         node.expanded = Some(is_open);
         let title_of = |i: usize| look.titles.and_then(|t| t.get(i).copied()).unwrap_or(names[i]);
+        // (Its tooltip is the option's title when that isn't its name, or its whole name when ending with "…")
         if let Some(name) = current {
             let title = title_of(*selected).to_string();
-            if title != name || look.icon_only {
+            if title != name || look.icon_only || name_cut {
                 self.tooltip(&r, &title);
             }
+        } else if name_cut {
+            self.tooltip(&r, look.placeholder);
         }
         if !is_open {
             return r;
@@ -422,10 +429,10 @@ impl Ui<'_> {
         let field_w = shown_w + pic + 6.0 + theme.button_padding.x * 2.0 + 2.0;
         let label = (!text.is_empty()).then(|| self.layout_text(text, theme.text_size, None));
         let label_w = label.as_ref().map_or(0.0, |g| g.size.x + theme.item_spacing.x * 2.0);
-        let row = self.allocate(vec2((label_w + field_w).min(self.layout.max_rect.width().max(0.0)), theme.row_height));
+        let (row, label_w) = self.fitted_field_row(label_w, field_w, theme.row_height);
+        // (A label longer than its part of the row ends with "…", where it ran on under the field)
         if let Some(galley) = label {
-            let color = if self.enabled { theme.text } else { theme.weak_text };
-            self.paint_galley(vec2(row.min.x, row.center().y - galley.size.y * 0.5), &galley, color);
+            self.row_label(text, galley, Rect::from_min_max(row.min, vec2((row.min.x + label_w - 4.0).min(row.max.x), row.max.y)));
         }
         Rect::from_min_max(vec2((row.min.x + label_w).min(row.max.x), row.min.y), row.max)
     }
@@ -634,6 +641,31 @@ mod tests {
         let wide = h.ctx().fonts.layout("Save Web UI Markdown as a file", crate::text::FontId::DEFAULT, crate::theme::Theme::default().text_size, None).size.x;
         assert!(field.width() < wide, "sized to Export, not the widest option: {field:?}");
         assert!(h.get(Role::Button, "After").rect.min.x >= field.max.x);
+    }
+
+    /// In a row narrower than its label and field, the field stays in the room, its label giving way and ending with
+    /// "…" (it ran on under the field, which ran past the row), and the placeholder ends with "…" inside the field (cut
+    /// off mid-letter at its edge); their whole texts are their tooltips.
+    #[test]
+    fn in_a_narrow_row_the_label_and_placeholder_end_with_an_ellipsis_inside_it() {
+        const LABEL: &str = "Which of the project's servers runs it";
+        const PLACEHOLDER: &str = "Choose one of the project's servers";
+        let mut h = Harness::new(|ui| {
+            ui.horizontal(|ui| {
+                let mut none = 9;
+                let look = TileSelect { placeholder: PLACEHOLDER, width_chars: Some(30.0), ..Default::default() };
+                ui.tile_select_with(LABEL, &mut none, &FEW, look, |_, _, _, _| 0.0);
+            });
+        });
+        h.ctx().set_separate_popups(true);
+        h.set_size(vec2(260.0, 300.0)).step();
+        let field = h.get(Role::ComboBox, LABEL);
+        assert!(field.rect.max.x <= 260.5 && field.rect.width() > 60.0, "the field in the room: {:?}", field.rect);
+        assert_eq!(field.description.as_deref(), Some(PLACEHOLDER), "the placeholder cut short as its tooltip");
+        assert!(h.output().popups.is_empty());
+        h.hover_at(vec2(12.0, field.rect.center().y));
+        h.pass_time(2.0).step();
+        assert_eq!(h.output().popups.len(), 1, "the label's tooltip");
     }
 
     /// With `width_chars`, a field in a row keeps its width whatever it shows, ending a long name with "…", so what

@@ -3,9 +3,28 @@
 //! or three shades, turned, flipped, crossed out, and with a count. The icon's paths are any
 //! `Icon`; the shapes are Web UI's own.
 
+use crate::context::Id;
 use crate::geom::{Color, Rect, vec2};
 use crate::ui::Ui;
 use crate::widgets::icon::{Icon, Shade};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+/// The pieces styled icons were last drawn as, by icon, style and colours (`IconStyle::layers_key`): an icon
+/// drawn every frame is cut into its pieces once, not each frame (its shape's and slash's path data read, and
+/// its paths copied, turned and hashed again for each of a page's icons).
+#[derive(Default)]
+struct LayerCache {
+    layers: HashMap<u64, Arc<Vec<IconLayer>>>,
+    /// How many were made (for tests that it's once each).
+    #[cfg(test)]
+    made: usize,
+}
+
+const LAYER_CACHE: Id = Id(0x00fa_b51c_1c07_0002);
+/// Styled icons kept before they're all dropped (those still drawn are made again).
+const LAYERS_KEPT: usize = 2048;
 
 /// A shape an icon is drawn inside, as `webui-icon`'s `shape` (or a name's `circle_` start).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -260,6 +279,16 @@ pub struct IconLayer {
 }
 
 impl IconStyle {
+    /// Stands for the pieces `layers` makes of `glyph` in `colors`: everything they're made from.
+    fn layers_key(&self, glyph: &Icon, colors: &IconColors) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        glyph.layers_key().hash(&mut h);
+        (self.shape, self.backing, self.bordered, self.inverted, self.fill, self.shade, self.flip, self.ban, self.sharp).hash(&mut h);
+        (self.rotate.to_bits(), self.stroke.map(f32::to_bits)).hash(&mut h);
+        (colors.main.0.map(f32::to_bits), colors.offset.0.map(f32::to_bits)).hash(&mut h);
+        h.finish()
+    }
+
     /// Whether the shape behind shows.
     pub fn shows_shape(&self) -> bool {
         self.backing || self.bordered || self.inverted
@@ -331,7 +360,24 @@ impl Ui<'_> {
     /// `glyph` drawn in `rect` as `style` says, in `colors`: see `IconStyle::layers`. A count is
     /// drawn at its top right, as a small pill.
     pub fn paint_styled_icon(&mut self, glyph: &Icon, style: &IconStyle, rect: Rect, colors: &IconColors) {
-        for layer in style.layers(glyph, colors) {
+        let key = style.layers_key(glyph, colors);
+        let layers = match self.ctx.state::<LayerCache>(LAYER_CACHE).layers.get(&key) {
+            Some(layers) => layers.clone(),
+            None => {
+                let layers = Arc::new(style.layers(glyph, colors));
+                let cache = self.ctx.state::<LayerCache>(LAYER_CACHE);
+                if cache.layers.len() >= LAYERS_KEPT {
+                    cache.layers.clear();
+                }
+                cache.layers.insert(key, layers.clone());
+                #[cfg(test)]
+                {
+                    cache.made += 1;
+                }
+                layers
+            }
+        };
+        for layer in layers.iter() {
             self.paint_icon(&layer.icon, rect, layer.color);
         }
         if let Some(count) = &style.count {
@@ -513,6 +559,44 @@ mod tests {
         assert_ne!(thin, glyph);
         assert_eq!(thin.shade(Shade::Tertiary), glyph.shade(Shade::Tertiary));
         assert_eq!(glyph.shades(), vec![Shade::Primary, Shade::Secondary, Shade::Tertiary]);
+    }
+
+    /// An icon drawn frame after frame is cut into its pieces once; another style, colour or icon is cut
+    /// for itself, and each is drawn as its own pieces say.
+    #[test]
+    fn a_styled_icon_drawn_every_frame_is_cut_into_its_pieces_once() {
+        use crate::Harness;
+        /// The icons to draw (the shaded one or the plain, its style, in blue or red), and how many pieces each was drawn as.
+        type Drawn = (Vec<(bool, &'static str, bool)>, Vec<usize>);
+        let check = Icon::from_webui(CHECK).unwrap();
+        // (The same paths, in other shades: other pieces)
+        let plain = Icon::from_webui("WEBUI-ICON-CHECK\nM-50 0L-10 40L50 -40\nM0 0L10 10\n20|M5 5L20 20").unwrap();
+        let mut h = Harness::new_state(
+            move |ui, s: &mut Drawn| {
+                s.1.clear();
+                for (shaded, spec, blue) in s.0.clone() {
+                    let style = IconSpec::parse(spec).style;
+                    let mut c = colors();
+                    if blue {
+                        c.main = Color::rgb(0.0, 0.0, 1.0);
+                    }
+                    let layer = ui.layer;
+                    let before = ui.ctx().painter.target_len(layer);
+                    let rect = Rect::from_min_size(vec2(0.0, 0.0), vec2(32.0, 32.0));
+                    ui.paint_styled_icon(if shaded { &check } else { &plain }, &style, rect, &c);
+                    s.1.push(ui.ctx().painter.target_len(layer) - before);
+                }
+            },
+            (vec![(true, "x|shade:duo", false)], Vec::new()),
+        );
+        let made = |h: &mut Harness<Drawn>| h.ctx().state::<LayerCache>(LAYER_CACHE).made;
+        h.steps(5);
+        assert_eq!(made(&mut h), 1, "once, however many frames draw it");
+        assert_eq!(h.state().1, vec![3], "a piece for each run of a shade");
+        h.state_mut().0 = vec![(true, "x|shade:duo", false), (true, "circle_x|backing|bordered|ban", false), (true, "x|shade:duo", true), (false, "x|shade:duo", false)];
+        h.steps(5);
+        assert_eq!(made(&mut h), 4, "each style, colour and icon once");
+        assert_eq!(h.state().1, vec![3, 6, 3, 1], "each drawn as its own pieces");
     }
 
     #[test]

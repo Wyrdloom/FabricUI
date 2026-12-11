@@ -85,7 +85,7 @@ struct App {
 
 #[test]
 fn a_popup_from_a_narrow_area_is_shown_whole_over_the_window_and_takes_clicks_and_keys() {
-    gtk::init().expect("GTK starts (a display)");
+    fabric_ui_e2e::start_gtk();
     let names: Vec<String> = (0..30).map(|i| format!("Option {i}")).collect();
     let app: Rc<RefCell<App>> = Rc::default();
     // A strip 40 points tall across the top of a window 300 tall, as a header is

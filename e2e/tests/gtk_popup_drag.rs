@@ -54,7 +54,7 @@ struct Panel {
 
 #[test]
 fn a_popup_dragged_by_its_header_stays_under_the_pointer() {
-    gtk::init().expect("GTK starts (a display)");
+    fabric_ui_e2e::start_gtk();
     let panel = Rc::new(Panel { at: Cell::new(vec2(40.0, 40.0)), grab: Cell::new(None) });
     let area = {
         let panel = panel.clone();

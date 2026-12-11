@@ -181,6 +181,11 @@ pub(crate) struct SystemFonts {
     /// Faces whose files couldn't be read or weren't fonts: never read again (2026-12-03: each
     /// character looked for read them again, on the UI's thread).
     failed: std::collections::HashSet<usize>,
+    /// The bytes of each file a loaded face was read from, while a face still holds them: the
+    /// faces of a collection share one copy, read once (each face used read the whole file again
+    /// and kept its own copy, tens of megabytes apiece for a collection of Chinese, Japanese and
+    /// Korean faces).
+    files_read: HashMap<PathBuf, std::sync::Weak<[u8]>>,
     /// The order faces are tried in for a kind of character (`kind_of`), as an emoji or not, and
     /// with colour faces or not: built once each.
     orders: HashMap<(u8, bool, bool), Vec<usize>>,
@@ -385,6 +390,7 @@ impl SystemFonts {
             faces,
             loaded: HashMap::new(),
             failed: Default::default(),
+            files_read: HashMap::new(),
             orders: HashMap::new(),
             found: HashMap::new(),
             missing: [Vec::new(), Vec::new()],
@@ -506,16 +512,26 @@ impl SystemFonts {
         if self.failed.contains(&i) {
             return None;
         }
-        #[cfg(test)]
-        {
-            self.reads += 1;
-        }
         let face = &self.faces[i];
-        let data = self.files.open(&face.path).and_then(|mut file| {
-            let mut data = Vec::new();
-            file.read_to_end(&mut data).ok().map(|_| data)
-        });
-        let font = data.and_then(|data| Font::new(data.into(), face.index).ok());
+        let data: Option<Arc<[u8]>> = match self.files_read.get(&face.path).and_then(|kept| kept.upgrade()) {
+            Some(data) => Some(data),
+            None => {
+                #[cfg(test)]
+                {
+                    self.reads += 1;
+                }
+                let data = self.files.open(&face.path).and_then(|mut file| {
+                    let mut data = Vec::new();
+                    file.read_to_end(&mut data).ok().map(|_| Arc::<[u8]>::from(data))
+                });
+                match &data {
+                    Some(data) => self.files_read.insert(face.path.clone(), Arc::downgrade(data)),
+                    None => self.files_read.remove(&face.path),
+                };
+                data
+            }
+        };
+        let font = data.and_then(|data| Font::new(data, face.index).ok());
         let Some(font) = font.map(Arc::new) else {
             self.failed.insert(i);
             return None;
@@ -724,6 +740,50 @@ mod tests {
         assert!(fonts.known('\u{F0000}', false, true).is_some_and(|f| f.is_none()));
         // Without colour faces it's looked for again: a colour face may have been the one
         assert!(fonts.known('\u{F0000}', false, false).is_none());
+    }
+
+    /// A collection of `faces` fonts, each the font `font` (its tables shared, as a collection
+    /// shares them).
+    fn collection(font: &[u8], faces: u32) -> Vec<u8> {
+        let start = 12 + 4 * faces;
+        let mut data = b"ttcf".to_vec();
+        data.extend([0, 1, 0, 0]);
+        data.extend(faces.to_be_bytes());
+        for _ in 0..faces {
+            data.extend(start.to_be_bytes());
+        }
+        // A table's offset in the font's directory is from the start of the file
+        let mut font = font.to_vec();
+        let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+        for t in 0..tables {
+            let at = 12 + t * 16 + 8;
+            let offset = u32::from_be_bytes([font[at], font[at + 1], font[at + 2], font[at + 3]]) + start;
+            font[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+        data.extend(font);
+        data
+    }
+
+    /// A collection's faces share one copy of its file, read once: each face loaded read the
+    /// whole file again and kept a copy of its own.
+    #[test]
+    fn the_faces_of_a_collection_are_read_from_one_copy_of_its_file() {
+        let folder = FontFolder::new();
+        folder.1.add(folder.0.join("three.ttc"), collection(include_bytes!("../tests/fonts/NotoSansCJK-test.otf"), 3));
+        let mut fonts = folder.fonts();
+        let faces: Vec<usize> = (0..fonts.faces.len()).filter(|&i| fonts.faces[i].path.ends_with("three.ttc")).collect();
+        assert_eq!(faces.len(), 3);
+        let reads = fonts.reads;
+        let loaded: Vec<Arc<Font>> = faces.iter().map(|&i| fonts.load_face(i).expect("a face of the collection")).collect();
+        assert_eq!(fonts.reads - reads, 1, "the file is read for its first face alone");
+        assert!(loaded.iter().all(|f| f.glyph_index('漢') != 0) && !Arc::ptr_eq(&loaded[0], &loaded[1]));
+        // Once no face holds the file, it isn't kept: a face loaded later reads it again
+        let weak = fonts.files_read[&folder.0.join("three.ttc")].clone();
+        fonts.loaded.clear();
+        drop(loaded);
+        assert!(weak.upgrade().is_none(), "nothing keeps the file's bytes but its faces");
+        assert!(fonts.load_face(faces[2]).is_some());
+        assert_eq!(fonts.reads - reads, 2);
     }
 
     /// Folders are followed through links (font folders are often links into a package or a

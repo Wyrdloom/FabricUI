@@ -120,7 +120,7 @@ struct LabelWidths {
 }
 
 /// The share of a labelled row its label may take, least and most.
-const LABEL_LEAST: f32 = 0.4;
+pub(crate) const LABEL_LEAST: f32 = 0.4;
 const LABEL_MOST: f32 = 0.6;
 
 /// What a value field remembers while a value is being typed into it, and the frame it was
@@ -156,14 +156,50 @@ impl Ui<'_> {
         // (A row whose width isn't a number gives its label none: `clamp` panics on NaN ends)
         let width = finite_or(row.width(), 0.0).max(0.0);
         let label_w = longest.clamp(width * LABEL_LEAST, width * LABEL_MOST).floor();
-        let color = if self.enabled { theme.text } else { theme.weak_text };
-        // (A label longer than its part of the row ends with "…")
-        let galley = if galley.size.x > label_w - 4.0 { self.layout_text_fitted(text, theme.text_size, label_w - 4.0).0 } else { galley };
-        let clip_saved = self.clip;
-        self.clip = self.clip.intersect(&Rect::from_min_max(row.min, vec2(row.min.x + label_w - 4.0, row.max.y)));
-        self.paint_galley(vec2(row.min.x, row.center().y - galley.size.y * 0.5), &galley, color);
-        self.clip = clip_saved;
+        // (A fitted box round it is told how wide the row is with the label whole)
+        if galley.size.x > label_w - 4.0 {
+            self.note_narrowed(want / LABEL_MOST, width);
+        }
+        self.row_label(text, galley, Rect::from_min_max(row.min, vec2(row.min.x + label_w - 4.0, row.max.y)));
         Rect::from_min_max(vec2(row.min.x + label_w, row.min.y), row.max)
+    }
+
+    /// A label and field in a horizontal row, `label_w` and `field_w` wide whole: their row, as wide as both and never
+    /// wider than the room it has (what's left of a row that doesn't wrap, or a row's width: they ran on past it), and
+    /// how wide the label is in it. Narrowed, the label gives way first, down to `LABEL_LEAST` of the row, the field
+    /// keeping its width as far as it can (the label took it all, leaving the field none). A fitted box round it is
+    /// told how much wider it is whole.
+    pub(crate) fn fitted_field_row(&mut self, label_w: f32, field_w: f32, height: f32) -> (Rect, f32) {
+        let room = match self.layout.dir {
+            crate::ui::Direction::Horizontal { wrap: false } => self.available_width(),
+            _ => self.layout.max_rect.width(),
+        };
+        let row = self.allocate(vec2((label_w + field_w).min(finite_or(room, label_w + field_w).max(0.0)), height));
+        let w = row.width();
+        self.note_narrowed(label_w + field_w, w);
+        let label_w = if label_w + field_w > w + 0.5 { label_w.min((w - field_w).max(w * LABEL_LEAST)) } else { label_w };
+        (row, label_w)
+    }
+
+    /// A field's label (`text`, laid out as `galley`) at the left of `rect`, in its middle: ending with "…" inside it
+    /// when it's wider (it ran on under the field), its whole text then its tooltip. The field after it is named with
+    /// all of it for a screen reader.
+    pub(crate) fn row_label(&mut self, text: &str, galley: crate::text::Galley, rect: Rect) {
+        let theme = self.theme().clone();
+        let color = if self.enabled { theme.text } else { theme.weak_text };
+        let room = rect.width().max(0.0);
+        let cut = galley.size.x > room + 0.5;
+        let galley = if cut { self.layout_text_fitted(text, theme.text_size, room).0 } else { galley };
+        let clip_saved = self.clip;
+        self.clip = self.clip.intersect(&rect);
+        self.paint_galley(vec2(rect.min.x, rect.center().y - galley.size.y * 0.5), &galley, color);
+        self.clip = clip_saved;
+        if cut {
+            // (Its id from its place, not the next automatic one, so the field's id stays as it was whether it's cut)
+            let id = self.id.with(("row label", self.counter));
+            let r = self.interact(rect, id, Sense::HOVER);
+            self.tooltip(&r, text);
+        }
     }
 
     /// Draws a value field: background, an optional fill fraction and the value text.

@@ -70,7 +70,7 @@ pub use paint::{DrawCmd, LayerId, Painter, PopupOutput, Quad, SpanColors, Textur
 pub use path::PathError;
 pub use render::UiRenderer;
 pub use text::{Atlas, AtlasHeld, AtlasUpdate, DEFAULT_FONT, Decoration, DecorationKind, FontId, Fonts, Galley, PlacedGlyph, Row, SharedGalley, SpanStyle};
-pub use look::{HeadingStyle, Mark, SegmentLook, Texture};
+pub use look::{Glows, HeadingStyle, Mark, SegmentLook, Texture};
 pub use theme::{Accessibility, ButtonStyle, Look, Palette, Theme, Variant, WidgetVisuals, contrast, hex, luminance, readable};
 pub use ui::{Direction, Response, Sense, Ui};
 pub use widgets::{IconColors, IconFlip, IconShape, IconSpec, IconStyle, Pagination, RichResponse, RichSpan, RichText, Shade, ShadeMix, TilePart, TileSelect};

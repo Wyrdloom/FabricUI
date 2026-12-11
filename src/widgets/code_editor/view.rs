@@ -50,6 +50,7 @@ pub(crate) struct ScrollMarks {
 pub(crate) fn scroll_marks(ed: &CodeEditor, rows: usize, px: usize) -> ScrollMarks {
     let mut out = ScrollMarks::default();
     let mut cells: Vec<Option<(Severity, Pos)>> = Vec::new();
+    super::count(super::Count::MarksPlaced, ed.diagnostics.len());
     for d in &ed.diagnostics {
         match d.severity {
             Severity::Error => out.errors += 1,
@@ -74,6 +75,36 @@ pub(crate) fn scroll_marks(ed: &CodeEditor, rows: usize, px: usize) -> ScrollMar
     }
     out.marks = cells.into_iter().enumerate().filter_map(|(px, c)| c.map(|(severity, at)| ScrollMark { px, severity, at })).collect();
     out
+}
+
+/// What the scrollbar's marks were found for: the text (its revision), the diagnostics (the
+/// times they were set; edits moving them change the revision), the folds (their generation),
+/// the wrapping (its columns and tab width, None when not wrapped), and the rows and pixel rows
+/// they're spread over. While none changes, each diagnostic is on the row it was, and the marks
+/// are as they were.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MarksFor {
+    revision: u64,
+    diagnostics: u64,
+    folds: u64,
+    wrap: Option<(usize, usize)>,
+    rows: usize,
+    px: usize,
+}
+
+impl CodeEditor {
+    /// `scroll_marks`, kept from the last frame while what they're found for is the same
+    /// (`MarksFor`): a frame with nothing changed goes through no diagnostics.
+    pub(crate) fn scroll_marks_kept(&mut self, rows: usize, px: usize) -> Arc<ScrollMarks> {
+        let wrap = self.wrapping.as_ref().map(|w| (w.cols, w.tab));
+        let now = MarksFor { revision: self.revision, diagnostics: self.diagnostics_set, folds: self.folds.generation(), wrap, rows, px };
+        if let Some((_, marks)) = self.marks_kept.as_ref().filter(|(was, _)| *was == now) {
+            return marks.clone();
+        }
+        let marks = Arc::new(scroll_marks(self, rows, px));
+        self.marks_kept = Some((now, marks.clone()));
+        marks
+    }
 }
 
 /// The part of the scrollbar `bar` marks are drawn in: its right half, so the thumb shows beside them.
@@ -1297,7 +1328,7 @@ impl Ui<'_> {
         let thumb_h = if content_h > 0.0 { (bar.height() * text_rect.height() / content_h).clamp(20.0_f32.min(bar.height()), bar.height()) } else { bar.height() };
         let thumb_room = (bar.height() - thumb_h).max(1.0);
         // The errors and warnings marked beside the scrollbar, a mark for each pixel row holding any
-        let marks = scroll_marks(ed, rows, (bar.height() * ppp).floor().max(0.0) as usize);
+        let marks = ed.scroll_marks_kept(rows, (bar.height() * ppp).floor().max(0.0) as usize);
         let on_mark = self.ctx.input.pointer.and_then(|p| mark_at(&marks.marks, bar, ppp, p)).copied();
         if br.hovered && on_mark.is_some() {
             self.set_cursor_icon(CursorIcon::PointingHand);
@@ -1846,6 +1877,7 @@ impl Ui<'_> {
             if ed.tone_area == super::ToneArea::Line
                 && let Some(tone) = ed.line_tones.get(&line)
             {
+                super::count(super::Count::ToneCode, 1);
                 p.rect(layer, text_clip, Rect::from_min_size(vec2(m.text.min.x - 6.0, y), vec2(m.text.width() + 6.0, m.row_h)), ct.line_tone_color(*tone), 0.0);
             }
             if line == primary.head.line {
@@ -1969,7 +2001,9 @@ impl Ui<'_> {
             // The line's tone behind its number (on each of a wrapped line's rows): the number column only, or
             // across the gutter to meet the code when it tints the whole line
             if let Some(tone) = ed.line_tones.get(&line) {
-                let width = if ed.tone_area == super::ToneArea::Line { m.gutter.width() } else { m.gutter.width() - m.fold_w };
+                let whole = ed.tone_area == super::ToneArea::Line;
+                super::count(if whole { super::Count::ToneGutter } else { super::Count::ToneNumbers }, 1);
+                let width = if whole { m.gutter.width() } else { m.gutter.width() - m.fold_w };
                 self.ctx.painter.rect(layer, gutter_clip, Rect::from_min_size(vec2(m.gutter.min.x, y), vec2(width, m.row_h)), ct.line_tone_color(*tone), 0.0);
             }
             // The gutter: the line's number, and a marker where a block folds (on a wrapped line's
@@ -2233,9 +2267,10 @@ mod tests {
         }
     }
 
-    /// A completion's long label and detail are cut off at the list's edge: nothing past it is
-    /// drawn or takes the pointer, and a screen reader still hears the whole label (2026-12-03:
-    /// a long one ran past the list, and the window, and a click there chose it).
+    /// A completion's long label and detail are cut off at the list's edge: its row ends with "…"
+    /// inside the list, nothing past it is drawn or takes the pointer, and a screen reader still
+    /// hears the whole label, which is also its tooltip (2026-12-03: a long one ran past the list,
+    /// and the window, and a click there chose it).
     #[test]
     fn a_long_completion_is_cut_off_at_the_lists_edge() {
         let mut h = harness("pa");
@@ -2257,9 +2292,12 @@ mod tests {
         }
         let node = h.get(Role::ToggleButton, &label);
         assert_eq!(node.label, label, "the whole label for a screen reader");
-        // Past the list's width (380 at most) from where it starts, a click chooses nothing
-        let beyond = vec2(node.rect.min.x + 500.0, node.rect.center().y);
-        assert!(node.rect.contains(beyond), "the label itself reaches past the list");
+        assert_eq!(node.description.as_deref(), Some(label.as_str()), "and as its tooltip");
+        // The row's button ends inside the list, and past the list a click chooses nothing
+        let list = h.state().ed.assist.list_rect.expect("the list is shown");
+        assert!(node.rect.max.x <= list.max.x + 0.5, "the label stays inside the list: {:?} in {list:?}", node.rect);
+        let beyond = vec2(list.max.x + 100.0, node.rect.center().y);
+        assert!(beyond.x < 1200.0, "in the window, past the list");
         h.click_at(beyond);
         h.step();
         assert_eq!(h.state().ed.text(), "pa", "nothing chosen");
@@ -3389,36 +3427,37 @@ mod tests {
         assert_eq!(n.position, Some((1_000_001, 1_000_001)));
     }
 
-    /// A line's tone (coverage's, say) is drawn behind its number across the gutter, never over its code.
+    /// A line's tone (coverage's, say) is drawn behind its number only, on its row: never across the fold
+    /// markers' column, nor over its code.
     #[test]
     fn a_lines_tone_is_drawn_behind_its_number_in_the_gutter() {
         let mut h = harness("fn a() {\n    x();\n}");
         h.state_mut().ed.set_line_tones([(1, super::super::LineTone::Danger)]);
         h.step();
-        let n = h.get(Role::Code, "main.rs");
-        let danger = h.ctx().theme.code.line_danger.0;
-        let toned: Vec<[f32; 4]> = h.output().quads.iter().filter(|q| q.color == danger).map(|q| q.rect).collect();
-        assert_eq!(toned.len(), 1, "{toned:?}");
-        let [x0, y0, x1, y1] = toned[0];
-        let row_h = {
-            let fs = h.ctx().theme.text_size;
-            h.ctx().fonts.line_height(code_font(), fs).round()
-        };
-        // From the editor's left edge to the number column's end (not the fold markers' column, nor the code), on
-        // the second row
-        assert_eq!(x0, n.rect.min.x);
-        let fold_w = (row_h * 0.8).round();
-        let number_column_end = {
-            // (The last gutter quad drawn is its background, the whole gutter wide)
-            let gutter_bg = h.ctx().theme.code.gutter_bg.0;
-            let gutter = h.output().quads.iter().find(|q| q.color == gutter_bg).map(|q| q.rect).unwrap();
-            gutter[2] - fold_w
-        };
-        assert!((x1 - number_column_end).abs() < 0.5, "{toned:?}, the number column ends at {number_column_end}");
-        assert!((y0 - (n.rect.min.y + row_h)).abs() < 1.0 && (y1 - y0 - row_h).abs() < 1.0, "{toned:?}");
+        let tones = || (take_count(Count::ToneNumbers), take_count(Count::ToneGutter), take_count(Count::ToneCode));
+        tones();
+        h.step();
+        assert_eq!(tones(), (1, 0, 0), "behind the one line's number, and nowhere else");
+        // Each row of a wrapped line has it
+        h.state_mut().ed.set_text(&format!("a\n{}\nb", "word ".repeat(60)));
+        h.state_mut().ed.set_line_tones([(1, super::super::LineTone::Danger)]);
+        h.state_mut().ed.wrap = true;
+        h.steps(2);
+        let rows = h.state().ed.row_count() - 2;
+        assert!(rows > 1, "the line wraps");
+        tones();
+        h.step();
+        assert_eq!(tones(), (rows, 0, 0), "on each of its rows");
+        // Taken away, nothing is drawn
+        h.state_mut().ed.clear_line_tones();
+        h.steps(2);
+        tones();
+        h.step();
+        assert_eq!(tones(), (0, 0, 0));
     }
 
-    /// An app that asks for whole lines (`ToneArea::Line`) has a line's tone behind its code as well as its number.
+    /// An app that asks for whole lines (`ToneArea::Line`) has a line's tone behind its code as well as across
+    /// the gutter.
     #[test]
     fn a_lines_tone_covers_its_code_when_the_app_asks_for_whole_lines() {
         let mut h = harness("fn a() {\n    x();\n}");
@@ -3426,12 +3465,10 @@ mod tests {
         h.state_mut().ed.set_tone_area(super::super::ToneArea::Line);
         h.state_mut().ed.set_line_tones([(1, super::super::LineTone::Warning)]);
         h.step();
-        let n = h.get(Role::Code, "main.rs");
-        let warning = h.ctx().theme.code.line_warning.0;
-        let toned: Vec<[f32; 4]> = h.output().quads.iter().filter(|q| q.color == warning).map(|q| q.rect).collect();
-        assert_eq!(toned.len(), 2, "the gutter's and the code's: {toned:?}");
-        assert!(toned.iter().any(|r| r[0] == n.rect.min.x), "{toned:?}");
-        assert!(toned.iter().any(|r| r[2] > n.rect.min.x + n.rect.width() * 0.5), "across the code: {toned:?}");
+        let tones = || (take_count(Count::ToneNumbers), take_count(Count::ToneGutter), take_count(Count::ToneCode));
+        tones();
+        h.step();
+        assert_eq!(tones(), (0, 1, 1), "the gutter's and the code's");
     }
 
     #[test]
@@ -4097,6 +4134,44 @@ mod tests {
         let bar = h.query(Role::Button, "10000 errors").expect("the most serious kept, counted").rect;
         let drawn = take_count(Count::ScrollMarks);
         assert!(drawn >= 1 && drawn as f32 <= bar.height() * h.ctx().pixels_per_point(), "{drawn} marks");
+    }
+
+    /// The marks beside the scrollbar are kept from frame to frame: found again only when the
+    /// text, the problems, the folds, the wrapping or the bar's height changed (every frame went
+    /// through every problem, thousands of them, while the caret blinked).
+    #[test]
+    fn scroll_marks_are_found_again_only_when_what_they_show_changes() {
+        use super::super::Severity::*;
+        let n = 5_000;
+        let mut h = harness(&"fn a() {\n    b();\n}\n".repeat(n));
+        h.state_mut().ed.set_diagnostics((0..n).map(|l| problem(l * 3 + 1, Error)).collect());
+        h.step();
+        assert!(take_count(Count::MarksPlaced) >= n, "found when first drawn");
+        h.steps(3);
+        assert_eq!(take_count(Count::MarksPlaced), 0, "kept while nothing changes");
+        assert!(h.query(Role::Button, "5000 errors").is_some());
+        // Other problems
+        h.state_mut().ed.set_diagnostics(vec![problem(1, Error), problem(4, Warning)]);
+        h.steps(2);
+        assert_eq!(take_count(Count::MarksPlaced), 2, "found once for the problems set");
+        assert!(h.query(Role::Button, "1 error, 1 warning").is_some());
+        // An edit moves them
+        h.state_mut().ed.apply_edit(vec![Change::insert(Pos::new(0, 0), "\n")], Vec::new(), 0.0);
+        h.steps(2);
+        assert_eq!(take_count(Count::MarksPlaced), 2, "once for the edit");
+        // A fold moves the rows they're on
+        assert!(h.state_mut().ed.fold(7));
+        h.steps(2);
+        assert_eq!(take_count(Count::MarksPlaced), 2, "once for the fold");
+        // And wrapping
+        h.state_mut().ed.wrap = true;
+        h.steps(2);
+        assert_eq!(take_count(Count::MarksPlaced), 2, "once for the wrapping");
+        // A shorter bar has other pixel rows
+        h.set_size(vec2(400.0, 200.0)).steps(2);
+        assert_eq!(take_count(Count::MarksPlaced), 2, "once for the bar's height");
+        h.steps(2);
+        assert_eq!(take_count(Count::MarksPlaced), 0);
     }
 
     #[test]

@@ -379,13 +379,21 @@ impl<'a> Dialog<'a> {
             // Its title bar, with a close button at its right
             let bar = Rect::from_min_size(pos, vec2(w, theme.row_height + pad));
             ui.ctx.painter.rect(LayerId::Popup, Rect::EVERYTHING, bar, theme.header_bg, theme.radius);
-            let g = ui.layout_text(self.title, theme.heading_size, None);
+            // (A title wider than its bar ends with "…" before the close button: it ran on over the button and
+            // past the dialog. A screen reader reads all of it)
+            let room = w - pad * 2.0 - if self.escape { theme.row_height + pad * 0.5 } else { 0.0 };
+            let (g, cut) = ui.layout_text_fitted(self.title, theme.heading_size, room);
             let title_at = vec2(pos.x + pad, bar.center().y - g.size.y * 0.5);
             ui.ctx.painter.text(LayerId::Popup, Rect::EVERYTHING, title_at, &g, theme.strong_text);
             let title_id = id.with("title");
             ui.with_access_parent(id, |ui| {
                 ui.access_node(title_id, Rect::from_min_size(title_at, g.size), Role::Heading, self.title).level = Some(2);
             });
+            // (Cut short, its whole text is its tooltip)
+            if cut {
+                let tr = ui.interact(Rect::from_min_size(title_at, g.size), title_id, Sense::HOVER);
+                ui.tooltip(&tr, self.title);
+            }
             let r = ui.with_access_parent(id, |ui| {
                 ui.focus_scope(id, |ui| {
                     if self.modal {
@@ -1000,6 +1008,27 @@ mod tests {
         b: bool,
         x: String,
         y: String,
+    }
+
+    /// A title wider than the dialog ends with "…" before its close button (it ran on over the button and past
+    /// the dialog); a screen reader reads all of it.
+    #[test]
+    fn a_title_wider_than_its_dialog_stops_before_the_close_button() {
+        const LONG: &str = "Delete 3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47.md from the pages of this project for good?";
+        let mut h = Harness::new_state(
+            |ui, open: &mut bool| {
+                ui.dialog(open, LONG, |ui| ui.label("It can't be brought back."));
+            },
+            true,
+        );
+        h.steps(3);
+        let dialog = h.get(Role::Dialog, LONG).rect;
+        let title = h.get(Role::Heading, LONG).rect;
+        let close = h.get(Role::Button, "Close").rect;
+        assert!(title.width() > 100.0, "as much of it as fits: {title:?}");
+        assert!(title.max.x <= close.min.x + 0.5, "{title:?} runs under the close button at {close:?}");
+        assert!(title.max.x <= dialog.max.x, "{title:?} runs past the dialog {dialog:?}");
+        assert_eq!(h.get(Role::Heading, LONG).description.as_deref(), Some(LONG), "its whole text as its tooltip");
     }
 
     #[test]

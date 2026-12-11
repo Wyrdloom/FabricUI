@@ -59,7 +59,7 @@ impl Demo {
                 0 => self.widgets(ui),
                 1 => self.tree(ui),
                 _ => {
-                    ui.wrapped_label("Drawn with wgpu into an image that cairo paints, in a GTK drawing area. Keys, the mouse, scrolling and input methods come through GTK.");
+                    ui.wrapped_label("Drawn with wgpu in a GTK drawing area: presented straight from the GPU on Wayland, and read back into an image that cairo paints elsewhere. Keys, the mouse, scrolling and input methods come through GTK.");
                 }
             }
         });

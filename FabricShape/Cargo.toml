@@ -1,6 +1,6 @@
 [package]
 name = "fabric_shape"
-version = "0.1.58"
+version = "0.1.59"
 # MIT or Apache 2.0 for the code; the syllabic shapers are ported from HarfBuzz (its "Old MIT",
 # tools/harfbuzz/COPYING), and their tables made with HarfBuzz's generators from the Unicode
 # Character Database (LICENSE-UNICODE) and Microsoft's Universal Shaping Engine data

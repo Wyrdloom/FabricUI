@@ -75,7 +75,7 @@ impl Pagination {
     pub fn range(&self) -> std::ops::Range<usize> {
         let per = self.per_page.max(1);
         let start = (self.page.max(1) - 1).saturating_mul(per).min(self.total);
-        start..(start + per).min(self.total)
+        start..start.saturating_add(per).min(self.total)
     }
 
     /// Goes to `page`, kept within the pages there are; whether that changed it.
@@ -109,7 +109,7 @@ impl Pagination {
         }
         let mp = self.max_pages;
         let mut start = self.page.saturating_sub(mp / 2).max(1);
-        let mut end = start + mp - 1;
+        let mut end = start.saturating_add(mp - 1);
         if end > count {
             end = count;
             if start > 1 {
@@ -358,6 +358,19 @@ mod tests {
         assert!(p.sizes().is_empty());
         assert_eq!(grouped(1234567), "1,234,567");
         assert_eq!(grouped(372), "372");
+    }
+
+    /// A page size or a count of numbers as large as a number can be is kept to the items and pages there are
+    /// (adding them overflowed).
+    #[test]
+    fn the_largest_page_size_and_count_of_numbers_keep_to_what_there_is() {
+        let mut p = Pagination::new(10, usize::MAX);
+        p.page = 2;
+        assert_eq!(p.range(), 10..10);
+        let mut p = Pagination::new(372, 20);
+        p.max_pages = usize::MAX;
+        p.page = 3;
+        assert_eq!(p.numbers(), (1..=19).collect::<Vec<_>>());
     }
 
     #[test]

@@ -254,6 +254,9 @@ struct Shared {
     drawn: Cell<Option<Rect>>,
     /// Where GTK last left the window clear for the area, when see-through.
     cleared: Cell<Option<Rect>>,
+    /// A frame's output handler sized the area otherwise, and GTK hasn't given it that size yet:
+    /// frames until then are laid out at the old size, so none is presented but GTK's draw.
+    resize_waiting: Cell<bool>,
 }
 
 /// How an area's frames reach the screen.
@@ -422,6 +425,7 @@ impl FabricArea {
             see_through: Cell::new(false),
             drawn: Cell::new(None),
             cleared: Cell::new(None),
+            resize_waiting: Cell::new(false),
         });
         connect_draw(&area, &shared);
         connect_presenting(&area, &shared);
@@ -906,6 +910,9 @@ fn connect_draw(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
 /// widget asked to draw) or the area is placed or sized otherwise than the surface shows (then
 /// presented with the window's commit, so the two change together).
 fn surface_draw(area: &gtk::DrawingArea, shared: &Rc<Shared>, cr: &cairo::Context) {
+    // (GTK draws once it has laid the window out: any size asked for is the area's now, or never
+    // will be)
+    shared.resize_waiting.set(false);
     // (Under what's drawn after it: popups, web views, drawers over the area.) A see-through
     // area's place is left clear only where its frame draws: what GTK drew under the rest shows
     cr.save().ok();
@@ -983,9 +990,13 @@ fn run_frame(area: &gtk::DrawingArea, shared: &Rc<Shared>, mut s: RefMut<'_, Sta
     let (pixels, scale, clear) = (asks.pixels, asks.scale, asks.clear);
     shared.drawn.set(asks.drawn);
     let out = apply(area, shared, asks);
+    let resized = sizing(area) != sized;
+    if resized {
+        shared.resize_waiting.set(true);
+    }
     let missed = if cr.is_some() {
         None
-    } else if by == By::Paced && (sizing(area) != sized || (shared.see_through.get() && shared.drawn.get() != shared.cleared.get())) {
+    } else if by == By::Paced && (resized || (shared.see_through.get() && shared.drawn.get() != shared.cleared.get())) {
         // The output's handler sized the area otherwise (a drawer's edge dragged), or a
         // see-through area drew elsewhere than GTK left clear for it (a drawer sliding): this
         // frame isn't shown; GTK's draw presents the next with the window's commit, so the place
@@ -1071,7 +1082,9 @@ fn paced_frame(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
         }),
         Err(_) => return,
     };
-    if stale || !area.is_mapped() {
+    // (A size an output handler asked for, GTK not yet given (2026-12-10: GTK's draw ran the frame
+    // whose handler widened the area, and the paced frame after it was presented at the old width))
+    if stale || !area.is_mapped() || shared.resize_waiting.get() {
         area.queue_draw();
         return;
     }
@@ -1737,14 +1750,15 @@ fn key_pressed(shared: &Rc<Shared>, e: &gdk::EventKey) {
 }
 
 /// Files dragged in from another app (a file manager's `text/uri-list`) are taken where they're
-/// let go, as `InputEvent::Dropped`; addresses that aren't local files are left out.
+/// let go, as `InputEvent::Dropped`; addresses that aren't this computer's files are left out
+/// (`convert::file_uri_path`).
 fn connect_drops(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
     let targets = [gtk::TargetEntry::new("text/uri-list", gtk::TargetFlags::OTHER_APP, 0)];
     area.drag_dest_set(gtk::DestDefaults::ALL, &targets, gdk::DragAction::COPY);
     area.connect_drag_data_received({
         let shared = shared.clone();
         move |area, _, x, y, data, _, _| {
-            let files: Vec<std::path::PathBuf> = data.uris().iter().filter_map(|uri| glib::filename_from_uri(uri).ok().map(|(path, _)| path)).collect();
+            let files: Vec<std::path::PathBuf> = data.uris().iter().filter_map(|uri| convert::file_uri_path(uri)).collect();
             if !files.is_empty() {
                 input_event(area, &shared, Pending::Dropped(files, f64::from(x), f64::from(y)), Held::Other);
             }
@@ -1758,6 +1772,7 @@ fn connect_pointer(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
     area.connect_size_allocate({
         let shared = shared.clone();
         move |area, _| {
+            shared.resize_waiting.set(false);
             let Some(at) = area.toplevel().and_then(|top| area.translate_coordinates(&top, 0, 0)) else { return };
             if let Some(was) = shared.placed.replace(Some(at)).filter(|was| *was != at) {
                 let moved = Pending::Moved(f64::from(at.0 - was.0), f64::from(at.1 - was.1));
@@ -2297,16 +2312,28 @@ fn fill_surface(old: Option<cairo::ImageSurface>, image: &[u8], pixels: [u32; 2]
 pub mod e2e {
     use super::*;
 
+    /// How long `pump_until` waits for what's asked: a window and its GPU surface coming up on a
+    /// loaded computer.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
     /// Runs GTK's main loop until `done`, waiting for what comes (the compositor's answers among
-    /// it), for a bounded number of turns.
+    /// it), for a bounded number of turns and no longer than `PATIENCE`. A turn waits for an
+    /// event, and none may ever come (a compositor sends no frame callbacks to a window it
+    /// isn't showing: the screen locked, another workspace), so the loop is woken every so often
+    /// to look at the time: the check fails then, where it would have waited for ever.
     fn pump_until(what: &str, done: impl Fn() -> bool) {
+        let wake = glib::timeout_add_local(std::time::Duration::from_millis(100), || glib::ControlFlow::Continue);
+        let until = Instant::now() + PATIENCE;
+        let mut came = false;
         for _ in 0..200_000 {
-            if done() {
-                return;
+            came = done();
+            if came || Instant::now() >= until {
+                break;
             }
             gtk::main_iteration();
         }
-        panic!("never: {what}");
+        wake.remove();
+        assert!(came, "never: {what}");
     }
 
     /// The area's surface and the window surface it's under.
@@ -2425,11 +2452,21 @@ pub mod e2e {
         // Sized otherwise by a paced frame's own output handler (as a drawer's edge dragged is): that frame, laid
         // out at the old size, isn't presented; GTK's draw at the new size presents one
         let widen = Rc::new(Cell::new(false));
+        let and_again = Rc::new(Cell::new(false));
         drawer.on_output({
-            let (widen, widget) = (widen.clone(), drawer.widget().clone());
+            let (widen, and_again, widget, shared) = (widen.clone(), and_again.clone(), drawer.widget().clone(), dshared.clone());
             move |_| {
                 if widen.take() {
                     widget.set_size_request(130, -1);
+                    // (A paced frame wanted, which comes before GTK lays the window out again)
+                    if and_again.take() {
+                        let (widget, shared) = (widget.clone(), shared.clone());
+                        glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                            shared.wanted.set(true);
+                            paced_frame(&widget, &shared);
+                            glib::ControlFlow::Break
+                        });
+                    }
                 }
             }
         });
@@ -2442,6 +2479,27 @@ pub mod e2e {
         });
         let presented = dshared.presented.borrow().clone();
         assert!(!presented.contains(&(By::Paced, 90)), "the frame laid out at the old width isn't shown: {presented:?}");
+        assert!(presented.contains(&(By::Gtk, 130)), "GTK's draw presents the new width: {presented:?}");
+
+        // Sized otherwise by the output handler of a frame GTK's draw ran, a frame then wanted: the
+        // paced frame, which would come before GTK gives the area its new size, isn't presented at
+        // the old one (2026-12-10: it was, when GTK's draw happened to run the widening frame)
+        drawer.widget().set_size_request(90, -1);
+        pump_until("back at the narrow width", || {
+            let (pixels, scale) = area_pixels(drawer.widget());
+            drawer.widget().allocated_width() == 90 && dshared.presenter.borrow().as_ref().is_some_and(|p| !p.stale(pixels, scale)) && settled(&dshared)
+        });
+        dshared.presented.borrow_mut().clear();
+        widen.set(true);
+        and_again.set(true);
+        dshared.wanted.set(true);
+        drawer.widget().queue_draw();
+        pump_until("presented at the width GTK's frame asked for", || {
+            let (pixels, scale) = area_pixels(drawer.widget());
+            drawer.widget().allocated_width() == 130 && dshared.presenter.borrow().as_ref().is_some_and(|p| !p.stale(pixels, scale)) && settled(&dshared)
+        });
+        let presented = dshared.presented.borrow().clone();
+        assert!(!presented.contains(&(By::Paced, 90)), "no paced frame at the old width after GTK's: {presented:?}");
         assert!(presented.contains(&(By::Gtk, 130)), "GTK's draw presents the new width: {presented:?}");
 
         // Hidden: its surface goes once the window has painted, not at once; shown again, it has one

@@ -3,7 +3,7 @@
 
 use fabric_ui::winit_input::WinitInput;
 use fabric_ui::widgets::{Column, ListOptions, Selection, SplitOptions, TabBarOptions, TableSort};
-use fabric_ui::{Color, Context, Rect, RichText, SortDirection, Ui, UiRenderer, Vec2, vec2};
+use fabric_ui::{Context, Rect, RichText, SortDirection, Ui, UiRenderer, vec2};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -403,7 +403,7 @@ impl App {
         }
         #[cfg(feature = "accesskit-winit")]
         if let Some(a) = &mut self.access {
-            a.update(&out, ppp, Vec2::ZERO);
+            a.update(&out, ppp, fabric_ui::Vec2::ZERO);
         }
         let frame = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -436,8 +436,6 @@ impl App {
         }
         // Text left out for want of room in the glyph atlas: drawn again in a while
         self.flow = fabric_ui::winit_input::control_flow(&out, Instant::now());
-        let _ = Color::WHITE;
-        let _: Vec2 = Vec2::ZERO;
     }
 }
 

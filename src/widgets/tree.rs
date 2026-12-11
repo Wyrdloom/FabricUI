@@ -134,7 +134,8 @@ impl Ui<'_> {
     pub fn tree<R>(&mut self, id_source: impl Hash, label: &str, f: impl FnOnce(&mut Ui) -> R) -> TreeResponse<R> {
         let theme = self.theme().clone();
         let id = self.make_id(("tree_view", id_source));
-        let mut mem = self.ctx.state::<TreeMemory>(id).clone();
+        // (Taken, not copied, and put back at the end: it holds every item shown, with its name)
+        let mut mem = self.ctx.take_state::<TreeMemory>(id);
         // (A disabled tree gives up focus and takes no keys, nor does one behind a dialog)
         let focused = self.ctx.has_focus(id) && self.enabled;
         let (mut select, mut activate) = (None, None);

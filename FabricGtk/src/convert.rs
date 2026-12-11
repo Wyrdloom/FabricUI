@@ -268,9 +268,71 @@ pub fn window_bounds(origin: (i32, i32), frame: (i32, i32, i32, i32), size: (i32
     (outer, inner)
 }
 
+/// The file on this computer a dropped `text/uri-list` entry names, or None: an address that
+/// isn't a `file:` one, a file on another host (`file://host/…`: only no host or `localhost` is
+/// this computer), or one that can't be a path (a bad escape, one making `/` or NUL, a fragment,
+/// no path). Escapes are decoded as bytes, so a name that isn't UTF-8 stays as it is on disk.
+pub fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
+    let scheme = uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) || rest.contains('#') {
+        return None;
+    }
+    let path = &rest.as_bytes()[slash..];
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'%' {
+            let hex = |b: u8| char::from(b).to_digit(16);
+            let b = hex(*path.get(i + 1)?)? * 16 + hex(*path.get(i + 2)?)?;
+            if b == 0 || b == u32::from(b'/') {
+                return None;
+            }
+            bytes.push(b as u8);
+            i += 3;
+        } else {
+            bytes.push(path[i]);
+            i += 1;
+        }
+    }
+    #[cfg(unix)]
+    let path = std::path::PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes));
+    #[cfg(not(unix))]
+    let path = std::path::PathBuf::from(String::from_utf8(bytes).ok()?);
+    Some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drop from a file manager names local files by `file:` addresses: another host's file is
+    /// never taken for this computer's at the same path (GLib's reading handed the host back
+    /// apart, and it was dropped), and only addresses that are paths are kept.
+    #[test]
+    fn a_dropped_address_is_a_local_file_only_when_it_names_one() {
+        use std::path::PathBuf;
+        assert_eq!(file_uri_path("file:///home/a/My%20Notes.md"), Some(PathBuf::from("/home/a/My Notes.md")));
+        assert_eq!(file_uri_path("FILE://localhost/tmp/x"), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(file_uri_path("file:///tmp/%E6%97%A5"), Some(PathBuf::from("/tmp/日")));
+        // Another computer's, or not a file
+        assert_eq!(file_uri_path("file://otherhost/etc/passwd"), None);
+        assert_eq!(file_uri_path("file://localhost.example.com/etc/passwd"), None);
+        for bad in ["https://example.com/a", "smb://server/share/a", "/tmp/x", "file:", "file://", "file:///a%2Fb", "file:///a%00b", "file:///a%zz", "file:///a%4", "file:///a#b", "file://é/x"] {
+            assert_eq!(file_uri_path(bad), None, "{bad}");
+        }
+        // A name that isn't UTF-8 is kept as its bytes
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(file_uri_path("file:///tmp/%FF").unwrap().as_os_str().as_bytes(), b"/tmp/\xff");
+        }
+    }
 
     #[test]
     fn keys_that_arent_characters() {
