@@ -48,6 +48,39 @@ impl Category {
             Category::Ocean => "Ocean",
         }
     }
+
+    /// Its id, as a theme written as data names it (`classic`, `ocean`): its name in lower case.
+    pub fn id(self) -> &'static str {
+        match self {
+            Category::Classic => "classic",
+            Category::Colors => "colors",
+            Category::Organic => "organic",
+            Category::Electric => "electric",
+            Category::Earth => "earth",
+            Category::Sky => "sky",
+            Category::Space => "space",
+            Category::Ocean => "ocean",
+        }
+    }
+
+    /// The category with this id or name, ignoring case.
+    pub fn from_id(id: &str) -> Option<Category> {
+        let id = id.trim();
+        Category::ALL.into_iter().find(|c| c.id().eq_ignore_ascii_case(id))
+    }
+}
+
+/// The heading fonts of a kind (`"rounded"`, `"mono"`, `"elegant"`), by the name a theme written
+/// as data gives them: each a list of the system's families, the first found drawn. Task Proxy's
+/// themes use these.
+pub fn heading_font(kind: &str) -> Option<&'static [&'static str]> {
+    let kind = kind.trim();
+    table::FONTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(kind)).map(|(_, families)| *families)
+}
+
+/// The names of every kind of heading font, for `heading_font`.
+pub fn heading_font_kinds() -> impl Iterator<Item = &'static str> {
+    table::FONTS.iter().map(|(name, _)| *name)
 }
 
 /// One of Task Proxy's themes, as data: `theme()` makes the `Theme`.
@@ -94,6 +127,21 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each category is found by its id, in any case, and has its name; heading fonts are found by
+    /// their kind, as a theme written as data names them.
+    #[test]
+    fn categories_and_heading_fonts_are_found_by_name() {
+        for c in Category::ALL {
+            assert_eq!(Category::from_id(c.id()), Some(c));
+            assert_eq!(c.id(), c.name().to_lowercase());
+        }
+        assert_eq!(Category::from_id("Deep Space"), None);
+        assert_eq!(heading_font("Mono").and_then(|f| f.last()).copied(), Some("monospace"));
+        assert_eq!(heading_font("pixel"), None);
+        assert_eq!(heading_font_kinds().count(), 11);
+        assert!(heading_font_kinds().all(|k| heading_font(k).is_some()));
+    }
 
     #[test]
     fn each_category_has_its_name() {

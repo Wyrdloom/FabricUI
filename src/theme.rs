@@ -689,26 +689,13 @@ impl Default for Theme {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    #[test]
-    fn colours_are_named_as_web_ui_names_them() {
-        let p = Palette::from_hex(true, [0x101010, 0x202020, 0x303030, 0x404040, 0x505050, 0x606060, 0x707070]);
-        let t = Theme::from_palette(&p, &Look::default());
-        assert_eq!(t.named_color("primary"), Some(p.primary));
-        assert_eq!(t.named_color("button"), Some(p.button));
-        assert_eq!(t.named_color("danger"), Some(t.error.border));
-        assert_eq!(t.named_color("nothing"), None);
-        // (Without a palette, from the theme's own)
-        assert_eq!(Theme::dark().named_color("primary"), Some(Theme::dark().accent));
-    }
-
+impl Theme {
     /// Everything wrong with how readable a theme's colours are: text and weak text on every
     /// background, button text on each state, links (the accent) and headings on the panels,
-    /// and the focus ring at 3:1 there.
-    pub(crate) fn unreadable(t: &Theme) -> Vec<String> {
+    /// and the focus ring at 3:1 there. Empty for a theme that reads well. A theme written as data
+    /// (Task Proxy's theme packages) is checked with it before it's offered.
+    pub fn unreadable(&self) -> Vec<String> {
+        let t = self;
         let mut bad = Vec::new();
         let mut wrong: Vec<String> = Vec::new();
         let mut check = |what: &str, fg: Color, bg: Color, ratio: f32| {
@@ -787,6 +774,28 @@ pub(crate) mod tests {
         }
         bad.extend(wrong);
         bad
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_are_named_as_web_ui_names_them() {
+        let p = Palette::from_hex(true, [0x101010, 0x202020, 0x303030, 0x404040, 0x505050, 0x606060, 0x707070]);
+        let t = Theme::from_palette(&p, &Look::default());
+        assert_eq!(t.named_color("primary"), Some(p.primary));
+        assert_eq!(t.named_color("button"), Some(p.button));
+        assert_eq!(t.named_color("danger"), Some(t.error.border));
+        assert_eq!(t.named_color("nothing"), None);
+        // (Without a palette, from the theme's own)
+        assert_eq!(Theme::dark().named_color("primary"), Some(Theme::dark().accent));
+    }
+
+    /// The problems `Theme::unreadable` finds in `t`.
+    pub(crate) fn unreadable(t: &Theme) -> Vec<String> {
+        t.unreadable()
     }
 
     #[test]

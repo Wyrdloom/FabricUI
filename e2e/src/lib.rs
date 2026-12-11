@@ -8,17 +8,67 @@
 //! developer's computer (`cargo test -p fabric_ui_e2e`); `cargo test` elsewhere and CI leave this
 //! crate out, so the unit tests there need nothing outside the repository.
 
+/// The Wayland display of the checks' own, where their windows open: a headless compositor (KWin's virtual one, or
+/// Weston's headless one) started once for the test process, on a session bus of its own, and ended with it. Its
+/// windows are never shown on the desktop and take no focus there, and nothing done on the desktop reaches them: a
+/// GTK check failed when the person at the computer clicked another window as its window opened, 2026-12-11. A check
+/// opening a window fails without one, never opens it on the desktop.
+#[cfg(target_os = "linux")]
+pub fn private_display() -> &'static str {
+    static DISPLAY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DISPLAY.get_or_init(|| {
+        let name = format!("fabric-e2e-{}", std::process::id());
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).expect("XDG_RUNTIME_DIR, where a Wayland display's socket goes");
+        let found = |program: &str| std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(program).is_file()));
+        let compositor = if found("kwin_wayland") {
+            format!("kwin_wayland --virtual --socket {name} --width 1280 --height 800 --no-lockscreen --no-global-shortcuts")
+        } else if found("weston") {
+            format!("weston --backend=headless --socket={name} --width=1280 --height=800")
+        } else {
+            panic!("A check opening a window needs a headless Wayland compositor of its own, so nothing shows on the desktop: install KWin (kwin_wayland) or Weston (weston).");
+        };
+        // (Ended once this process is: a watcher in a process group of its own ends the whole group, the compositor
+        // and its bus included, when the process is gone; ending only the bus's launcher left the compositor running)
+        let watched = format!("dbus-run-session -- {compositor} >/dev/null 2>&1 & while kill -0 {pid} 2>/dev/null; do sleep 1; done; kill 0", pid = std::process::id());
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sh")
+            .args(["-c", &watched])
+            .process_group(0)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("sh, to start the checks' compositor");
+        let socket = runtime.join(&name);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !socket.exists() {
+            assert!(std::time::Instant::now() < until, "the checks' compositor never made its display {}", socket.display());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        name
+    })
+}
+
 /// Starts GTK for a check in real GTK windows, with GTK's own input method
 /// (`gtk-im-context-simple`) for the area's text fields, whatever this computer's is: one that
 /// answers on a later turn of the main loop (IBus, Fcitx, chosen by `GTK_IM_MODULE` or GTK's
 /// settings) would type a key the check sends after the check has looked for it.
 ///
-/// Call it first in a check that has its test binary to itself, before anything starts a thread:
-/// it sets the process's environment.
+/// Its windows open on the checks' own display (`private_display`). Call it first in a check that has its test
+/// binary to itself, before anything starts a thread: it sets the process's environment.
 #[cfg(target_os = "linux")]
 pub fn start_gtk() {
+    let display = private_display();
     // SAFETY: the check's own process, one test in it, and nothing started yet that reads the
     // environment on another thread
-    unsafe { std::env::set_var("GTK_IM_MODULE", "gtk-im-context-simple") };
+    unsafe {
+        std::env::set_var("GTK_IM_MODULE", "gtk-im-context-simple");
+        // (Its windows on the checks' own display, never the desktop's)
+        std::env::set_var("WAYLAND_DISPLAY", display);
+        std::env::set_var("GDK_BACKEND", "wayland");
+        std::env::remove_var("DISPLAY");
+    }
     fabric_gtk::gtk::init().expect("GTK starts (a display)");
 }

@@ -27,6 +27,8 @@ const HUMANIST: &[&str] = &["Optima", "Candara", "Segoe UI", "Fira Sans", "syste
 const POSTER: &[&str] = &["Impact", "Haettenschweiler", "Arial Black", "Franklin Gothic Heavy", "sans-serif"];
 /// The elegant heading fonts: Didot, Bodoni MT, Bodoni 72, Libre Bodoni, Georgia, serif.
 const ELEGANT: &[&str] = &["Didot", "Bodoni MT", "Bodoni 72", "Libre Bodoni", "Georgia", "serif"];
+/// Every kind of heading font, by the name a theme written as data gives it.
+pub(super) const FONTS: [(&str, &[&str]); 11] = [("rounded", ROUNDED), ("geometric", GEOMETRIC), ("serif", SERIF), ("chiseled", CHISELED), ("hand", HAND), ("mono", MONO), ("tech", TECH), ("slab", SLAB), ("humanist", HUMANIST), ("poster", POSTER), ("elegant", ELEGANT)];
 
 /// Every theme, by category, each category's three light and three dark together.
 pub const ALL: [ThemeEntry; 48] = [

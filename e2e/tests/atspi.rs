@@ -10,8 +10,9 @@
 //! session bus (its own `dbus-daemon`, where the check itself is `org.a11y.Bus`, saying
 //! accessibility is on and where the accessibility bus is), and an accessibility bus (another
 //! `dbus-daemon`, which starts the system's AT-SPI registry on it as the desktop's does). The demo
-//! (`atspi-app`, this crate's) runs with those in its environment, on the session's display with
-//! its GPU, and gets its keys from the check, not the desktop. It needs `dbus-daemon` and AT-SPI's
+//! (`atspi-app`, this crate's) runs with those in its environment, on the checks' own headless display
+//! (`fabric_ui_e2e::private_display`) with this computer's GPU, never the desktop's, and gets its keys from the
+//! check. It needs `dbus-daemon` and AT-SPI's
 //! registry (`at-spi2-core`), a display and a GPU, and fails without them.
 
 use std::io::Write;
@@ -288,6 +289,10 @@ fn read_the_demo(backend: &str) {
         .env("AT_SPI_BUS_ADDRESS", &buses.a11y)
         // (GTK's own bridge, for its own widgets, would join the check's bus too: only the demo's is read)
         .env("NO_AT_BRIDGE", "1")
+        // (On the checks' own display, never the desktop's, where it took focus and a click elsewhere took it back)
+        .env("WAYLAND_DISPLAY", fabric_ui_e2e::private_display())
+        .env("GDK_BACKEND", "wayland")
+        .env_remove("DISPLAY")
         .stdin(Stdio::piped())
         .spawn()
         .expect("the demo starts");

@@ -97,6 +97,61 @@ function Invoke-Check([string]$Name, [scriptblock]$Command) {
     }
 }
 
+# Checks that don't need each other's results, run at the same time: each in a PowerShell of its own, from the repository's
+# root, with this one's environment, given as @{ Name; Command } (PowerShell, as text). Each one's output is shown once it
+# ends, in the order given, so outputs never interleave, and every one that failed is named when Publish fails.
+function Invoke-Together([object[]]$Checks) {
+    $Checks = @($Checks | Where-Object { $_ })
+    if ($Checks.Count -eq 0) { return }
+    if ($DryRun) {
+        foreach ($check in $Checks) { Write-Host "== $($check.Name)" -ForegroundColor Cyan }
+        return
+    }
+    # PowerShell for them: pwsh where it's installed, else Proxy Terminal's proxsh, else this one
+    $shell = (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $shell) { $shell = (Get-Command proxsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+    if (-not $shell) { $shell = (Get-Process -Id $PID).Path }
+    $work = [System.IO.Directory]::CreateTempSubdirectory('publish-checks-').FullName
+    $here = $root
+    try {
+        $started = for ($at = 0; $at -lt $Checks.Count; $at++) {
+            $check = $Checks[$at]
+            $script = Join-Path $work "check-$at.ps1"
+            # (Its errors are read with its output, as text, as Invoke-Check reads them)
+            Set-Content -LiteralPath $script -Value @(
+                "Set-Location -LiteralPath $(ConvertTo-Quoted $here)"
+                '$global:LASTEXITCODE = 0'
+                "& { $($check.Command) } 2>&1 | ForEach-Object { `"`$_`" }"
+                'exit $LASTEXITCODE'
+            )
+            Write-Host "== $($check.Name) (started)" -ForegroundColor Cyan
+            $output = Join-Path $work "check-$at.out"
+            $errors = Join-Path $work "check-$at.err"
+            $process = Start-Process -FilePath $shell -ArgumentList "-NoProfile -NonInteractive -File `"$script`"" -RedirectStandardOutput $output -RedirectStandardError $errors -PassThru -NoNewWindow
+            [pscustomobject]@{ Name = $check.Name; Output = $output; Errors = $errors; Process = $process }
+        }
+        $failed = foreach ($run in $started) {
+            $run.Process.WaitForExit()
+            Write-Host "== $($run.Name)" -ForegroundColor Cyan
+            foreach ($file in $run.Output, $run.Errors) {
+                if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).Length -gt 0) { Get-Content -LiteralPath $file | Out-Host }
+            }
+            if ($run.Process.ExitCode) { "$($run.Name) failed with exit code $($run.Process.ExitCode)." }
+        }
+        if ($failed) {
+            # (Each on a line of its own, as the error's own text is wrapped)
+            foreach ($line in $failed) { Write-Host $line -ForegroundColor Red }
+            throw ($failed -join ' ')
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Text as a PowerShell string that reads as it is.
+function ConvertTo-Quoted([string]$Text) { "'" + $Text.Replace("'", "''") + "'" }
+
 # A file's text in the last commit, or $null when it isn't there (a new file, or no commit yet).
 function Get-CommittedText([string]$File) {
     $global:LASTEXITCODE = 0
@@ -272,16 +327,17 @@ if (-not $SkipTests) {
     # feature would turn on. Both ways: some text paths are only built without the optional features, others only
     # with them.
     # The scripts' own tests (tests/powershell, with Pester), on this computer only
-    if (Test-Path -LiteralPath (Join-Path $root 'tests/powershell')) {
-        Invoke-Check "Run the scripts' tests" { & (Join-Path $root 'PowerShell/TestScripts.ps1') }
-    }
-    Invoke-Check "Run Fabric UI's unit tests with its default features" { cargo test --workspace --exclude fabric_ui_e2e --exclude fabric_gtk }
-    Invoke-Check "Run Fabric UI's unit tests with every feature" { cargo test --workspace --exclude fabric_ui_e2e --exclude fabric_gtk --all-features }
-    Invoke-Check "Run FabricGtk's unit tests, without GTK" { cargo test -p fabric_gtk --no-default-features }
-    # Then the same checks against the real thing, on this computer only (never in CI): wgpu on its GPU, GTK windows
-    # on its display (Wayland), the system's fonts, PowerShell and git. They fail when any is missing.
+    # The end-to-end tests check against the real thing, on this computer only (never in CI): wgpu on its GPU, GTK
+    # windows on its display (Wayland), the system's fonts, PowerShell and git. They fail when any is missing.
     Invoke-Check 'Check for GTK 3, which the end-to-end tests build FabricGtk with on Linux' { Assert-GtkDevelopment }
-    Invoke-Check "Run Fabric UI's end-to-end tests" { cargo test -p fabric_ui_e2e }
+    # All at once (Invoke-Together)
+    Invoke-Together @(
+        if (Test-Path -LiteralPath (Join-Path $root 'tests/powershell')) { @{ Name = "Run the scripts' tests"; Command = "& $(ConvertTo-Quoted (Join-Path $root 'PowerShell/TestScripts.ps1'))" } }
+        @{ Name = "Run Fabric UI's unit tests with its default features"; Command = 'cargo test --workspace --exclude fabric_ui_e2e --exclude fabric_gtk' }
+        @{ Name = "Run Fabric UI's unit tests with every feature"; Command = 'cargo test --workspace --exclude fabric_ui_e2e --exclude fabric_gtk --all-features' }
+        @{ Name = "Run FabricGtk's unit tests, without GTK"; Command = 'cargo test -p fabric_gtk --no-default-features' }
+        @{ Name = "Run Fabric UI's end-to-end tests"; Command = 'cargo test -p fabric_ui_e2e' }
+    )
 }
 # Last, once everything has passed, so a Publish that fails leaves the versions alone.
 if (-not $SkipIncrementVersion) {

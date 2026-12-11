@@ -315,6 +315,12 @@ impl<'a> Ui<'a> {
             Direction::Vertical => self.layout.cursor.y += amount,
             Direction::Horizontal { .. } => self.layout.cursor.x += amount,
         }
+        // (Space added is room taken: after a child's last widget it's part of the child, as a table cell's padding
+        // under its text is. Space taken back never shrinks what's held.)
+        if amount > 0.0 {
+            let at = self.layout.cursor;
+            self.layout.used = self.layout.used.union(&Rect::from_min_max(at, at));
+        }
     }
 
     /// Panels (`panel`, `group`) placed by `f` flowing into columns across the width (2026-11-30,
@@ -1363,6 +1369,32 @@ mod tests {
             f(&mut ui);
         }
         ctx.end_frame();
+    }
+
+    /// Space added after a child layout's last widget is part of the child: a markdown table cell's padding under its
+    /// text was left out, so its row ended at the text (2026-12-11).
+    #[test]
+    fn space_at_the_end_of_a_child_layout_is_part_of_it() {
+        let mut ctx = Context::new();
+        ctx.begin_frame(UiInput::default());
+        let mut ui = ctx.ui(Rect::from_min_size(Vec2::ZERO, vec2(200.0, 400.0)), "t");
+        let gap = ui.theme().item_spacing.y;
+        let (_, column) = ui.scope(Direction::Vertical, 100.0, |ui| {
+            ui.allocate(vec2(50.0, 20.0));
+            ui.add_space(6.0);
+        });
+        assert_eq!(column.height(), 20.0 + gap + 6.0);
+        let (_, row) = ui.scope(Direction::Horizontal { wrap: false }, 200.0, |ui| {
+            ui.allocate(vec2(30.0, 12.0));
+            ui.add_space(9.0);
+        });
+        assert_eq!(row.width(), 30.0 + ui.theme().item_spacing.x + 9.0);
+        // (Space taken back, as a negative one, never makes a child smaller than what it holds)
+        let (_, back) = ui.scope(Direction::Vertical, 100.0, |ui| {
+            ui.allocate(vec2(50.0, 20.0));
+            ui.add_space(-gap);
+        });
+        assert_eq!(back.height(), 20.0);
     }
 
     #[test]

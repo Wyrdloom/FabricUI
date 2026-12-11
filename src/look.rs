@@ -25,6 +25,23 @@ pub enum HeadingStyle {
     Shadow,
 }
 
+/// The one of `all` named `name`, as its variant is spelled, ignoring case and spaces at its ends
+/// (`"neon"` for `SegmentLook::Neon`): how a theme written as data names its look.
+fn by_name<T: Copy + std::fmt::Debug>(all: &[T], name: &str) -> Option<T> {
+    let name = name.trim();
+    all.iter().copied().find(|v| format!("{v:?}").eq_ignore_ascii_case(name))
+}
+
+impl HeadingStyle {
+    /// Every heading style.
+    pub const ALL: [HeadingStyle; 6] = [HeadingStyle::Plain, HeadingStyle::Solid, HeadingStyle::Gradient, HeadingStyle::Glow, HeadingStyle::Highlight, HeadingStyle::Shadow];
+
+    /// The heading style named `name`, ignoring case (`"gradient"`).
+    pub fn named(name: &str) -> Option<HeadingStyle> {
+        by_name(&HeadingStyle::ALL, name)
+    }
+}
+
 /// A pattern drawn faintly behind panels (`Ui::paint_background`), tiled across the window.
 /// Drawn by the shader (ui.wgsl's `pattern`), in this order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -66,6 +83,11 @@ impl Texture {
         Texture::Streaks, Texture::Tiles, Texture::Hex, Texture::Ruled, Texture::Triangles,
     ];
 
+    /// The texture named `name`, ignoring case (`"scan"`).
+    pub fn named(name: &str) -> Option<Texture> {
+        by_name(&Texture::ALL, name)
+    }
+
     /// Its number in the shader.
     pub fn index(self) -> u32 {
         self as u32
@@ -90,6 +112,14 @@ pub enum Glows {
 }
 
 impl Glows {
+    /// Every choice of glows.
+    pub const ALL: [Glows; 4] = [Glows::None, Glows::Top, Glows::Bottom, Glows::Both];
+
+    /// The glows named `name`, ignoring case (`"both"`).
+    pub fn named(name: &str) -> Option<Glows> {
+        by_name(&Glows::ALL, name)
+    }
+
     /// Whether the light from the top right (`top`) or the one from the bottom left is on.
     pub fn has(self, top: bool) -> bool {
         matches!((self, top), (Glows::Both, _) | (Glows::Top, true) | (Glows::Bottom, false))
@@ -184,6 +214,11 @@ impl Mark {
         Mark::Quill, Mark::Sun, Mark::Tile, Mark::Moon, Mark::Cloud, Mark::Stormcloud, Mark::Wave, Mark::Feather, Mark::Planet,
         Mark::Comet, Mark::Drop, Mark::Shell, Mark::Crosshair,
     ];
+
+    /// The mark named `name`, ignoring case (`"star"`).
+    pub fn named(name: &str) -> Option<Mark> {
+        by_name(&Mark::ALL, name)
+    }
 }
 
 /// How groups and panels are framed.
@@ -225,6 +260,11 @@ impl SegmentLook {
         SegmentLook::Neon, SegmentLook::Comic, SegmentLook::Organic, SegmentLook::Pill, SegmentLook::Angled, SegmentLook::Ruled,
         SegmentLook::Dashed,
     ];
+
+    /// The look named `name`, ignoring case (`"neon"`).
+    pub fn named(name: &str) -> Option<SegmentLook> {
+        by_name(&SegmentLook::ALL, name)
+    }
 
     /// The most quads a frame in this look takes (reserved behind its content before its size
     /// is known): a see-through glass one's page under it, blurred, is the most (its colour,
@@ -641,6 +681,32 @@ mod tests {
     use crate::access::Role;
     use crate::harness::Harness;
     use crate::text::FontId;
+
+    /// Each look is found by its name in any case, as a theme written as data names it, and a name
+    /// that isn't one finds nothing.
+    #[test]
+    fn looks_are_found_by_their_names() {
+        assert_eq!(HeadingStyle::named("Gradient"), Some(HeadingStyle::Gradient));
+        assert_eq!(Texture::named(" scan "), Some(Texture::Scan));
+        assert_eq!(Mark::named("stormcloud"), Some(Mark::Stormcloud));
+        assert_eq!(SegmentLook::named("NEON"), Some(SegmentLook::Neon));
+        assert_eq!(Glows::named("both"), Some(Glows::Both));
+        assert_eq!(Glows::named("none"), Some(Glows::None));
+        assert_eq!(Mark::named("hedgehog"), None);
+        assert_eq!(Texture::named(""), None);
+        for t in Texture::ALL {
+            assert_eq!(Texture::named(&format!("{t:?}").to_lowercase()), Some(t));
+        }
+        for m in Mark::ALL {
+            assert_eq!(Mark::named(&format!("{m:?}").to_lowercase()), Some(m));
+        }
+        for s in SegmentLook::ALL {
+            assert_eq!(SegmentLook::named(&format!("{s:?}").to_lowercase()), Some(s));
+        }
+        for h in HeadingStyle::ALL {
+            assert_eq!(HeadingStyle::named(&format!("{h:?}").to_lowercase()), Some(h));
+        }
+    }
 
     #[test]
     fn every_texture_has_its_place_in_the_shader() {

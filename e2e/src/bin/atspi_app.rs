@@ -150,7 +150,7 @@ mod winit_app {
             if self.gpu.is_some() {
                 return;
             }
-            let window = Arc::new(el.create_window(Window::default_attributes().with_title("FabricUI demo").with_visible(false)).unwrap());
+            let window = Arc::new(el.create_window(Window::default_attributes().with_title("FabricUI demo").with_visible(false).with_active(false)).unwrap());
             let w = window.clone();
             let mut access = AccessKitWinit::new(el, &window, move || w.request_redraw());
             // (Focused, whatever the desktop's focus: a screen reader follows focus in the window that has it)
@@ -285,6 +285,9 @@ mod gtk_app {
         AREA.with(|a| {
             let Some(area) = a.borrow().clone() else { return };
             let Some(window) = area.widget().window() else { return };
+            // (Focus given again first, as the desktop gives it: a click in another window while the check ran took
+            // it away, and the demo, no longer focused, let go of Shift and left the keys to GTK, 2026-12-11)
+            focus_in(&window);
             for kind in [gdk::EventType::KeyPress, gdk::EventType::KeyRelease] {
                 area.widget().event(&key_event(&window, kind, keyval, state));
             }
@@ -308,6 +311,9 @@ mod gtk_app {
         window.set_default_size(800, 600);
         window.add(area.widget());
         window.connect_destroy(|_| gtk::main_quit());
+        // (Shown without taking the desktop's focus from whatever is being used: the check gives the demo its focus
+        // itself, before each key)
+        window.set_focus_on_map(false);
         window.show_all();
         area.widget().grab_focus();
         if let Some(w) = window.window() {

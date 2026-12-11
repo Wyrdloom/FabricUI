@@ -16,6 +16,10 @@ BeforeAll {
         [System.IO.File]::WriteAllText($Path, $Sh)
         [System.IO.File]::SetUnixFileMode($Path, [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
     }
+    <# Output with PowerShell's error lines that wrap (`     | …` after the first) joined to the line before, so a message is
+    matched whole however wide the terminal running the tests is (2026-12-11: one split across two lines in a narrow
+    one). #>
+    function Join-Wrapped([string]$Text) { $Text -replace '\r?\n[ \t]*(?:\x1b\[[0-9;]*m)*\|[ \t]*(?:\x1b\[[0-9;]*m)*(?=\S)', ' ' }
     <# Runs CaptureDocs.ps1 from a checkout and into a website in folders of these names, with these arguments. #>
     function Invoke-CaptureDocs([string]$Checkout, [string]$Site, [hashtable]$SiteFiles = @{}, [string[]]$Arguments = @()) {
         $parent = (& realpath ([System.IO.Directory]::CreateTempSubdirectory('capture-docs-tests-').FullName))
@@ -48,7 +52,7 @@ BeforeAll {
             throw 'CaptureDocs.ps1 was still running after 3 minutes.'
         }
         $process.WaitForExit()
-        [pscustomobject]@{ Code = $process.ExitCode; Output = $output.Result + $errors.Result; Public = (Join-Path $website 'webapp/root_files') }
+        [pscustomobject]@{ Code = $process.ExitCode; Output = (Join-Wrapped ($output.Result + $errors.Result)); Public = (Join-Path $website 'webapp/root_files') }
     }
     function Get-Files([string]$Public) {
         @(Get-ChildItem -LiteralPath $Public -Recurse -File | ForEach-Object { [System.IO.Path]::GetRelativePath($Public, $_.FullName) -replace '\\', '/' } | Where-Object { $_ -ne '.keep' } | Sort-Object { $_ } -Culture '') -join ', '

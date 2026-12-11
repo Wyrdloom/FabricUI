@@ -34,6 +34,8 @@ function stack(css) {
 }
 
 const fontConsts = Object.entries(FONTS).map(([name, css]) => `/// The ${name} heading fonts: ${css.replace(/"/g, '')}.\nconst ${name.toUpperCase()}: &[&str] = ${stack(css)};`);
+// Every kind of heading font by its name, for themes written as data (\`themes::heading_font\`).
+const fontKinds = `/// Every kind of heading font, by the name a theme written as data gives it.\npub(super) const FONTS: [(&str, &[&str]); ${Object.keys(FONTS).length}] = [${Object.keys(FONTS).map(name => `(${JSON.stringify(name)}, ${name.toUpperCase()})`).join(', ')}];`;
 const entries = THEMES.map(([value, name, scheme, category, colors, font, texture, mark, heading, segment, glows]) => {
     const id = value || 'task-proxy';
     if (!CATEGORIES.includes(category)) throw new Error(`${id}: no category "${category}"`);
@@ -67,6 +69,7 @@ use crate::look::{Glows, HeadingStyle, Mark, SegmentLook, Texture};
 use crate::theme::Look;
 
 ${fontConsts.join('\n')}
+${fontKinds}
 
 /// Every theme, by category, each category's three light and three dark together.
 pub const ALL: [ThemeEntry; ${THEMES.length}] = [
