@@ -31,6 +31,9 @@
 //!   filtered as the word is typed, put in with Enter or Tab), hover (asked for when the pointer
 //!   rests on the text) and signature help, each shown in a popup by the caret when the app
 //!   gives it (`show_completions`, `show_hover`, `show_signature`).
+//! - **A minimap** (`minimap`) stands in the scrollbar's place: each row's code drawn small in its classes'
+//!   colours, the rows in view marked by its thumb, clicked or dragged to scroll. An editor too narrow shows the
+//!   scrollbar, and its marks of errors and warnings are drawn at its right.
 //! - **Errors and warnings** (`set_diagnostics`) are marked beside the scrollbar, at their
 //!   lines' height in the whole text: a mark for each pixel row holding any (the most serious
 //!   there), so thousands cost what a few do. A click on a mark goes to its line; for a screen
@@ -134,6 +137,8 @@ pub(crate) enum Count {
     ToneNumbers,
     ToneGutter,
     ToneCode,
+    /// Rows of the minimap drawn.
+    MinimapRows,
 }
 
 #[cfg(test)]
@@ -173,6 +178,7 @@ fn count_name(which: Count) -> &'static str {
         Count::ToneNumbers => "tone numbers",
         Count::ToneGutter => "tone gutter",
         Count::ToneCode => "tone code",
+        Count::MinimapRows => "minimap rows",
     }
 }
 
@@ -605,6 +611,9 @@ pub struct CodeEditor {
     wrapping: Option<wrap::Wrap>,
     /// Completions, hover and signature help the app gave.
     assist: assist::Assist,
+    /// A minimap of the text (each row's code drawn small, the part in view marked) in the scrollbar's place,
+    /// dragged or clicked to scroll; an editor too narrow for one shows the scrollbar.
+    pub minimap: bool,
 }
 
 impl CodeEditor {
@@ -707,6 +716,7 @@ impl CodeEditor {
             wrap: false,
             wrapping: None,
             assist: assist::Assist::default(),
+            minimap: false,
         };
         e.set_text(text);
         e
@@ -887,6 +897,16 @@ impl CodeEditor {
             tokens.shrink_to_fit();
             self.tokens.insert(line, tokens);
             self.runs.remove(&line);
+        }
+    }
+
+    /// Drops the highlighting of `lines` (the highlighter found they changed with an edit after them): those in
+    /// view are asked for again.
+    pub fn forget_tokens(&mut self, lines: Range<usize>) {
+        for line in lines {
+            self.tokens.remove(&line);
+            self.runs.remove(&line);
+            self.asked.remove(&line);
         }
     }
 
@@ -1322,6 +1342,21 @@ mod tests {
         assert_eq!(e.want_tokens(0..rows), (Some(0..1), true), "the line before, then a stop");
         assert_eq!(e.want_tokens(0..rows), (Some(503..505), false), "after the fold");
         assert!(!e.asked.contains(&2) && !e.asked.contains(&501), "the hidden lines aren't asked for");
+    }
+
+    /// Lines whose highlighting is forgotten are asked for again; the others keep theirs.
+    #[test]
+    fn forgotten_highlighting_is_asked_for_again() {
+        let mut e = CodeEditor::new("a\nb\nc\nd");
+        let rows = e.row_count();
+        assert_eq!(e.want_tokens(0..rows), (Some(0..4), false));
+        for line in 0..4 {
+            e.set_tokens(line, vec![(1, 1)]);
+        }
+        e.forget_tokens(1..3);
+        assert_eq!(e.tokens(0), Some(&[(1, 1)][..]));
+        assert_eq!(e.tokens(1), None);
+        assert_eq!(e.want_tokens(0..rows), (Some(1..3), false), "only those forgotten");
     }
 
     #[test]

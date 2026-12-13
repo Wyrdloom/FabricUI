@@ -199,6 +199,15 @@ impl Ui<'_> {
     /// when its time is up, or when closed. Its time counts only while it's drawn: not while
     /// the pointer is on it, it's pushed out with no room, or frames don't draw the toasts.
     pub fn show_toasts(&mut self) {
+        let screen = self.ctx.window_rect().unwrap_or(self.max_rect());
+        self.show_toasts_in(screen, false);
+    }
+
+    /// `show_toasts`, in a corner of `area` rather than the window's: its top right with `top`
+    /// (the newest at the top, older ones below it), else its bottom right. An app whose window
+    /// has bars of its own along an edge keeps its toasts off their buttons (2026-12-11: a toast
+    /// covered Task Proxy's Tools button, in the bar along its window's bottom).
+    pub fn show_toasts_in(&mut self, area: Rect, top: bool) {
         let theme = self.theme().clone();
         let now = self.ctx.input.time;
         let pointer = self.ctx.input.pointer;
@@ -252,7 +261,7 @@ impl Ui<'_> {
         } else if next.is_finite() {
             self.ctx.request_repaint_after(next.max(0.0));
         }
-        let screen = self.ctx.window_rect().unwrap_or(self.max_rect());
+        let screen = area;
         let margin = 16.0;
         let pad = theme.group_padding;
         let w = 320.0f32.min(screen.width() - margin * 2.0).max(120.0);
@@ -265,20 +274,27 @@ impl Ui<'_> {
         let wrap = w - pad * 2.0 - close_w - 4.0;
         // (Only those there's room for are laid out, not every one waiting)
         let mut galleys: Vec<Option<Galley>> = list.iter().map(|_| None).collect();
-        let mut y = screen.max.y - margin;
+        // (From the top down instead with `top`, the newest first)
+        let mut y = if top { screen.min.y + margin } else { screen.max.y - margin };
         let mut rects = vec![Rect::NOTHING; list.len()];
         for i in (0..list.len()).rev() {
             let galley = fit_lines(self, &list[i].1.text, theme.text_size, wrap, room);
             let h = galley.size.y.max(close_w) + pad * 2.0;
-            if i + 1 < list.len() && y - h < screen.min.y + margin {
+            let no_room = if top { y + h > screen.max.y - margin } else { y - h < screen.min.y + margin };
+            if i + 1 < list.len() && no_room {
                 break;
             }
             galleys[i] = Some(galley);
             // Sliding in from the right as it comes (not when motion is reduced)
             let p = ((now - list[i].2) / SLIDE).clamp(0.0, 1.0) as f32;
             let slide = if theme.reduce_motion { 0.0 } else { (1.0 - super::animate::ease_out(p)) * SLIDE_BY };
-            rects[i] = Rect::from_min_size(vec2(screen.max.x - margin - w + slide, y - h), vec2(w, h));
-            y -= h + 8.0;
+            let at = if top { y } else { y - h };
+            rects[i] = Rect::from_min_size(vec2(screen.max.x - margin - w + slide, at), vec2(w, h));
+            if top {
+                y += h + 8.0;
+            } else {
+                y -= h + 8.0;
+            }
         }
         let all = rects.iter().fold(Rect::NOTHING, |a, r| a.union(r));
         let mut closed = Vec::new();
@@ -399,6 +415,44 @@ mod tests {
             ui.ctx().toast(Toast::error("Couldn't save"));
         }
         ui.show_toasts();
+    }
+
+    /// Toasts shown in an area stay inside it, leaving a bar along the window's edge clickable
+    /// (2026-12-11: a toast covered Task Proxy's Tools button there): in its bottom corner, or in
+    /// its top one with `top`, the newest first and older ones under it.
+    #[test]
+    fn toasts_shown_in_an_area_stay_inside_it_at_its_top_or_bottom() {
+        for top in [false, true] {
+            let mut h = Harness::new_state(
+                move |ui, n: &mut u32| {
+                    let bar = Rect::from_min_max(vec2(0.0, 540.0), vec2(800.0, 600.0));
+                    let r = ui.interact(bar, ui.make_id("bar"), Sense::CLICK);
+                    ui.access(&r, Role::Button, "Bar");
+                    if r.clicked {
+                        *n += 1;
+                    }
+                    ui.show_toasts_in(Rect::from_min_max(vec2(0.0, 60.0), vec2(800.0, 540.0)), top);
+                },
+                0,
+            );
+            h.set_size(vec2(800.0, 600.0));
+            h.ctx().toast(Toast::new("Saved"));
+            h.ctx().toast(Toast::new("Copied"));
+            h.steps(30);
+            let (older, newer) = (h.get(Role::Status, "Saved").rect, h.get(Role::Status, "Copied").rect);
+            for toast in [older, newer] {
+                assert!(toast.min.y >= 60.0 && toast.max.y <= 540.0 && toast.max.x <= 800.0, "{top}: {toast:?}");
+            }
+            if top {
+                assert!(newer.max.y <= older.min.y, "the newest at the top");
+                assert!(newer.min.y < 300.0, "in the top half");
+            } else {
+                assert!(newer.min.y >= older.max.y, "the newest at the bottom");
+                assert!(newer.min.y > 300.0, "in the bottom half");
+            }
+            h.click(Role::Button, "Bar").step();
+            assert_eq!(*h.state(), 1, "the bar takes the click");
+        }
     }
 
     /// Toasts made again and again while none is drawn (the same failure reported while the window isn't) are

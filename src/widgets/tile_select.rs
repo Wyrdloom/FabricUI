@@ -19,7 +19,8 @@ const MONOGRAM_COLORS: [&str; 7] = ["primary", "secondary", "tertiary", "info", 
 pub enum TilePart {
     /// Its picture, in a square: return more than 0 when one was drawn, or 0 for its monogram.
     Picture,
-    /// Its badge (counts, status), at the rect's right end: return how wide it is, 0 for none.
+    /// Its badge (counts, status), at the rect's right end: return how wide it is, 0 for none. On a tile it's drawn
+    /// last, over the picture where the two meet.
     Badge,
 }
 
@@ -334,19 +335,16 @@ impl Ui<'_> {
                         if b.has_focus {
                             ui.paint_stroke(tile.expand(3.0), t.focus_ring, corner + 3.0, 2.0);
                         }
-                        // Its badge in the top right corner (clear of the chosen check), then its picture and name
-                        let inset = em * 0.3;
-                        let corner_row = Rect::from_min_max(vec2(tile.min.x + if on { em * 2.2 } else { inset }, tile.min.y + inset), vec2(tile.max.x - inset, tile.min.y + inset + em * 1.2));
+                        // Its picture and name, the same whether it has a badge or not
                         let saved = ui.clip;
                         ui.clip = ui.clip.intersect(&tile);
-                        let badge = paint(ui, i, TilePart::Badge, corner_row) > 0.0;
                         let name = clamped(names[i], 2, |s| ui.ctx.fonts.layout_spans(&[(s, bold(em * 0.85))], Some(size - em * 1.2)));
                         let line = name.line_height.max(1.0);
                         let name_h = line * 2.0;
-                        let side = if badge { size * 0.36 } else { (size * 0.48).min(em * 4.5) };
-                        let gap_in = em * if badge { 0.35 } else { 0.55 };
+                        let side = (size * 0.48).min(em * 4.5);
+                        let gap_in = em * 0.55;
                         let total = side + gap_in + name_h;
-                        let top = if badge { tile.max.y - em * 0.6 - total } else { tile.center().y - total / 2.0 + em * 0.075 };
+                        let top = tile.center().y - total / 2.0 + em * 0.075;
                         let picture = Rect::from_min_size(vec2(tile.center().x - side / 2.0, top), vec2(side, side));
                         if paint(ui, i, TilePart::Picture, picture) <= 0.0 {
                             ui.monogram(names[i], picture);
@@ -359,6 +357,11 @@ impl Ui<'_> {
                             ui.paint_rect(check, accent, d / 2.0);
                             paint_check(ui, check, ink_on(accent));
                         }
+                        // Then its badge in the top right corner (clear of the chosen check), 2.4em tall: over the
+                        // picture where the two meet
+                        let inset = em * 0.3;
+                        let corner_row = Rect::from_min_max(vec2(tile.min.x + if on { em * 2.2 } else { inset }, tile.min.y + inset), vec2(tile.max.x - inset, tile.min.y + inset + em * 2.4));
+                        paint(ui, i, TilePart::Badge, corner_row);
                         ui.clip = saved;
                         if b.hovered {
                             ui.set_cursor_icon(CursorIcon::PointingHand);
@@ -580,6 +583,29 @@ mod tests {
         }
         h.click_at(vec2(890.0, 690.0)).step();
         assert!(h.query(Role::ListBoxOption, "Docs").is_none());
+    }
+
+    #[test]
+    fn a_tiles_badge_is_drawn_over_its_picture() {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut at = 1;
+            ui.tile_select("Project", &mut at, &FEW, |_, i, part, _| {
+                seen.borrow_mut().push((i, part));
+                if part == TilePart::Badge { 40.0 } else { 0.0 }
+            });
+        });
+        h.set_size(vec2(900.0, 700.0)).step();
+        h.click(Role::ComboBox, "Project").step();
+        asked.borrow_mut().clear();
+        h.step();
+        let asked = asked.borrow();
+        // (The chosen one is asked for the field first, then its tile: the last ask is the tile's)
+        let at = |i, part| asked.iter().rposition(|(n, p)| *n == i && *p == part).expect("asked");
+        for i in 0..4 {
+            assert!(at(i, TilePart::Badge) > at(i, TilePart::Picture), "tile {i}'s badge is drawn after its picture");
+        }
     }
 
     #[test]

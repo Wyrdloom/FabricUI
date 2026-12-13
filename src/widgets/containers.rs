@@ -478,6 +478,8 @@ impl Ui<'_> {
         let shown = h > 0.0 && if self.scroll_view.is_some() { self.revealable(view) } else { view.intersect(&self.clip).is_positive() };
         let (drawn_at, focus_before) = (st.offset, self.focus_drawn_before());
         let clip = self.clip.intersect(&view);
+        // (Whether an area inside this one makes room for what's covered, told by those drawn inside it alone)
+        let room_round = self.ctx.cover_room_at.take();
         let (r, used) = {
             // (Its content's ids are from the area's own, not its place among this UI's widgets: something shown
             // above it never moves them, and with them the focus, a field's caret and what its widgets keep)
@@ -492,10 +494,21 @@ impl Ui<'_> {
             (r, child.used_rect())
         };
         st.content_height = if used.height() > 0.0 { used.max.y - content_rect.min.y } else { 0.0 };
-        // (Room at its end for what's covered at its bottom, so its last lines scroll up clear of it)
-        if let Some(y) = self.ctx.covered_below().filter(|y| view.max.y > *y && st.content_height > 0.0) {
-            st.content_height += view.max.y - y;
+        // (Room at its end for what's covered at its bottom, so its last lines scroll up clear of it, when it scrolls at
+        // all: none for content that fits its view, nor when its content ends with an area inside it that made that
+        // room, which scrolls its own last lines clear. Room for those gave a page that fills its pane and scrolls its
+        // own body a second scrollbar round it, 2026-12-11)
+        let inner_room = self.ctx.cover_room_at.take();
+        let mut made_room = None;
+        if let Some(y) = self.ctx.covered_below().filter(|y| view.max.y > *y && st.content_height > h + 0.5) {
+            if inner_room.is_some_and(|bottom| used.max.y <= bottom + 0.5) {
+                made_room = inner_room;
+            } else {
+                st.content_height += view.max.y - y;
+                made_room = Some(view.max.y);
+            }
         }
+        self.ctx.cover_room_at = made_room.or(room_round);
         let max_offset = super::list::scroll_range(st.content_height as f64, h as f64) as f32;
         // Something in it asked to be brought into view (a tree's item moved to with a key);
         // behind an open modal dialog, nothing scrolls, and the request goes to no area round it
@@ -724,6 +737,65 @@ mod tests {
         h.steps(2);
         let last = h.get_label("Line 59").rect;
         assert!(last.max.y > 250.0, "no room added: {last:?}");
+    }
+
+    /// An area round one that makes the covered room itself, its content ending with that area, adds none of its own:
+    /// added twice, a page scrolling its own body under its header got a second scrollbar round it, 2026-12-11.
+    #[test]
+    fn an_area_ending_with_one_that_makes_the_covered_room_adds_none() {
+        use crate::harness::Harness;
+        use crate::input::UiInput;
+        let mut h = Harness::new(|ui| {
+            let below = ui.max_rect().max.y - 50.0;
+            ui.ctx().set_covered_below(Some(below));
+            ui.scroll_area("outer", f32::INFINITY, |ui| {
+                ui.label("Header");
+                let rest = 300.0 - (ui.cursor().y - ui.max_rect().min.y);
+                ui.scroll_area("inner", rest, |ui| {
+                    for n in 0..60 {
+                        ui.label(&format!("Line {n}"));
+                    }
+                });
+            });
+            ui.ctx().set_covered_below(None);
+        });
+        h.set_size(crate::geom::vec2(400.0, 300.0)).steps(2);
+        let top = h.get_label("Header").rect.min.y;
+        // (The wheel over the header, outside the inner area, scrolls only the outer one)
+        for _ in 0..5 {
+            h.run(UiInput { pointer: Some(crate::geom::vec2(30.0, top + 5.0)), wheel: crate::geom::vec2(0.0, -400.0), ..Default::default() });
+        }
+        h.step();
+        assert_eq!(h.get_label("Header").rect.min.y, top, "the outer area has nothing to scroll");
+        // (The inner one still scrolls its last line clear of what covers the bottom)
+        for _ in 0..40 {
+            h.run(UiInput { pointer: Some(crate::geom::vec2(100.0, 150.0)), wheel: crate::geom::vec2(0.0, -400.0), ..Default::default() });
+        }
+        h.step();
+        assert!(h.get_label("Line 59").rect.max.y <= 250.0 + 0.5);
+    }
+
+    /// Content that fits its area gets no room for what covers the bottom: there's nothing to scroll, and the room
+    /// alone gave it a scrollbar.
+    #[test]
+    fn content_that_fits_gets_no_covered_room() {
+        use crate::harness::Harness;
+        use crate::input::UiInput;
+        let mut h = Harness::new(|ui| {
+            let below = ui.max_rect().max.y - 50.0;
+            ui.ctx().set_covered_below(Some(below));
+            ui.scroll_area("page", f32::INFINITY, |ui| {
+                ui.label("Top");
+                let rest = 300.0 - (ui.cursor().y - ui.max_rect().min.y);
+                ui.allocate(crate::geom::vec2(100.0, rest));
+            });
+            ui.ctx().set_covered_below(None);
+        });
+        h.set_size(crate::geom::vec2(400.0, 300.0)).steps(2);
+        let top = h.get_label("Top").rect.min.y;
+        h.run(UiInput { pointer: Some(crate::geom::vec2(30.0, top + 5.0)), wheel: crate::geom::vec2(0.0, -400.0), ..Default::default() });
+        h.step();
+        assert_eq!(h.get_label("Top").rect.min.y, top);
     }
 
     /// Fitted boxes are as wide as what's in each, side by side while they fit, and the next goes to a row of its

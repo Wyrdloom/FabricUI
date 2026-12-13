@@ -139,6 +139,9 @@ struct EditState {
     scroll: f32,
     /// Vertical scroll of multiline text taller than the field, in points.
     scroll_y: f32,
+    /// The caret (char index) and text length the vertical scroll last kept in view: it follows the caret only when
+    /// either moves, so the wheel can scroll the text away from it.
+    followed: Option<(usize, usize)>,
     had_focus: bool,
     /// The focus generation (`Memory::focus_gen`) as it was last drawn: moved on while it had
     /// focus, focus left it meanwhile, and coming back is focus arriving.
@@ -1145,14 +1148,25 @@ impl Ui<'_> {
             st.scroll = st.scroll.clamp(0.0, (galley.size.x - view + 2.0).max(0.0));
             st.scroll_y = 0.0;
         } else {
-            // Keep the caret's row in view, the text scrolled up past the field's top
+            // Keep the caret's row in view when it moves or the text changes, the text scrolled up past the field's
+            // top; the wheel over text taller than the field scrolls it (2026-12-11: a long commit message couldn't be
+            // read past its first rows without moving the caret)
             st.scroll = 0.0;
             let view = inner.height();
             let line_h = galley.line_height;
-            if caret.y + line_h - st.scroll_y > view {
-                st.scroll_y = caret.y + line_h - view;
-            } else if caret.y < st.scroll_y {
-                st.scroll_y = caret.y;
+            let now = (caret_index, text.len());
+            if st.followed != Some(now) {
+                if focused_now || st.followed.is_some() {
+                    if caret.y + line_h - st.scroll_y > view {
+                        st.scroll_y = caret.y + line_h - view;
+                    } else if caret.y < st.scroll_y {
+                        st.scroll_y = caret.y;
+                    }
+                }
+                st.followed = Some(now);
+            }
+            if galley.size.y > view {
+                st.scroll_y -= self.take_wheel_y(inner);
             }
             st.scroll_y = st.scroll_y.clamp(0.0, (galley.size.y - view).max(0.0));
         }
@@ -2100,6 +2114,27 @@ mod tests {
         let (_, out) = d.frame(UiInput::default(), |ui| field(ui, &mut t));
         let (_, cursor) = out.access.find(Role::MultilineTextInput, "Notes").unwrap().text_selection.unwrap();
         assert!(cursor >= t.find("l9").unwrap(), "{cursor}");
+    }
+
+    /// The wheel over a field of more lines than it shows scrolls them, without its caret moving: 2026-12-11, a long
+    /// commit message couldn't be read past its first rows.
+    #[test]
+    fn the_wheel_scrolls_a_multiline_fields_text() {
+        let mut d = Driver::new();
+        let mut t: String = (0..10).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n");
+        let field = |ui: &mut Ui, t: &mut String| ui.text_edit_multiline(t, "Notes", 3);
+        let f = d.idle(|ui| field(ui, &mut t));
+        // (Focused, its caret at the start, its first rows shown)
+        d.click(f.rect.center(), |ui| field(ui, &mut t));
+        d.frame(UiInput { events: vec![InputEvent::Key(Key::Home)], modifiers: Modifiers::COMMAND, ..Default::default() }, |ui| field(ui, &mut t));
+        for _ in 0..3 {
+            d.frame(UiInput { pointer: Some(f.rect.center()), wheel: vec2(0.0, -400.0), ..Default::default() }, |ui| field(ui, &mut t));
+        }
+        // (A click on its top row now is on a line past the first three)
+        d.click(vec2(f.rect.min.x + 8.0, f.rect.min.y + 6.0), |ui| field(ui, &mut t));
+        let (_, out) = d.frame(UiInput::default(), |ui| field(ui, &mut t));
+        let (_, cursor) = out.access.find(Role::MultilineTextInput, "Notes").unwrap().text_selection.unwrap();
+        assert!(cursor >= t.find("l3").unwrap(), "the text scrolled: {cursor}");
     }
 
     #[test]

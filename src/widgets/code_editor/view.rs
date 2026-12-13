@@ -24,6 +24,34 @@ const COLUMN_CACHE: usize = 256;
 /// Rows beyond those in view the app is asked to highlight, so scrolling a little shows colour.
 const TOKEN_MARGIN: usize = 20;
 
+/// The minimap's width in points (at most a fifth of the editor's), the points each of its rows and columns take,
+/// and the narrowest editor that shows one (a narrower one shows the scrollbar).
+const MINIMAP_WIDTH: f32 = 96.0;
+const MINIMAP_ROW: f32 = 2.0;
+const MINIMAP_COLUMN: f32 = 1.0;
+const MINIMAP_LEAST_EDITOR: f32 = 360.0;
+
+/// The scrollbar or minimap as drawn this frame: its rectangle, its thumb's height and how far the thumb moves,
+/// how far the text scrolls, and for a minimap how many rows it scrolls itself (when the text is taller than it).
+#[derive(Copy, Clone)]
+struct Bar {
+    rect: Rect,
+    thumb_h: f32,
+    thumb_room: f32,
+    max_y: f32,
+    map: Option<f32>,
+}
+
+impl Bar {
+    /// Where the marks of errors and warnings are drawn: the bar, or a scrollbar's width at a minimap's right.
+    fn marks(&self, scrollbar_w: f32) -> Rect {
+        match self.map {
+            Some(_) => Rect::from_min_max(vec2((self.rect.max.x - scrollbar_w).max(self.rect.min.x), self.rect.min.y), self.rect.max),
+            None => self.rect,
+        }
+    }
+}
+
 /// The fewest pixels a mark beside the scrollbar is tall, so a lone error is seen.
 const MARK_PIXELS: usize = 3;
 
@@ -1153,7 +1181,8 @@ impl Ui<'_> {
         let char_w = self.ctx.fonts.measure("M", font, fs).x.max(1.0);
         let digits = ed.line_count().to_string().len().max(2);
         let fold_w = (row_h * 0.8).round();
-        let bar_w = theme.scrollbar_width;
+        let minimap = ed.minimap && rect.width() >= MINIMAP_LEAST_EDITOR;
+        let bar_w = if minimap { MINIMAP_WIDTH.min(rect.width() / 5.0).round() } else { theme.scrollbar_width };
         let content = Rect::from_min_max(rect.min, vec2((rect.max.x - bar_w).max(rect.min.x), rect.max.y));
         let gutter = Rect::from_min_max(content.min, vec2((content.min.x + digits as f32 * char_w + fold_w + 12.0).min(content.max.x), content.max.y));
         let text_rect = Rect::from_min_max(vec2((gutter.max.x + 6.0).min(content.max.x), content.min.y), content.max);
@@ -1325,11 +1354,22 @@ impl Ui<'_> {
         let rows = ed.row_count();
         let content_h = rows as f32 * row_h + row_h;
         let max_y = (content_h - text_rect.height()).max(0.0);
-        let thumb_h = if content_h > 0.0 { (bar.height() * text_rect.height() / content_h).clamp(20.0_f32.min(bar.height()), bar.height()) } else { bar.height() };
-        let thumb_room = (bar.height() - thumb_h).max(1.0);
+        let (thumb_h, thumb_room, map) = if minimap {
+            // The minimap draws each row MINIMAP_ROW points tall, its thumb over the rows in view; taller than the
+            // map, the text's rows scroll through it as the text scrolls, its last row at its bottom at the end
+            let all = content_h / row_h;
+            let most = max_y / row_h;
+            let map = (all - bar.height() / MINIMAP_ROW).max(0.0).min(most);
+            ((text_rect.height() / row_h * MINIMAP_ROW).min(bar.height()), ((most - map) * MINIMAP_ROW).max(1.0), Some(map))
+        } else {
+            let thumb_h = if content_h > 0.0 { (bar.height() * text_rect.height() / content_h).clamp(20.0_f32.min(bar.height()), bar.height()) } else { bar.height() };
+            (thumb_h, (bar.height() - thumb_h).max(1.0), None)
+        };
+        let shown_bar = Bar { rect: bar, thumb_h, thumb_room, max_y, map };
+        let mark_bar = shown_bar.marks(theme.scrollbar_width);
         // The errors and warnings marked beside the scrollbar, a mark for each pixel row holding any
-        let marks = ed.scroll_marks_kept(rows, (bar.height() * ppp).floor().max(0.0) as usize);
-        let on_mark = self.ctx.input.pointer.and_then(|p| mark_at(&marks.marks, bar, ppp, p)).copied();
+        let marks = ed.scroll_marks_kept(rows, (mark_bar.height() * ppp).floor().max(0.0) as usize);
+        let on_mark = self.ctx.input.pointer.and_then(|p| mark_at(&marks.marks, mark_bar, ppp, p)).copied();
         if br.hovered && on_mark.is_some() {
             self.set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -1429,12 +1469,12 @@ impl Ui<'_> {
             self.ctx.output.needs_repaint = true;
         }
 
-        self.draw_code(ed, rect, &m, fs, first_row..last_row, focused, now, bar, thumb_h, thumb_room, max_y);
+        self.draw_code(ed, rect, &m, fs, first_row..last_row, focused, now, &shown_bar);
         // The marks, over the thumb's right half
         {
             let clip = self.clip.intersect(&rect);
             let ct = &theme.code;
-            for (mr, s) in mark_rects(&marks.marks, bar, ppp) {
+            for (mr, s) in mark_rects(&marks.marks, mark_bar, ppp) {
                 super::count(super::Count::ScrollMarks, 1);
                 self.ctx.painter.rect(self.layer, clip, mr, ct.severity_color(s), 0.0);
             }
@@ -1828,8 +1868,76 @@ impl Ui<'_> {
         ed.view.drag = Some(Drag { anchor, anchor_up: anchor_up && anchor.0 == at, keep, column, last: (at, up) });
     }
 
+    /// The minimap in `bar`: the rows it shows (from `map` rows down at the end of the text's scrolling, `max_y`),
+    /// each run of a row's code not spaces as a bar in its class's colour, a column a character and a tab to its stop.
+    fn draw_minimap(&mut self, ed: &mut CodeEditor, bar: Rect, map: f32, max_y: f32, clip: Rect) {
+        let theme = self.ctx.theme.clone();
+        let ct = &theme.code;
+        let layer = self.layer;
+        let clip = clip.intersect(&bar);
+        let top = if max_y > 0.0 { ed.view.scroll.y / max_y * map } else { 0.0 };
+        let first = top.floor() as usize;
+        let shown = (bar.height() / MINIMAP_ROW).ceil() as usize + 1;
+        let columns = (bar.width() / MINIMAP_COLUMN).floor() as usize;
+        let tab = ed.shown_tab().max(1);
+        let rows = ed.row_count();
+        for row in first..(first + shown).min(rows) {
+            super::count(super::Count::MinimapRows, 1);
+            let y = bar.min.y + (row as f32 - top) * MINIMAP_ROW;
+            let (line, seg) = ed.row_line(row);
+            let (from, to, _) = ed.segment(line, seg);
+            // (Never past the columns the map has: a long line's rest is left unread)
+            let text = &ed.lines[line];
+            let mut end = from;
+            let mut col = 0;
+            for (b, c) in text[from..to].char_indices() {
+                if col >= columns {
+                    break;
+                }
+                col += if c == '\t' { tab - col % tab } else { 1 };
+                end = from + b + c.len_utf8();
+            }
+            let runs = ed.tokens.get(&line).map(|t| {
+                let r = ed.runs.entry(line).or_insert_with(|| Runs::new(ed.token_units));
+                if r.units != ed.token_units {
+                    *r = Runs::new(ed.token_units);
+                }
+                r.extend(&ed.lines[line], t, end);
+                (&*r, t.as_slice())
+            });
+            let text = &ed.lines[line];
+            let mut col = 0;
+            let mut run: Option<(usize, usize, u16)> = None;
+            let p = &mut self.ctx.painter;
+            let mut flush = |run: &mut Option<(usize, usize, u16)>| {
+                if let Some((a, b, class)) = run.take() {
+                    let r = Rect::from_min_size(vec2(bar.min.x + a as f32 * MINIMAP_COLUMN, y), vec2((b - a) as f32 * MINIMAP_COLUMN, MINIMAP_ROW * 0.75));
+                    p.rect(layer, clip, r, ct.class_color(class).alpha(0.7), 0.0);
+                }
+            };
+            for (b, c) in text[from..end].char_indices() {
+                let width = if c == '\t' { tab - col % tab } else { 1 };
+                if c.is_whitespace() {
+                    flush(&mut run);
+                } else {
+                    let class = runs.and_then(|(r, t)| r.class_at(from + b, t)).unwrap_or(0);
+                    match &mut run {
+                        Some((_, b_end, k)) if *k == class && *b_end == col => *b_end = col + width,
+                        _ => {
+                            flush(&mut run);
+                            run = Some((col, col + width, class));
+                        }
+                    }
+                }
+                col += width;
+            }
+            flush(&mut run);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn draw_code(&mut self, ed: &mut CodeEditor, rect: Rect, m: &Metrics, fs: f32, rows: std::ops::Range<usize>, focused: bool, now: f64, bar: Rect, thumb_h: f32, thumb_room: f32, max_y: f32) {
+    fn draw_code(&mut self, ed: &mut CodeEditor, rect: Rect, m: &Metrics, fs: f32, rows: std::ops::Range<usize>, focused: bool, now: f64, shown_bar: &Bar) {
+        let Bar { rect: bar, thumb_h, thumb_room, max_y, map } = *shown_bar;
         let theme = self.ctx.theme.clone();
         let ct = &theme.code;
         let layer = self.layer;
@@ -2038,10 +2146,14 @@ impl Ui<'_> {
             p.text(layer, text_clip, at, &g, ct.text);
             p.rect(layer, text_clip, Rect::from_min_size(vec2(at.x, cr.max.y - 2.0), vec2(g.size.x, thin)), ct.text, 0.0);
         }
-        // The scrollbar
-        if max_y > 0.0 {
+        // The scrollbar, or the minimap with its thumb over the rows in view
+        let color = if ed.view.thumb_grab.is_some() { theme.scrollbar_hovered } else { theme.scrollbar };
+        if let Some(map) = map {
+            let top = bar.min.y + if max_y > 0.0 { ed.view.scroll.y / max_y * thumb_room } else { 0.0 };
+            self.draw_minimap(ed, bar, map, max_y, clip);
+            self.ctx.painter.rect(layer, clip, Rect::from_min_size(vec2(bar.min.x, top), vec2(bar.width(), thumb_h)), color, 0.0);
+        } else if max_y > 0.0 {
             let top = bar.min.y + ed.view.scroll.y / max_y * thumb_room;
-            let color = if ed.view.thumb_grab.is_some() { theme.scrollbar_hovered } else { theme.scrollbar };
             self.ctx.painter.rect(layer, clip, Rect::from_min_size(vec2(bar.min.x + 1.0, top), vec2(bar.width() - 2.0, thumb_h)), color, bar.width() * 0.5);
         }
         if focused {
@@ -3042,6 +3154,71 @@ mod tests {
         h.run(UiInput { pointer: Some(p + vec2(0.0, 60.0)), primary: ButtonState { down: false, pressed: false, released: true }, ..Default::default() });
         h.step();
         assert!(h.state().ed.view.scroll.y > 0.0, "{}", h.state().ed.view.scroll.y);
+    }
+
+    /// An editor with a minimap at `size`, its text `lines` lines of code, drawn once.
+    fn minimap_harness<'a>(lines: usize, size: Vec2) -> Harness<'a, App> {
+        let text = (0..lines).map(|i| format!("let value_{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let mut h = harness(&text);
+        h.state_mut().ed.minimap = true;
+        h.set_size(size);
+        h.step();
+        h
+    }
+
+    /// The minimap stands in the scrollbar's place: a click low on it scrolls the text there, and its thumb dragged
+    /// down scrolls the text down with it.
+    #[test]
+    fn a_minimap_clicked_or_its_thumb_dragged_scrolls_the_text() {
+        use crate::input::{ButtonState, UiInput};
+        let mut h = minimap_harness(2000, vec2(800.0, 400.0));
+        let n = h.get(Role::Code, "main.rs");
+        let editor_right = 800.0;
+        assert!(editor_right - n.rect.max.x > h.ctx().theme.scrollbar_width * 4.0, "the text leaves room for the map");
+        let map_x = (n.rect.max.x + editor_right) * 0.5;
+        let at = |p: Vec2| UiInput { pointer: Some(p), ..Default::default() };
+        let press = ButtonState { down: true, pressed: true, released: false };
+        let held = ButtonState { down: true, pressed: false, released: false };
+        let up = ButtonState { down: false, pressed: false, released: true };
+        // The thumb, at the top, dragged down
+        let p = vec2(map_x, n.rect.min.y + 2.0);
+        h.run(at(p));
+        h.run(UiInput { primary: press, ..at(p) });
+        h.run(UiInput { primary: held, ..at(p + vec2(0.0, 100.0)) });
+        h.run(UiInput { primary: up, ..at(p + vec2(0.0, 100.0)) });
+        h.step();
+        let dragged = h.state().ed.view.scroll.y;
+        assert!(dragged > 0.0, "dragged: {dragged}");
+        // A click near the bottom goes near the end
+        let p = vec2(map_x, n.rect.max.y - 2.0);
+        h.run(at(p));
+        h.run(UiInput { primary: press, ..at(p) });
+        h.run(UiInput { primary: up, ..at(p) });
+        h.step();
+        let clicked = h.state().ed.view.scroll.y;
+        assert!(clicked > dragged * 2.0, "clicked {clicked}, dragged {dragged}");
+        // The wheel over it scrolls the text too
+        h.state_mut().ed.view.scroll.y = 0.0;
+        h.step();
+        h.run(UiInput { pointer: Some(vec2(map_x, n.rect.center().y)), wheel: vec2(0.0, -120.0), ..Default::default() });
+        assert!(h.state().ed.view.scroll.y > 0.0);
+    }
+
+    /// The minimap goes through only the rows it has room for, however long the text, and an editor too narrow for
+    /// one shows the scrollbar and draws none.
+    #[test]
+    fn a_minimap_draws_only_the_rows_it_shows_and_none_when_too_narrow() {
+        let _ = take_count(Count::MinimapRows);
+        let mut h = minimap_harness(50_000, vec2(800.0, 400.0));
+        let _ = take_count(Count::MinimapRows);
+        h.state_mut().ed.view.scroll.y = 1_000_000.0;
+        h.step();
+        let drawn = take_count(Count::MinimapRows);
+        assert!(drawn > 0 && drawn as f32 <= 400.0 / MINIMAP_ROW + 2.0, "{drawn} rows drawn");
+        let mut narrow = minimap_harness(500, vec2(300.0, 400.0));
+        let _ = take_count(Count::MinimapRows);
+        narrow.step();
+        assert_eq!(take_count(Count::MinimapRows), 0);
     }
 
     #[test]

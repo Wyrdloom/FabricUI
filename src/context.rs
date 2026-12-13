@@ -394,6 +394,9 @@ pub struct Context {
     separate_popups: bool,
     /// Where something drawn over the UI covers it from, down (`set_covered_below`).
     covered_below: Option<f32>,
+    /// The bottom of the last scroll area drawn that made room for what's covered (`covered_below`), for the areas
+    /// round it: an area whose content ends with that area needs no room of its own.
+    pub(crate) cover_room_at: Option<f32>,
     /// The whole window, in the frame's points, as the host gives it (`set_window_rect`).
     host_window: Option<Rect>,
     /// Input events given for a frame that wait for the frames after it (see `begin_frame`).
@@ -466,6 +469,7 @@ impl Context {
             page: None,
             separate_popups: false,
             covered_below: None,
+            cover_room_at: None,
             host_window: None,
             held_input: crate::input::InputQueue::new(),
             images: LoadedImages::default(),
