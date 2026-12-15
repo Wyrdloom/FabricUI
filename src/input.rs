@@ -2104,7 +2104,7 @@ mod tests {
         }
         h.run(UiInput { pointer: Some(far), ..Default::default() });
         assert_eq!(pointers, vec![Some(b); 3], "every frame up to the release sees it at B");
-        assert_eq!(h.state().1, "v", "typed over what the focusing click chose");
+        assert_eq!(h.state().1, "foo barv", "typed where it was clicked");
     }
 
     /// The same with frames given whole: a press given alone skips the queue, and the keys
@@ -2394,10 +2394,10 @@ mod tests {
         use crate::harness::Harness;
         let backspaces = UiInput { events: vec![InputEvent::Key(Key::Backspace); 2], key_repeats: vec![0, 1], ..Default::default() };
         let ends = UiInput { events: vec![InputEvent::Key(Key::End); MAX_HELD_KEYS + 1], ..Default::default() };
-        // (Clicked, the field selects everything: Backspace deletes it, End goes to the end)
+        // (Focused, the field selects everything: Backspace deletes it, End goes to the end)
         for (name, keys, want) in [("a repeat dropped", backspaces, "é"), ("a key past the bound", ends, "abcé")] {
             let mut h = Harness::new_state(|ui, s: &mut String| _ = ui.text_edit(s, "Name"), "abc".to_string());
-            h.click(Role::TextInput, "Name");
+            h.focus(Role::TextInput, "Name");
             h.run(keys);
             h.run(UiInput { events: vec![InputEvent::Text("é".into())], ..Default::default() });
             while h.ctx().has_held_input() {

@@ -1435,10 +1435,14 @@ impl Ui<'_> {
         ed.view.scroll.x = ed.view.scroll.x.clamp(0.0, max_x);
         // (A mark asked to be shown, else the caret)
         let reveal_at = ed.view.reveal_at.take();
-        if std::mem::take(&mut ed.view.reveal) || reveal_at.is_some() {
-            let at = reveal_at.map_or(ed.primary_selection(), Selection::caret);
+        let centered = std::mem::take(&mut ed.view.centered);
+        if std::mem::take(&mut ed.view.reveal) || reveal_at.is_some() || centered {
+            let at = reveal_at.filter(|_| !centered).map_or(ed.primary_selection(), Selection::caret);
             let head = at.head;
             let top = ed.head_row(&at) as f32 * row_h;
+            if centered {
+                ed.view.scroll.y = (top - (text_rect.height() - row_h) / 2.0).min(max_y).max(0.0);
+            }
             if top < ed.view.scroll.y {
                 ed.view.scroll.y = top;
             } else if top + row_h > ed.view.scroll.y + text_rect.height() {
@@ -4083,6 +4087,31 @@ mod tests {
             assert_eq!(ix.col_of(&line, b), text::column_of(&line, b, 4), "{b}");
         }
         assert_eq!(h.state().ed.view.widths.as_ref().and_then(|w| w.1.keys().next_back().copied()), Some(n + 3));
+    }
+
+    /// A line asked to the middle is drawn there, marks or not, and one too near the text's start or end to be is
+    /// still in view.
+    #[test]
+    fn a_line_revealed_centered_is_in_the_middle_where_the_text_allows() {
+        let text = (0..400).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let mut h = harness(&text);
+        h.step();
+        let line_at_middle = |h: &mut Harness<App>, line: usize| {
+            let ed = &mut h.state_mut().ed;
+            ed.set_selections(vec![Selection::caret(Pos::new(line, 0))], None, true);
+            ed.set_marks(vec![(Pos::new(3, 0), Pos::new(3, 4))]);
+            ed.reveal_centered();
+            h.step();
+            let code = h.get(Role::Code, "main.rs").rect;
+            h.click_at(code.center());
+            h.state().ed.primary_selection().head.line
+        };
+        assert!(line_at_middle(&mut h, 200).abs_diff(200) <= 1);
+        assert!(line_at_middle(&mut h, 150).abs_diff(150) <= 1, "from where it was already in or out of view");
+        // Near the start, the text stays at its top; near the end, at its bottom
+        assert!(line_at_middle(&mut h, 2) > 2);
+        assert_eq!(h.state().ed.view.scroll.y, 0.0);
+        assert!(line_at_middle(&mut h, 399) < 399);
     }
 
     #[test]

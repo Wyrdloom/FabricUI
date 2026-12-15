@@ -2802,7 +2802,7 @@ mod tests {
         assert_ne!(rows(&h), drawn, "another number of rows drawn");
         assert_eq!(h.get(Role::Button, "After").id, after, "the same id at another offset");
         h.type_text("2");
-        assert_eq!((h.state().1.as_str(), h.state().2.as_str()), ("p", "12"), "typing stays in the field that has focus (its focusing click chose all of it)");
+        assert_eq!((h.state().1.as_str(), h.state().2.as_str()), ("p", "q12"), "typing stays in the field that has focus");
     }
 
     // (2026-12-03: a wheel turn and a key given before a frame shared it, and the list took the

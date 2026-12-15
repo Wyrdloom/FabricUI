@@ -1824,7 +1824,7 @@ mod tests {
     /// the field's context menu: coming back (Escape on a title, F10 or Alt again, a menu's item
     /// chosen) keeps the field's selection, as desktop toolkits do (2026-12-03: it selected
     /// everything as focus arriving, and the next key replaced it all). Focus arriving
-    /// otherwise, once the bar is left elsewhere, still selects everything.
+    /// by Tab, once the bar is left elsewhere, still selects everything.
     #[test]
     fn focus_lent_to_the_menu_bar_comes_back_to_a_field_with_its_selection() {
         let ways: [(&str, Way); 7] = [
@@ -1886,7 +1886,11 @@ mod tests {
             h.steps(1);
             assert_eq!(focused_label(&h).as_deref(), Some("Name"), "click {click}");
             h.type_text("Y");
-            assert_eq!(h.state().0, "Y", "click {click}: arriving selects everything");
+            if click {
+                assert_eq!(h.state().0, "aaaY", "a click places the caret");
+            } else {
+                assert_eq!(h.state().0, "Y", "arriving selects everything");
+            }
         }
     }
 

@@ -458,6 +458,8 @@ pub(crate) struct ViewState {
     pub scroll: Vec2,
     /// Scroll the primary caret into view next frame.
     pub reveal: bool,
+    /// Scroll the primary caret's line to the middle of the view next frame.
+    pub centered: bool,
     /// Scroll this place (a mark's start) into view next frame.
     pub reveal_at: Option<Pos>,
     pub had_focus: bool,
@@ -959,6 +961,12 @@ impl CodeEditor {
     pub fn clear_marks(&mut self) {
         self.marks.clear();
         self.view.reveal_at = None;
+    }
+
+    /// Scrolls the primary caret's line to the middle of the view next frame, or as near it as the
+    /// text's start and end allow, so the lines round it are seen too.
+    pub fn reveal_centered(&mut self) {
+        self.view.centered = true;
     }
 
     // --- Line tones --------------------------------------------------------------------

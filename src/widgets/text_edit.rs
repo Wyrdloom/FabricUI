@@ -183,15 +183,9 @@ struct FieldDrag {
     /// Where the pointer last put the caret: it's put again only once the pointer reaches
     /// another place, so keys pressed while it's held (typing, Ctrl+A) aren't undone.
     last: usize,
-    /// The press that gave focus selected everything: once it drags, it selects from here
-    /// instead.
-    from: Option<usize>,
     /// The pointer went past the drag threshold from the press: only then does it move the
     /// caret, so a tremor between press and release keeps a click (and a double click) whole.
     dragging: bool,
-    /// The field's scroll when pressed (`scroll`, `scroll_y`): the focusing press scrolls to
-    /// the end it selects to, and its drag selects from what was under the pointer.
-    scroll: (f32, f32),
 }
 
 /// The start of the cluster before byte `i` (a caret moving left: past a letter and its marks),
@@ -945,9 +939,13 @@ impl Ui<'_> {
         let left = st.had_focus && !returned && st.focus_gen != self.ctx.memory.focus_generation();
         let just_focused = focused && (!st.had_focus || left);
         if just_focused {
-            // Focus just arrived: select everything for a quick replace
-            st.anchor = 0;
-            st.cursor = text.len();
+            // Focus just arrived, by Tab or the app: select everything for a quick replace. A click
+            // places the caret where it is, as every later one does (2026-12-15: it selected
+            // everything, and the next key replaced it)
+            if !r.pressed {
+                st.anchor = 0;
+                st.cursor = text.len();
+            }
             st.blink_start = now;
         }
         // Text the app asked to type at the caret, each an edit of its own that undo takes back
@@ -980,32 +978,18 @@ impl Ui<'_> {
                 st.laid = Some(Laid::new(&mut self.ctx.fonts, text, size, wrap));
             }
         }
-        // Clicking places the caret (the click that gives focus selects everything instead, until
-        // it drags); dragging extends the selection; a double click selects a word, a triple
+        // Clicking places the caret; dragging extends the selection; a double click selects a word, a triple
         // click its line
         if !r.is_pointer_down && !r.pressed && !r.drag_released {
             st.drag = None;
         }
         // A press becomes a drag once the pointer is past the threshold from where it was
         // pressed (let go then, it's not a click, nor the first of a double click, though the
-        // pointer never reached another place in the text). The focusing press scrolled the
-        // field to the end it selected to, which would put the pointer over text far from where
-        // it was pressed: its drag goes back to the scroll it was pressed at, and selects what
-        // the pointer moves over
+        // pointer never reached another place in the text)
         if self.press_dragged(&mut r)
-            && let Some(d) = &mut st.drag
-            && !d.dragging {
+            && let Some(d) = &mut st.drag {
                 d.dragging = true;
-                if let Some(from) = d.from.take() {
-                    (st.scroll, st.scroll_y) = d.scroll;
-                    st.anchor = snap(text, from);
-                    st.cursor = st.anchor;
-                }
             }
-        // Only the press that gives focus leaves everything chosen: one on a field focused before
-        // this frame (by a Tab the frame before, which it saw only as it was drawn now) places
-        // the caret
-        let press_focuses = r.pressed && self.ctx.memory.focus_start != Some(id) && !lent_out;
         // (Let go too: the press and the release can come in one frame, or the pointer move in
         // the frame it's let go)
         if (r.is_pointer_down || r.pressed || r.drag_released)
@@ -1015,12 +999,10 @@ impl Ui<'_> {
                 // to place)
                 let mut placed = true;
                 if r.pressed {
-                    st.drag = Some(FieldDrag { last: at, from: press_focuses.then_some(at), dragging: false, scroll: (st.scroll, st.scroll_y) });
-                    if !press_focuses {
-                        st.cursor = at;
-                        if !self.ctx.input.modifiers.shift {
-                            st.anchor = at;
-                        }
+                    st.drag = Some(FieldDrag { last: at, dragging: false });
+                    st.cursor = at;
+                    if !self.ctx.input.modifiers.shift {
+                        st.anchor = at;
                     }
                 } else if let Some(d) = &mut st.drag
                     && d.dragging
@@ -1259,7 +1241,8 @@ impl Ui<'_> {
     }
 
     /// A one-line text field. `hint` shows while it's empty (and names it for screen readers).
-    /// `changed()` reports edits; `lost_focus` is set when editing finishes (Enter, Escape, Tab
+    /// A click places the caret where it is; focus arriving by Tab or from the app selects
+    /// everything. `changed()` reports edits; `lost_focus` is set when editing finishes (Enter, Escape, Tab
     /// or a click elsewhere). Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes; Ctrl with the arrows,
     /// Backspace and Delete moves and deletes by word.
     pub fn text_edit(&mut self, text: &mut String, hint: &str) -> Response {
@@ -1716,9 +1699,9 @@ mod tests {
         let mut d = Driver::new();
         let mut name = String::from("Ada");
         let f = d.idle(|ui| ui.text_edit(&mut name, "Name"));
-        d.click(f.rect.center(), |ui| ui.text_edit(&mut name, "Name"));
+        d.frame(UiInput { events: vec![InputEvent::Key(Key::Tab)], ..Default::default() }, |ui| ui.text_edit(&mut name, "Name"));
         let (_, out) = d.frame(UiInput { events: vec![InputEvent::Text("X".into())], ..Default::default() }, |ui| ui.text_edit(&mut name, "Name"));
-        assert_eq!(name, "X", "focus selected it all; typing replaced it");
+        assert_eq!(name, "X", "Tab selected it all; typing replaced it");
         let node = out.access.find(Role::TextInput, "Name").unwrap();
         assert_eq!(node.value.as_deref(), Some("X"));
         assert_eq!(node.text_selection, Some((1, 1)));
@@ -1790,8 +1773,7 @@ mod tests {
     }
 
     /// A focused; a click on B (drawn after it) in one frame, then one on A in the next, before
-    /// A was drawn without focus (2026-12-03): A took the click for one inside it, choosing
-    /// nothing, and never said it lost focus.
+    /// A was drawn without focus (2026-12-03): A never said it lost focus.
     #[test]
     fn focus_leaving_and_coming_back_between_draws_is_focus_arriving() {
         use crate::input::ButtonState;
@@ -1811,13 +1793,13 @@ mod tests {
         assert!(on_a.0.lost_focus, "focus left A meanwhile");
         assert!(on_a.0.has_focus);
         d.frame(UiInput { events: vec![InputEvent::Text("x".into())], ..Default::default() }, &mut both);
-        assert_eq!(a, "x", "the click that gave focus back chose everything");
+        assert!(a.len() == 12 && a.contains('x'), "the click that gave focus back placed the caret: {a:?}");
     }
 
     /// A field's own context menu borrows its focus and gives it back (2026-12-03): the field
     /// took it back for focus arriving, chose everything, and the next key replaced the text.
     /// Closed by Escape, by an item, or opened from the keyboard, the selection stays. Focus
-    /// that really leaves (a click on another field) and comes back still chooses everything.
+    /// that really leaves (a click on another field) and comes back by Tab still chooses everything.
     #[test]
     fn focus_lent_to_its_context_menu_and_given_back_keeps_the_selection() {
         use crate::Harness;
@@ -1869,7 +1851,7 @@ mod tests {
         h.press(Key::End);
         h.right_click(Role::TextInput, "Name");
         h.click(Role::TextInput, "Other");
-        h.click(Role::TextInput, "Name");
+        h.press(Key::Tab);
         h.type_text("Z");
         assert_eq!(h.state().0, "Z");
     }
@@ -2031,7 +2013,7 @@ mod tests {
     /// A click on a field in the frame after Tab focused it (2026-12-03: input queued before a
     /// frame comes as exactly these two) places the caret, as one a frame later does: it was
     /// taken for the click giving focus, leaving everything chosen for the next key to replace.
-    /// The click that gives focus still chooses everything.
+    /// The click that gives focus places it too.
     #[test]
     fn a_click_the_frame_after_tab_focused_a_field_places_the_caret() {
         use crate::input::ButtonState;
@@ -2054,7 +2036,7 @@ mod tests {
         let f = d.idle(|ui| ui.text_edit(&mut a, "A"));
         d.frame(click(vec2(f.rect.min.x + 30.0, f.rect.center().y)), |ui| ui.text_edit(&mut a, "A"));
         d.frame(x(), |ui| ui.text_edit(&mut a, "A"));
-        assert_eq!(a, "x");
+        assert!(a.len() == 12 && a.contains('x'), "{a:?}");
     }
 
     #[test]
@@ -2473,49 +2455,56 @@ mod tests {
         h.drag_at(from, to + vec2(20.0, 0.0), 4);
         h.shortcut(Modifiers::COMMAND, Key::C);
         assert_eq!(h.take_copied().as_deref(), Some("world"));
-        // A click that focuses it, not dragged, still selects everything, held still a while
-        // or not
+        // A click that focuses it, not dragged, places the caret, held still a while or not
         let mut h = field("hello world", false);
         h.click_at(from);
-        assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((0, 11)));
+        assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((6, 6)));
         let mut h = field("hello world", false);
         h.drag_hold(from, from);
         h.steps(3);
         h.release_at(from);
-        assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((0, 11)), "held");
+        assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((6, 6)), "held");
     }
 
+    /// The click that focuses a field puts the caret where it's clicked, in a long one too,
+    /// and what's typed goes there; a quick second click selects the word.
     #[test]
-    fn a_click_that_focuses_a_long_field_selects_everything_though_the_field_scrolls() {
-        // The press selects everything and scrolls to its end, which puts another byte under the
-        // pointer: that isn't a drag, quick or held
-        for (text, multiline) in [("word ".repeat(80), false), ("a few words that wrap in the field ".repeat(60), true)] {
-            let role = if multiline { Role::MultilineTextInput } else { Role::TextInput };
-            let all = |h: &crate::harness::Harness<'_, String>| {
-                let n = h.get(role, "Notes");
-                (n.text_selection, n.value.map_or(0, |v| v.chars().count()))
-            };
-            let mut h = field(&text, multiline);
+    fn a_click_that_focuses_a_field_places_the_caret() {
+        let role = Role::MultilineTextInput;
+        let sel = |h: &crate::harness::Harness<'_, String>| h.get(role, "Notes").text_selection;
+        let mut h = field("one two\nthree four", true);
+        h.step();
+        let p = caret_point(&h, true, 1, 5);
+        h.click_at(p);
+        assert_eq!(sel(&h), Some((13, 13)));
+        h.type_text("!");
+        assert_eq!(h.state(), "one two\nthree! four");
+        let mut h = field("one two\nthree four", true);
+        h.step();
+        let p = caret_point(&h, true, 0, 5);
+        h.click_at(p).click_at(p);
+        assert_eq!(sel(&h), Some((4, 7)), "a double click: the word");
+        let mut h = field("one two\nthree four", true);
+        h.step();
+        let p = caret_point(&h, true, 0, 3);
+        h.drag_hold(p, p);
+        h.steps(3);
+        h.release_at(p);
+        assert_eq!(sel(&h), Some((3, 3)), "held still a while");
+        for multiline in [false, true] {
+            let mut h = field(&"a few words that wrap in the field ".repeat(60), multiline);
             h.step();
-            let n = h.get(role, "Notes");
-            let p = vec2(n.rect.min.x + 40.0, n.rect.min.y + 12.0);
-            h.click_at(p);
-            let (sel, len) = all(&h);
-            assert_eq!(sel, Some((0, len)), "clicked, multiline {multiline}");
-            let mut h = field(&text, multiline);
-            h.step();
-            h.drag_hold(p, p);
-            h.release_at(p);
-            let (sel, len) = all(&h);
-            assert_eq!(sel, Some((0, len)), "held, multiline {multiline}");
-            // Moved on from the press, it's a drag that selects from where it was pressed
-            let mut h = field(&text, multiline);
-            h.step();
-            h.drag_hold(p, p + vec2(30.0, 0.0));
-            h.release_at(p + vec2(30.0, 0.0));
-            let (sel, len) = all(&h);
-            assert_ne!(sel, Some((0, len)), "dragged, multiline {multiline}");
+            let n = h.get(if multiline { role } else { Role::TextInput }, "Notes");
+            h.click_at(vec2(n.rect.min.x + 40.0, n.rect.min.y + 12.0));
+            let n = h.get(if multiline { role } else { Role::TextInput }, "Notes");
+            let (a, b) = n.text_selection.unwrap();
+            assert!(a == b && a < 20, "a long one, multiline {multiline}: {a}..{b}");
         }
+        let mut h = field("one two", false);
+        h.step();
+        let p = caret_point(&h, false, 0, 3);
+        h.click_at(p).type_text("!");
+        assert_eq!(h.state(), "one! two", "a one-line field");
     }
 
     #[test]
@@ -2523,7 +2512,7 @@ mod tests {
         // Pressed far into a long text and held: the drag would select from there once moved
         let down = crate::input::ButtonState { down: true, pressed: false, released: false };
         let pressed = crate::input::ButtonState { down: true, pressed: true, released: false };
-        for (key, want) in [(Key::C, "hi"), (Key::Backspace, ""), (Key::Delete, "")] {
+        for (key, want) in [(Key::C, "hi"), (Key::Backspace, "h"), (Key::Delete, "hi")] {
             let mut h = field("hello world, a long text", false);
             h.step();
             let n = h.get(Role::TextInput, "Notes");
@@ -2534,24 +2523,21 @@ mod tests {
             *h.state_mut() = String::from("hi");
             h.run(UiInput { pointer: Some(q), primary: down, modifiers: if key == Key::C { Modifiers::COMMAND } else { Modifiers::NONE }, events: vec![InputEvent::Key(key)], ..Default::default() });
             h.run(UiInput { pointer: Some(q), primary: crate::input::ButtonState { down: false, pressed: false, released: true }, ..Default::default() });
-            if key == Key::C {
-                assert_eq!(h.take_copied().as_deref(), Some(want), "everything of the new text was selected");
-                // and the pointer moving on didn't select from where it was pressed in the old
-                assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((0, 2)));
-            } else {
-                assert_eq!(h.state(), want, "{key:?}");
-            }
+            // (The caret went to the new text's end, and the pointer moving on selected nothing)
+            assert_eq!(h.state(), want, "{key:?}");
+            let end = want.len();
+            assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((end, end)), "{key:?}");
         }
     }
 
     #[test]
-    fn a_selection_key_with_the_focusing_press_held_ends_the_drag_even_changing_nothing() {
-        // Everything is selected by the press that focuses it; Ctrl+A selects it again
+    fn a_selection_key_with_the_focusing_press_held_ends_the_drag() {
+        // Ctrl+A with the press that focuses it still held
         let mut h = field("hello world", false);
         h.step();
         let p = caret_point(&h, false, 0, 3);
         h.drag_hold(p, p);
-        assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((0, 11)));
+        assert_eq!(h.get(Role::TextInput, "Notes").text_selection, Some((3, 3)));
         h.shortcut(Modifiers::COMMAND, Key::A);
         h.hover_at(p + vec2(20.0, 0.0));
         h.release_at(p + vec2(20.0, 0.0));
@@ -2571,8 +2557,11 @@ mod tests {
         // Held still in the text: nothing to do, no frame asked for
         h.drag_hold(inside, inside);
         assert!(!h.step().needs_repaint, "held still in the text");
-        // Held still past its left end (scrolled to the end, by the click that focused it): it
-        // scrolls back, a step each frame
+        h.release_at(inside);
+        h.press(Key::End);
+        h.steps(40);
+        h.drag_hold(inside, inside);
+        // Held still past its left end (scrolled to the end): it scrolls back, a step each frame
         h.hover_at(vec2(n.rect.min.x - 20.0, n.rect.center().y));
         assert!(h.step().needs_repaint, "held past the field");
         let before = h.get(Role::TextInput, "Notes").text_selection;
@@ -2696,7 +2685,7 @@ mod tests {
     }
 
     #[test]
-    fn a_focusing_press_moved_a_little_selects_everything_and_its_drag_selects_what_it_moves_over() {
+    fn a_focusing_press_moved_a_little_is_a_click_and_its_drag_selects_what_it_moves_over() {
         for (text, multiline) in [("word ".repeat(80), false), ("a few words that wrap in the field ".repeat(60), true)] {
             let role = if multiline { Role::MultilineTextInput } else { Role::TextInput };
             let start = |h: &mut crate::harness::Harness<'_, String>| {
@@ -2705,13 +2694,13 @@ mod tests {
                 vec2(n.rect.min.x + 40.0, n.rect.min.y + 12.0)
             };
             let sel = |h: &crate::harness::Harness<'_, String>| h.get(role, "Notes").text_selection.unwrap();
-            let len = text.len();
-            // Within the threshold: still the click that selects everything
+            // Within the threshold: still a click
             for d in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
                 let mut h = field(&text, multiline);
                 let p = start(&mut h);
                 h.drag_at(p, p + d, 2);
-                assert_eq!(sel(&h), (0, len), "moved {d:?}, multiline {multiline}");
+                let (a, b) = sel(&h);
+                assert!(a == b && a < 10, "moved {d:?}, multiline {multiline}: a caret where it was clicked, {a}..{b}");
             }
             // Past it, a drag over what was under the pointer when pressed, not on from where
             // the field scrolled to (down, in a field of one row, is to its end)
