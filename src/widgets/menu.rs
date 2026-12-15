@@ -223,6 +223,11 @@ fn rt(ctx: &mut Context) -> &mut Runtime {
     ctx.state::<Runtime>(RUNTIME)
 }
 
+/// Whether widget `id`'s own menu is open (its `button_menu` or `context_menu`).
+pub(crate) fn own_menu_open(ctx: &Context, id: Id) -> bool {
+    rt_ref(ctx).and_then(|rt| rt.open).is_some_and(|open| open == id.with("button_menu") || open == id.with("context_menu"))
+}
+
 /// At the end of a frame: the open menu closes when it wasn't drawn (the widget it's for is no
 /// longer drawn: it would otherwise pop up again where it was when that's drawn later). One
 /// opened this frame after its place was drawn (the menu bar's keys) is drawn next frame. It
@@ -463,6 +468,36 @@ impl Ui<'_> {
             }
         }
         if rt(self.ctx).open != Some(root_id) {
+            return None;
+        }
+        let at = root(self.ctx, root_id).at;
+        Some(self.menu_level(root_id, root_id, 0, at, None, "", None, f))
+    }
+
+    /// A menu under `response`'s widget (a button), opened by a click on it, or Enter or Space while
+    /// it has focus (its first item then highlighted), and closed by another: `f` places its items,
+    /// as for `context_menu`. It closes when an item is chosen, on Escape, or on a press outside
+    /// it. Returns what `f` returned, while open.
+    pub fn button_menu<R>(&mut self, response: &Response, f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+        let root_id = response.id.with("button_menu");
+        // (A press on the button itself is its click's to close it: closed by the press, the click
+        // would open it again)
+        self.ctx.close_menu_on_press_outside(root_id, response.rect);
+        if response.enabled && response.clicked() {
+            if rt(self.ctx).open == Some(root_id) {
+                self.ctx.close_menu(root_id, false);
+            } else {
+                let keyed = !self.ctx.input.primary.released;
+                let back = Some(response.id);
+                self.ctx.open_menu(root_id, vec2(response.rect.min.x, response.rect.max.y), keyed, back, back);
+            }
+        }
+        let open = rt(self.ctx).open == Some(root_id);
+        // (A screen reader is told it opens a menu, and whether it's open)
+        if let Some(n) = self.ctx.access.get_mut(response.id) {
+            n.expanded = Some(open);
+        }
+        if !open {
             return None;
         }
         let at = root(self.ctx, root_id).at;
@@ -1340,6 +1375,39 @@ mod tests {
         assert!(h.state().wrap);
         h.right_click(Role::Button, "Document");
         assert_eq!(h.get(Role::MenuItemCheckBox, "Word wrap").toggled, Some(true.into()));
+    }
+
+    /// A button's menu opens under it on a click, closes on another, gives the app the item
+    /// chosen, and opens from the keyboard with its first item highlighted.
+    #[test]
+    fn a_buttons_menu_opens_under_it_and_a_second_click_closes_it() {
+        let mut h = Harness::new_state(|ui: &mut Ui, chosen: &mut Vec<&str>| {
+            let r = ui.button("Logins");
+            ui.button_menu(&r, |ui| {
+                for item in ["First", "Second"] {
+                    if ui.menu_item(item).clicked() {
+                        chosen.push(item);
+                    }
+                }
+            });
+        }, Vec::new());
+        assert!(h.query(Role::MenuItem, "First").is_none());
+        h.click(Role::Button, "Logins").step();
+        let (button, item) = (h.get(Role::Button, "Logins"), h.get(Role::MenuItem, "First"));
+        assert!(item.rect.min.y >= button.rect.max.y, "under it");
+        assert_eq!(button.expanded, Some(true));
+        h.click(Role::Button, "Logins").step();
+        assert!(h.query(Role::MenuItem, "First").is_none(), "closed by a second click");
+        assert_eq!(h.get(Role::Button, "Logins").expanded, Some(false));
+        h.click(Role::Button, "Logins").step();
+        h.click(Role::MenuItem, "Second").step();
+        assert_eq!(*h.state(), ["Second"]);
+        assert!(h.query(Role::MenuItem, "Second").is_none(), "closed by the choice");
+        h.focus(Role::Button, "Logins").press(Key::Enter);
+        h.steps(2);
+        h.press(Key::Enter);
+        h.steps(2);
+        assert_eq!(*h.state(), ["Second", "First"]);
     }
 
     #[test]

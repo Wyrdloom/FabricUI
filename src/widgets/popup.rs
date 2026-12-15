@@ -549,7 +549,8 @@ impl Ui<'_> {
         if let Some(n) = self.ctx.access.get_mut(response.id) {
             n.description = Some(text.to_string());
         }
-        if !response.hovered || !rested {
+        // (Nor over the widget's own open menu, whose first items it would cover)
+        if !response.hovered || !rested || super::menu::own_menu_open(self.ctx, response.id) {
             return;
         }
         let theme = self.theme().clone();
@@ -1069,6 +1070,32 @@ mod tests {
         let (_, rested) = d.frame(Default::default(), draw);
         assert!(rested.quads.len() > early.quads.len(), "the tooltip is drawn");
         assert!(rested.needs_repaint);
+    }
+
+    /// A button's tooltip, shown as the pointer rests on it, goes while its menu is open: it was drawn over the
+    /// menu's first items.
+    #[test]
+    fn a_buttons_tooltip_goes_while_its_menu_is_open() {
+        // What's drawn with the pointer resting on it, its menu closed then open, with a tooltip and without
+        let drawn = |tip: bool| {
+            let mut h = Harness::new(move |ui| {
+                let r = ui.button("Logins");
+                if tip {
+                    ui.tooltip(&r, "Fill one in");
+                }
+                ui.button_menu(&r, |ui| ui.menu_item("First"));
+            });
+            h.hover(Role::Button, "Logins").step();
+            h.pass_time(5.0).step();
+            let closed = h.output().quads.len();
+            h.click(Role::Button, "Logins").step();
+            h.pass_time(5.0).steps(2);
+            h.get(Role::MenuItem, "First");
+            (closed, h.output().quads.len())
+        };
+        let (with, without) = (drawn(true), drawn(false));
+        assert!(with.0 > without.0, "shown once rested");
+        assert_eq!(with.1, without.1, "not over the menu");
     }
 
     /// A clock gone back (a host's clock reset) neither hides a tooltip shown nor holds it

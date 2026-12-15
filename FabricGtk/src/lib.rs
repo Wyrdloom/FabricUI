@@ -29,7 +29,9 @@
 //!
 //! An area that is one part of a window (a nav beside a page, each an area) shows its popups
 //! over the rest of the window with `FabricArea::show_popups_over`, each in a widget of its own
-//! in a layer of a window-wide `gtk::Overlay`, rather than cut off at its own edges.
+//! in a layer of a window-wide `gtk::Overlay`, rather than cut off at its own edges. Widgets of an
+//! app's own placed over an area (web views in a page) go in a layer from `layer_over`, which gives
+//! them the pointer where they show and lets it through everywhere else.
 //!
 //! GTK is only on Linux, so on other systems the crate has only [`convert`] and [`GtkInput`]
 //! (plain functions over GDK's numbers). Apps add it as a Linux dependency of their own. The
@@ -49,6 +51,8 @@ mod area;
 #[cfg(all(target_os = "linux", feature = "gtk"))]
 mod gpu;
 #[cfg(all(target_os = "linux", feature = "gtk"))]
+mod layer;
+#[cfg(all(target_os = "linux", feature = "gtk"))]
 mod present;
 #[cfg(all(target_os = "linux", feature = "gtk"))]
 mod wayland;
@@ -57,6 +61,8 @@ mod wayland;
 pub use area::{FabricArea, WeakFabricArea};
 #[cfg(all(target_os = "linux", feature = "gtk"))]
 pub use gpu::Gpu;
+#[cfg(all(target_os = "linux", feature = "gtk"))]
+pub use layer::layer_over;
 pub use input::{GtkInput, KeyMark};
 #[cfg(all(target_os = "linux", feature = "gtk"))]
 pub use gtk;

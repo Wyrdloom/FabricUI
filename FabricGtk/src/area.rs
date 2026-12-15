@@ -250,6 +250,9 @@ struct Shared {
     /// Its clear colour is see-through (`FabricArea::set_clear_color`): GTK leaves clear only
     /// where its frames draw, so what GTK draws under the rest (a web view) still shows.
     see_through: Cell<bool>,
+    /// Frames are painted into the window by GTK's draw, never on a surface under it
+    /// (`FabricArea::paint_in_window`).
+    in_window: Cell<bool>,
     /// Where the last frame drew, in the area's points (None: nothing).
     drawn: Cell<Option<Rect>>,
     /// Where GTK last left the window clear for the area, when see-through.
@@ -423,6 +426,7 @@ impl FabricArea {
             desync_after_paint: Cell::new(false),
             teardown_after: Cell::new(None),
             see_through: Cell::new(false),
+            in_window: Cell::new(false),
             drawn: Cell::new(None),
             cleared: Cell::new(None),
             resize_waiting: Cell::new(false),
@@ -460,6 +464,26 @@ impl FabricArea {
             shared.state.borrow_mut().clear = clear;
             shared.see_through.set(clear.is_some_and(|c| c.0[3] < 1.0));
             // (What GTK leaves clear for it changes: drawn again, as GTK draws it)
+            area.queue_draw();
+        });
+    }
+
+    /// Paints the UI into the window itself (`true`), as GTK paints its own widgets, rather than on
+    /// a surface under the window where the area is left clear: for an area shown over a widget
+    /// that GTK paints with OpenGL, such as a web view. GTK keeps what it drew with OpenGL under
+    /// whatever is left clear over it, so an area presenting under the window was hidden behind
+    /// the web view it was over, and still took the pointer there (2026-12-15). Each frame is read
+    /// back from the GPU, so use it only while the area may be over such a widget. `false` (the
+    /// start) presents on a surface again, where there's one to present on.
+    pub fn paint_in_window(&self, on: bool) {
+        when_free(&self.area, &self.shared, move |area, shared| {
+            if shared.in_window.replace(on) == on {
+                return;
+            }
+            if on {
+                teardown(shared);
+            }
+            shared.wanted.set(true);
             area.queue_draw();
         });
     }
@@ -1174,7 +1198,7 @@ thread_local! {
 /// Makes the area's surface when it can present on one and hasn't (or its window's surface is a
 /// new one), and says whether it presents on one.
 fn ensure_presenter(area: &gtk::DrawingArea, shared: &Rc<Shared>) -> bool {
-    if shared.mode.get() == Mode::Cairo {
+    if shared.mode.get() == Mode::Cairo || shared.in_window.get() {
         return false;
     }
     let Some(gpu) = shared.gpu.as_ref() else {
@@ -2339,6 +2363,58 @@ pub mod e2e {
     /// The area's surface and the window surface it's under.
     fn surfaces(area: &FabricArea) -> Option<(usize, usize)> {
         area.shared.presenter.borrow().as_ref().map(|p| (p.surface() as usize, p.parent() as usize))
+    }
+
+    /// An area told to paint in its window (`FabricArea::paint_in_window`) has its frame in what
+    /// GTK paints, over the widget under it, and no surface under the window; told not to, it
+    /// presents on one again, its place in the window left clear. (2026-12-15: a drawer floated
+    /// over a web view was hidden behind it, and still took the pointer.)
+    pub fn an_area_painting_in_its_window_is_over_the_widget_under_it() {
+        let gpu = Gpu::shared().expect("a GPU");
+        // Red under it, as GTK paints it, and the drawer all blue
+        let under = gtk::DrawingArea::new();
+        under.connect_draw(|_, cr| {
+            cr.set_source_rgb(1.0, 0.0, 0.0);
+            let _ = cr.paint();
+            glib::Propagation::Stop
+        });
+        let drawer = FabricArea::with_gpu(&gpu, |ui| {
+            let r = ui.max_rect();
+            ui.paint_rect(r, Color::rgb(0.0, 0.0, 1.0), 0.0);
+        });
+        drawer.set_clear_color(Some(Color::TRANSPARENT));
+        drawer.widget().set_size_request(60, -1);
+        drawer.widget().set_halign(gtk::Align::Start);
+        let overlay = gtk::Overlay::new();
+        overlay.add(&under);
+        overlay.add_overlay(drawer.widget());
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_default_size(200, 100);
+        window.add(&overlay);
+        window.show_all();
+        // What GTK paints in the window, at the drawer and beside it: blue, green, red, alpha
+        let painted = |x: usize| -> [u8; 4] {
+            let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).expect("an image");
+            overlay.draw(&cairo::Context::new(&image).expect("a context"));
+            image.flush();
+            let stride = image.stride() as usize;
+            let data = image.data().expect("its pixels");
+            let at = 50 * stride + x * 4;
+            [data[at], data[at + 1], data[at + 2], data[at + 3]]
+        };
+        let red = [0, 0, 255, 255];
+        pump_until("presented on a surface", || drawer.presents_with_gpu() && drawer.shared.drawn.get().is_some() && !drawer.shared.wanted.get());
+        assert_eq!((painted(30), painted(120)), ([0; 4], red), "its place left clear");
+
+        drawer.paint_in_window(true);
+        pump_until("painted in the window", || !drawer.presents_with_gpu() && !drawer.shared.wanted.get());
+        assert!(surfaces(&drawer).is_none(), "no surface under the window");
+        assert_eq!((painted(30), painted(120)), ([255, 0, 0, 255], red), "over what's under it");
+
+        drawer.paint_in_window(false);
+        pump_until("presented on a surface again", || drawer.presents_with_gpu() && !drawer.shared.wanted.get());
+        assert_eq!(painted(30), [0; 4], "its place left clear again");
+        window.close();
     }
 
     /// On Wayland, frames are presented on the area's own surface: one each time the compositor

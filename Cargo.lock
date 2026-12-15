@@ -789,7 +789,7 @@ version = "0.1.56"
 
 [[package]]
 name = "fabric_gtk"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.100"
+version = "0.1.101"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -854,6 +854,8 @@ dependencies = [
  "fabric_ui",
  "pollster",
  "serde",
+ "wayland-client",
+ "wayland-protocols-plasma",
  "wgpu",
  "winit",
  "zbus",

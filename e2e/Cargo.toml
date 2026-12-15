@@ -29,6 +29,9 @@ winit = "0.30"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fabric_gtk = { path = "../FabricGtk", features = ["accesskit"] }
+# The checks' own pointer (`fabric_ui_e2e::Pointer`), over KWin's fake input protocol: the crates winit uses, so they add none
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 [dev-dependencies]
 fabric_text = { workspace = true, features = ["system-fonts"] }
