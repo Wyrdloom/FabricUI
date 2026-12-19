@@ -308,17 +308,50 @@ impl<'a, S> Harness<'a, S> {
     /// A click on the widget with `role` and `label`.
     #[track_caller]
     pub fn click(&mut self, role: Role, label: &str) -> &mut Self {
-        let p = self.aim(|h| h.get(role, label));
-        self.press_frames(p, false);
+        self.press_on(|h| h.get(role, label), |h| h.query(role, label), false);
         self
     }
 
     /// A click on the widget labelled `label`, whatever its role.
     #[track_caller]
     pub fn click_label(&mut self, label: &str) -> &mut Self {
-        let p = self.aim(|h| h.get_label(label));
-        self.press_frames(p, false);
+        self.press_on(|h| h.get_label(label), |h| h.last.access.find_label(label).cloned(), false);
         self
+    }
+
+    /// The button pressed on the widget `find` gives and released there, a frame each, and a frame after. A press
+    /// whose own frame drew the widget elsewhere (something arriving above it just then) is let go away from
+    /// everything, so nothing is clicked, and the widget aimed at again, as a person clicks again; so is one let go
+    /// with the widget moved from under it and nothing clicked (2026-12-19: an answer landing in the press's or the
+    /// release's frame moved a button from under it, and the click was lost now and then).
+    /// `found` is `find` without the panic: a widget gone once pressed (a press acted on at once) took the press.
+    #[track_caller]
+    fn press_on(&mut self, find: impl Fn(&Self) -> AccessNode, found: impl Fn(&Self) -> Option<AccessNode>, secondary: bool) {
+        let (down, up) = (ButtonState { down: true, pressed: true, released: false }, ButtonState { down: false, pressed: false, released: true });
+        let input = |h: &Self, b: ButtonState, p: Vec2| {
+            let base = UiInput { pointer: Some(p), ..h.held() };
+            if secondary { UiInput { secondary: b, ..base } } else { UiInput { primary: b, ..base } }
+        };
+        for _ in 0..crate::widgets::SETTLE {
+            let p = self.aim(&find);
+            self.run(input(self, down, p));
+            let under = |h: &Self| found(h).is_none_or(|n| h.ctx.memory.hit_rects.get(&n.id).copied().unwrap_or(n.rect).contains(p));
+            if under(self) {
+                let press = self.ctx.memory.presses;
+                self.run(input(self, up, p));
+                // (Moved from under the pointer as it was let go, and so nothing clicked: clicked again)
+                let clicked = secondary || self.ctx.memory.last_click.is_some_and(|c| c.4 == press);
+                if clicked || under(self) {
+                    self.step();
+                    return;
+                }
+                continue;
+            }
+            // (Let go outside the window: on nothing)
+            self.run(input(self, up, crate::vec2(-1.0, -1.0)));
+        }
+        let p = self.aim(&find);
+        self.press_frames(p, secondary);
     }
 
     /// Two clicks on the widget in quick succession.
@@ -333,8 +366,7 @@ impl<'a, S> Harness<'a, S> {
     /// A click with the secondary (right) button on the widget: its context menu.
     #[track_caller]
     pub fn right_click(&mut self, role: Role, label: &str) -> &mut Self {
-        let p = self.aim(|h| h.get(role, label));
-        self.press_frames(p, true);
+        self.press_on(|h| h.get(role, label), |h| h.query(role, label), true);
         self
     }
 
@@ -541,6 +573,63 @@ mod tests {
         h.click(Role::Button, "Save");
         assert!(h.query(Role::Label, "Arrived 0").is_some(), "the rows arrived");
         assert_eq!(h.state().2, 1);
+    }
+
+    /// A widget moved by what arrives above it in the very frame it's pressed is clicked again where it is, and
+    /// nothing drawn where it was is clicked (2026-12-19: an answer landing in the press's frame lost the click).
+    #[test]
+    fn a_widget_moved_in_the_frame_its_pressed_is_clicked_where_it_went() {
+        // (rows arrived, Save's clicks, what took the press where Save was)
+        let mut h = Harness::new_state(
+            |ui, s: &mut (bool, u32, u32)| {
+                // (They arrive in the first frame the button is held)
+                s.0 |= ui.primary_down();
+                if s.0 {
+                    if ui.button("Arrived").clicked() {
+                        s.2 += 1;
+                    }
+                    ui.label("Arrived too");
+                }
+                if ui.button("Save").clicked() {
+                    s.1 += 1;
+                }
+            },
+            (false, 0, 0),
+        );
+        h.step();
+        h.click(Role::Button, "Save");
+        assert!(h.state().0, "the rows arrived as it was pressed");
+        assert_eq!((h.state().1, h.state().2), (1, 0), "Save clicked once, and nothing in its place");
+    }
+
+    /// A widget moved by what arrives above it in the frame it's let go is clicked again where it went.
+    #[test]
+    fn a_widget_moved_in_the_frame_its_let_go_is_clicked_where_it_went() {
+        // (frames the button was held, rows arrived, Save's clicks)
+        let mut h = Harness::new_state(
+            |ui, s: &mut (u32, bool, u32)| {
+                // (They arrive in the first frame after one with the button held)
+                if s.0 > 0 {
+                    s.1 = true;
+                }
+                if ui.primary_down() {
+                    s.0 += 1;
+                }
+                if s.1 {
+                    ui.label("Arrived");
+                    ui.label("Arrived too");
+                }
+                // (Its id its own, as an app's row of buttons has, so only its place changes)
+                if ui.push_id("save", |ui| ui.button("Save")).clicked() {
+                    s.2 += 1;
+                }
+            },
+            (0, false, 0),
+        );
+        h.step();
+        h.click(Role::Button, "Save");
+        assert!(h.state().1, "the rows arrived as it was let go");
+        assert_eq!(h.state().2, 1, "Save clicked once");
     }
 
     #[test]
