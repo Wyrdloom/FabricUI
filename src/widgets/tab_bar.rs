@@ -18,6 +18,9 @@ pub struct TabBarOptions {
     /// A toggle at the row's end switches the tabs between their names and icons (two letters of each name, the name
     /// its tooltip), as Web UI's tabs have ("Show tabs as icons" / "Show tab names").
     pub views: bool,
+    /// The first this many tabs stay: none has a close button, and none moves or has another moved before it (a
+    /// fixed first tab, such as a Guide beside the chats).
+    pub pinned: usize,
 }
 
 thread_local! {
@@ -200,7 +203,9 @@ impl Ui<'_> {
         let start = self.cursor();
         let w = self.available_width().max(1.0);
         let (pad, h, gap) = (theme.button_padding, theme.row_height, 2.0);
-        let close_w = if options.closable { h * 0.7 } else { 0.0 };
+        let close_w_any = if options.closable { h * 0.7 } else { 0.0 };
+        let pinned = options.pinned.min(n);
+        let close_of = |i: usize| if i < pinned { 0.0 } else { close_w_any };
         let is_marked = |i: usize| marked.get(i).copied().unwrap_or(false);
         // (A marked tab's dot, between its name and its close button)
         let dot_w = (h * 0.4).round();
@@ -218,7 +223,7 @@ impl Ui<'_> {
         let (mut x, mut y) = (start.x, start.y);
         for (i, g) in galleys.iter().enumerate() {
             let mark_w = if is_marked(i) { dot_w } else { 0.0 };
-            let tw = (g.size.x + pad.x * 2.0 + close_w + mark_w).min(w);
+            let tw = (g.size.x + pad.x * 2.0 + close_of(i) + mark_w).min(w);
             if x > start.x && x + tw > start.x + w {
                 x = start.x;
                 y += h + gap;
@@ -279,8 +284,8 @@ impl Ui<'_> {
                     continue;
                 }
                 if key == Key::Delete {
-                    // (The tab moved, if it was: counted in the order after the move, below)
-                    out.closed = Some(k);
+                    // (The tab moved, if it was: counted in the order after the move, below; a pinned one stays)
+                    out.closed = (k >= pinned).then_some(k);
                     continue;
                 }
                 if out.moved.is_some() {
@@ -289,6 +294,7 @@ impl Ui<'_> {
                 if moving && matches!(key, Key::Left | Key::Right) {
                     // (Focus moves with the tab next frame, once the app has moved it)
                     let to = if key == Key::Right { (k + 1 < n).then_some(k + 1) } else { k.checked_sub(1) };
+                    let to = to.filter(|t| k >= pinned && *t >= pinned);
                     out.moved = to.map(|t| (k, t));
                     continue;
                 }
@@ -315,13 +321,14 @@ impl Ui<'_> {
         for (i, name) in names.iter().enumerate() {
             let rect = rects[i];
             let tid = tab_id(i);
+            let close_w = close_of(i);
             self.with_access_parent(list, |ui| {
                 ui.access_node(tid, rect, Role::Tab, name);
             });
 
             // Its close button first, so it wins the pointer over the tab (drawn over the tab's
             // background below)
-            let close = options.closable.then(|| {
+            let close = (options.closable && i >= pinned).then(|| {
                 let c = Rect::from_min_size(vec2(rect.max.x - close_w, rect.min.y), vec2(close_w, h));
                 let cr = self.interact(c.expand(-3.0), tid.with("close"), Sense::CLICK_NO_TAB);
                 if cr.clicked {
@@ -337,7 +344,8 @@ impl Ui<'_> {
                 (c, cr)
             });
 
-            let sense = Sense { click: true, drag: options.reorderable, focusable: false, tab: i == tab_stop };
+            let movable = options.reorderable && i >= pinned;
+            let sense = Sense { click: true, drag: movable, focusable: false, tab: i == tab_stop };
             let mut r = self.interact(rect, tid, sense);
 
             if r.pressed {
@@ -346,7 +354,7 @@ impl Ui<'_> {
             }
             // Dragged: held, then moved far enough (in the frame it's let go too, which then
             // isn't a click that chooses it: `press_dragged`)
-            if options.reorderable && r.pressed {
+            if movable && r.pressed {
                 drag = TabDrag { held: Some(i), name: name.to_string(), dragging: false };
             }
             if drag.held == Some(i) && self.press_dragged(&mut r) {
@@ -435,7 +443,7 @@ impl Ui<'_> {
             if off && released {
                 out.dropped = Some((from, p));
             }
-            let slot = drop_slot(&rects, p);
+            let slot = drop_slot(&rects, p).max(pinned);
             if held_down && !off {
                 self.set_cursor_icon(CursorIcon::Grabbing);
                 let r = if slot < n { rects[slot] } else { rects[n - 1] };
@@ -619,6 +627,25 @@ mod tests {
         assert_eq!(h.get(Role::Tab, "file0.rs").description, None);
         assert_eq!(h.get(Role::Tab, "file1.rs").description.as_deref(), Some("Unsaved changes"));
         assert_eq!(h.get(Role::Tab, long).description, Some(format!("{long} (unsaved changes)")));
+    }
+
+    #[test]
+    fn a_pinned_tab_has_no_close_and_stays_first() {
+        let mut h = tabs(3, TabBarOptions { reorderable: true, closable: true, pinned: 1, ..Default::default() });
+        assert!(h.query(Role::Button, "Close file0.rs").is_none());
+        h.get(Role::Button, "Close file1.rs");
+        h.focus(Role::Tab, "file0.rs");
+        h.press(Key::Delete);
+        h.shortcut(Modifiers::COMMAND_SHIFT, Key::Right);
+        assert_eq!(order(&h), ["file0.rs", "file1.rs", "file2.rs"], "neither closed nor moved");
+        // Another isn't moved before it, by the keys or a drag
+        h.focus(Role::Tab, "file1.rs");
+        h.shortcut(Modifiers::COMMAND_SHIFT, Key::Left);
+        assert_eq!(order(&h), ["file0.rs", "file1.rs", "file2.rs"]);
+        let from = h.get(Role::Tab, "file2.rs").rect.center();
+        let first = h.get(Role::Tab, "file0.rs").rect;
+        h.drag_at(from, vec2(first.min.x + 2.0, first.center().y), 6);
+        assert_eq!(order(&h), ["file0.rs", "file2.rs", "file1.rs"], "it lands after the pinned tab");
     }
 
     #[test]
