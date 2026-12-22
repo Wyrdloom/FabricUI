@@ -207,6 +207,8 @@ pub(crate) struct Memory {
     pub hovered: Option<Id>,
     pub hovered_since: f64,
     pub hovered_this_frame: Option<Id>,
+    /// The widget a press where the pointer is goes to, this frame (`Context::pointer_target`).
+    pub pointer_target: Option<Id>,
     /// Last click: widget, time, where it was pressed, how many in a row it made (for double
     /// and triple clicks), and its press's number (`presses`).
     pub last_click: Option<(Id, f64, Vec2, u8, u64)>,
@@ -692,6 +694,7 @@ impl Context {
         self.output = FrameOutput::default();
         self.memory.focus_claimed = false;
         self.memory.hovered_this_frame = None;
+        self.memory.pointer_target = None;
         self.memory.active_seen = false;
         self.memory.popup_rects_prev = std::mem::take(&mut self.memory.popup_rects);
         self.memory.popup_hits_prev = std::mem::take(&mut self.memory.popup_hits);
@@ -1107,6 +1110,13 @@ impl Context {
         self.memory.focus
     }
 
+    /// The widget a press where the pointer was in the last frame goes to: the first enabled one drawn there that takes
+    /// presses (a button before the row it's in), not under a popup or behind a modal dialog. None over nothing that does. For what drives a UI by its
+    /// pointer (a recording, a test) to know it's on the widget it means and not one drawn over it.
+    pub fn pointer_target(&self) -> Option<Id> {
+        self.memory.pointer_target
+    }
+
     /// Runs one frame with a single UI filling `rect`.
     pub fn run(&mut self, input: UiInput, rect: Rect, f: impl FnOnce(&mut Ui)) -> FrameOutput {
         self.begin_frame(input);
@@ -1196,6 +1206,53 @@ mod tests {
     use crate::access::Role;
     use crate::testing::Driver;
     use crate::input::ButtonState;
+
+    /// The widget a press goes to is the one drawn over the rest where the pointer is, and none that's disabled; in a
+    /// list, a row's button before the row, and the row before the list. A click there presses that one.
+    #[test]
+    fn the_pointers_target_is_the_widget_a_press_there_reaches() {
+        let mut h = crate::Harness::new_state(|ui, floating: &mut bool| {
+            ui.button("Save");
+            ui.add_enabled(false, |ui| ui.button("Off"));
+            if *floating {
+                ui.floating_area("help", Rect::from_min_size(vec2(0.0, 0.0), vec2(200.0, 60.0)), |ui| ui.button("Help on top"));
+            }
+        }, false);
+        h.step();
+        let (save, off) = (h.get(Role::Button, "Save"), h.get(Role::Button, "Off"));
+        h.hover_at(save.rect.center());
+        assert_eq!(h.ctx().pointer_target(), Some(save.id));
+        h.hover_at(off.rect.center());
+        assert_eq!(h.ctx().pointer_target(), None, "disabled");
+        h.hover_at(vec2(700.0, 500.0));
+        assert_eq!(h.ctx().pointer_target(), None, "over nothing");
+        *h.state_mut() = true;
+        h.steps(2);
+        h.hover_at(save.rect.center());
+        let help = h.get(Role::Button, "Help on top").id;
+        assert_eq!(h.ctx().pointer_target(), Some(help), "covered");
+
+        let mut h = crate::Harness::new_state(|ui, (selection, opened): &mut (crate::widgets::Selection, bool)| {
+            ui.virtual_list("files", crate::widgets::ListOptions::new("Files", 3).height(120.0), selection, |ui, row| {
+                let i = row.index;
+                ui.horizontal(|ui| {
+                    ui.label(&format!("File {i}"));
+                    *opened |= ui.button(&format!("Open {i}")).clicked();
+                });
+            });
+        }, (crate::widgets::Selection::new(), false));
+        h.step();
+        let (button, row) = (h.get(Role::Button, "Open 1"), h.all(Role::ListBoxOption)[1].clone());
+        h.hover_at(button.rect.center());
+        assert_eq!(h.ctx().pointer_target(), Some(button.id), "a row's button");
+        h.click_at(button.rect.center());
+        assert!(h.state().1 && !h.state().0.is_selected(1), "the button is what's pressed");
+        let at = vec2(row.rect.max.x - 30.0, row.rect.center().y);
+        h.hover_at(at);
+        assert_eq!(h.ctx().pointer_target(), Some(row.id), "a row");
+        h.click_at(at);
+        assert!(h.state().0.is_selected(1), "the row is what's pressed");
+    }
 
     /// A screen reader's click is drawn again for: what it chose shows the frame after (a tree's row), and no other
     /// input follows it to draw that frame (2026-12-10: the row stayed unchosen to the screen reader).

@@ -202,6 +202,9 @@ struct FlowMemory {
     heights: Vec<f32>,
 }
 
+/// The least width left in a wrapping row that something filling the row is put in, rather than on the next row.
+const LEAST_FILL: f32 = 100.0;
+
 impl<'a> Ui<'a> {
     pub(crate) fn root(ctx: &'a mut Context, rect: Rect, id: Id) -> Ui<'a> {
         let rect = sane_rect(rect, Vec2::ZERO);
@@ -279,13 +282,17 @@ impl<'a> Ui<'a> {
     // --- Layout ---------------------------------------------------------------------
 
     /// Reserves `size` at the cursor and moves past it. A width of `f32::INFINITY` takes the
-    /// rest of the row.
+    /// rest of the row, or in a row that wraps, the next one when too little is left to use.
     pub fn allocate(&mut self, size: Vec2) -> Rect {
         let spacing = self.ctx.theme.item_spacing;
         // (A size that isn't a number, or is infinite other than the rest of the row, is none)
         let size = vec2(if size.x == f32::INFINITY { size.x } else { finite_or(size.x, 0.0) }, finite_or(size.y, 0.0));
         let l = &mut self.layout;
-        let w = if size.x.is_infinite() { (l.max_rect.max.x - l.cursor.x).max(0.0) } else { size.x };
+        let left = (l.max_rect.max.x - l.cursor.x).max(0.0);
+        // (What fills the row, as a text field does, goes onto the next one in a row that wraps when too little is left
+        // to use: a second field after one that filled the row had no width at all, 2026-12-22)
+        let next_row = matches!(l.dir, Direction::Horizontal { wrap: true }) && l.cursor.x > l.max_rect.min.x && left < LEAST_FILL.min(l.max_rect.width());
+        let w = if size.x.is_infinite() { if next_row { l.max_rect.width().max(0.0) } else { left } } else { size.x };
         let rect = match l.dir {
             Direction::Vertical => {
                 let r = Rect::from_min_size(vec2(l.cursor.x, l.cursor.y), vec2(w, size.y));
@@ -596,6 +603,10 @@ impl<'a> Ui<'a> {
             return r;
         }
         self.ctx.memory.focus_targets.insert(id);
+        // (The first drawn there takes a press: a button before the row it's in, a row before its list)
+        if r.hovered && self.ctx.memory.pointer_target.is_none() {
+            self.ctx.memory.pointer_target = Some(id);
+        }
         if sense.click {
             self.ctx.memory.clickable_now.insert(id);
         }
@@ -1278,6 +1289,32 @@ impl<'a> Ui<'a> {
 mod tests {
     use super::*;
     use crate::input::{ButtonState, UiInput};
+
+    /// Two text fields in a row that wraps are each wide enough to use, the second on a row of its own; in a row that
+    /// doesn't wrap, and beside something short, a field takes the rest of the row.
+    #[test]
+    fn a_field_after_one_that_filled_a_wrapping_row_goes_on_the_next() {
+        use crate::access::Role;
+        let mut h = crate::Harness::new_state(|ui, texts: &mut [String; 3]| {
+            let [first, second, third] = texts;
+            ui.horizontal_wrapped(|ui| {
+                ui.text_edit(first, "Suite");
+                ui.text_edit(second, "Filter");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Name");
+                ui.text_edit(third, "Beside");
+            });
+        }, Default::default());
+        h.set_size(vec2(400.0, 300.0)).step();
+        let rect = |label: &str| h.get(Role::TextInput, label).rect;
+        let (first, second, beside) = (rect("Suite"), rect("Filter"), rect("Beside"));
+        assert!(second.width() == first.width() && second.min.y >= first.max.y, "{first:?} {second:?}");
+        let name = h.get(Role::Label, "Name").rect;
+        assert!(beside.min.x > name.max.x && beside.min.y < name.max.y && beside.width() > 200.0, "{name:?} {beside:?}");
+        h.click(Role::TextInput, "Filter").type_text("checkout");
+        assert_eq!(h.state()[1], "checkout");
+    }
 
     #[test]
     fn tab_into_a_scroll_area_past_a_dialogs_window_keeps_focus_in_the_window() {
