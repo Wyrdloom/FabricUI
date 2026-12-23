@@ -163,7 +163,7 @@ pub use split::{CollapsingSplitResponse, SplitDirection, SplitOptions, SplitPane
 pub use tab_bar::{TabBarOptions, TabBarResponse};
 pub use table::{Column, RowDetail, TableCell, TableResponse, TableSort};
 pub use tree::TreeResponse;
-pub use markdown::{AlertKind, ColumnAlign, LineBreaks, ListItem, MarkdownBlock, MarkdownLinks, MarkdownOptions, fence_info, markdown, markdown_blocks, markdown_with, markdown_with_options};
+pub use markdown::{AlertKind, ColumnAlign, LineBreaks, ListItem, MarkdownBlock, MarkdownLinks, MarkdownOptions, fence_info, markdown, markdown_blocks, markdown_with, markdown_with_options, task_states, toggle_task, toggle_task_read};
 pub use markdown_view::{MarkdownHooks, MarkdownResponse, MarkdownStyle};
 pub use found::Found;
 pub use rich_text::{RichResponse, RichSpan, RichText};

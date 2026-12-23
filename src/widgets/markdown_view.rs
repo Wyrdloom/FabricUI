@@ -17,7 +17,7 @@ use super::rich_text::{RichResponse, RichText};
 use crate::access::Role;
 use crate::context::Id;
 use crate::geom::{Color, Rect, vec2};
-use crate::ui::{Direction, Ui};
+use crate::ui::{Direction, Sense, Ui};
 
 /// How markdown is drawn: sizes are in ems of the theme's text size.
 #[derive(Clone, Debug)]
@@ -60,6 +60,10 @@ pub struct MarkdownStyle {
     /// are the hook's to mark). The blocks holding it are drawn when out of sight too, so where
     /// the first is drawn is known (`MarkdownResponse::found`).
     pub found: Option<Found>,
+    /// Tasks' boxes can be clicked, or pressed with Space or Enter (`MarkdownResponse::toggled`
+    /// says which, and `toggle_task` writes it into the markdown). Without it they only show
+    /// whether each is done.
+    pub clickable_tasks: bool,
 }
 
 impl Default for MarkdownStyle {
@@ -83,6 +87,7 @@ impl Default for MarkdownStyle {
             front_matter: true,
             selectable: false,
             found: None,
+            clickable_tasks: false,
         }
     }
 }
@@ -283,6 +288,10 @@ pub struct MarkdownResponse {
     pub found: Option<Rect>,
     /// How many places it was marked in, in the blocks drawn.
     pub found_count: usize,
+    /// The task whose box was clicked (`MarkdownStyle::clickable_tasks`): its place among the
+    /// document's tasks, from 0, as `task_states` lists them and `toggle_task` takes it. It's
+    /// drawn as the blocks have it: the app changes the markdown.
+    pub toggled: Option<usize>,
 }
 
 impl Ui<'_> {
@@ -297,10 +306,11 @@ impl Ui<'_> {
     /// Draws markdown as `markdown_view` does, saying what it did: the link clicked, and where
     /// what `style.found` marks was drawn.
     pub fn markdown_view_response(&mut self, blocks: &[MarkdownBlock], style: &MarkdownStyle, hooks: &mut dyn MarkdownHooks) -> MarkdownResponse {
-        let mut draw = Draw { style, hooks, clicked: None, lists: 0, quoted: false, code_id: 0, found: None, found_count: 0 };
+        let mut draw = Draw { style, hooks, clicked: None, lists: 0, quoted: false, code_id: 0, found: None, found_count: 0, tasks: 0, toggled: None };
         let id = self.next_id();
-        draw.top(self, id, blocks);
-        MarkdownResponse { clicked: draw.clicked, found: draw.found, found_count: draw.found_count }
+        // (Ids of its own: another document drawn beside it in the same place has other ones)
+        self.push_id(id, |ui| draw.top(ui, id, blocks));
+        MarkdownResponse { clicked: draw.clicked, found: draw.found, found_count: draw.found_count, toggled: draw.toggled }
     }
 
     /// Puts `text` on the clipboard, as copying selected text does (`FrameOutput::copied_text`).
@@ -322,6 +332,9 @@ struct Draw<'a> {
     /// Where the first place found was drawn, and how many were.
     found: Option<Rect>,
     found_count: usize,
+    /// Tasks so far, drawn or passed over, and the one clicked.
+    tasks: usize,
+    toggled: Option<usize>,
 }
 
 impl Draw<'_> {
@@ -362,6 +375,9 @@ impl Draw<'_> {
                 let rect = Rect::from_min_size(start, vec2(width, (height - spacing).max(0.0)));
                 ui.reserve(rect);
                 ui.access_node(id.with(("block", k)), rect, Role::Group, &kept.text(block));
+                if self.style.clickable_tasks {
+                    self.tasks += super::markdown::task_states(std::slice::from_ref(block)).len();
+                }
                 kept_now.insert(key, kept);
                 continue;
             }
@@ -566,6 +582,9 @@ impl Draw<'_> {
             if k > 0 {
                 ui.add_space((ts * gap - theme.item_spacing.y).max(0.0));
             }
+            // (Numbered before the tasks its own blocks hold)
+            let number = self.tasks;
+            self.tasks += usize::from(item.task.is_some());
             ui.push_id(("item", k), |ui| {
                 let top = ui.cursor();
                 ui.horizontal(|ui| {
@@ -580,6 +599,18 @@ impl Draw<'_> {
                     Some(done) => {
                         let side = (ts * 0.95).round();
                         let rect = Rect::from_min_size(vec2(top.x + gutter - side - ts * 0.45, top.y + (line - side) / 2.0), vec2(side, side));
+                        let id = ui.make_id(("task", k));
+                        // (A little more than the box takes the click: it's small)
+                        let r = self.style.clickable_tasks.then(|| ui.interact(rect.expand(ts * 0.2), id, Sense::CLICK));
+                        if let Some(r) = &r {
+                            if r.hovered && r.enabled {
+                                ui.paint_rect(rect, theme.field_bg_hovered, theme.radius.min(side * 0.25));
+                                ui.set_cursor_icon(crate::CursorIcon::PointingHand);
+                            }
+                            if r.clicked() {
+                                self.toggled = Some(number);
+                            }
+                        }
                         if done {
                             ui.paint_rect(rect, theme.accent, theme.radius.min(side * 0.25));
                             super::tile_select::paint_check(ui, rect, Color::WHITE);
@@ -587,9 +618,12 @@ impl Draw<'_> {
                             ui.paint_stroke(rect, theme.weak_text, theme.radius.min(side * 0.25), 1.5);
                         }
                         let label = item.blocks.first().map(MarkdownBlock::plain_text).unwrap_or_default();
-                        let node = ui.access_node(ui.make_id(("task", k)), rect, Role::CheckBox, &label);
+                        let node = match &r {
+                            Some(r) => ui.access(r, Role::CheckBox, &label),
+                            None => ui.access_node(id, rect, Role::CheckBox, &label),
+                        };
                         node.toggled = Some(done.into());
-                        node.read_only = true;
+                        node.read_only = r.is_none();
                     }
                     None => {
                         let g = &galleys[k];
@@ -843,6 +877,84 @@ mod tests {
         assert!(h.query(Role::Paragraph, "nested").is_some(), "{tree}");
         h.click(Role::Button, "Copy").step();
         assert_eq!(h.take_copied().as_deref(), Some("fn main() {}\n\nlet x = 1;"));
+    }
+
+    /// Tasks' boxes are clicked, or pressed with the keyboard, when the style says so, each said by
+    /// its place among the document's tasks: nested ones and those out of sight counted. Without
+    /// it a click does nothing.
+    #[test]
+    fn a_tasks_box_is_clicked_and_says_which_it_is() {
+        let long = (0..200).map(|n| format!("Paragraph {n}.\n\n")).collect::<String>();
+        let text = format!("- [x] Built\n- [ ] Shipped\n  1. [ ] Nested\n- [ ] After\n\n{long}> - [ ] Quoted\n");
+        for clickable in [true, false] {
+            let blocks = read(&text);
+            let style = MarkdownStyle { clickable_tasks: clickable, ..MarkdownStyle::default() };
+            let mut h = Harness::new_state(
+                move |ui, seen: &mut Vec<usize>| {
+                    ui.scroll_area("page", 300.0, |ui| seen.extend(ui.markdown_view_response(&blocks, &style, &mut ()).toggled));
+                },
+                Vec::new(),
+            );
+            h.step();
+            for name in ["Built", "Nested", "After"] {
+                assert_eq!(h.query(Role::CheckBox, name).unwrap().read_only, !clickable);
+                let at = h.query(Role::CheckBox, name).unwrap().rect.center();
+                h.click_at(at);
+                h.step();
+            }
+            assert_eq!(*h.state(), if clickable { vec![0, 2, 3] } else { vec![] });
+            if clickable {
+                h.focus(Role::CheckBox, "After").press(crate::Key::Space);
+                h.step();
+                assert_eq!(*h.state(), vec![0, 2, 3, 3], "Space presses the one with the focus");
+            }
+        }
+        // Tasks passed over out of sight are counted
+        let blocks = read(&format!("- [ ] First\n\n{long}- [ ] Last\n"));
+        let style = MarkdownStyle { clickable_tasks: true, ..MarkdownStyle::default() };
+        let mut h = Harness::new_state(
+            move |ui, seen: &mut Vec<usize>| {
+                ui.scroll_area("page", 300.0, |ui| {
+                    let r = ui.markdown_view_response(&blocks, &style, &mut ());
+                    seen.extend(r.toggled);
+                });
+            },
+            Vec::new(),
+        );
+        for _ in 0..60 {
+            h.step();
+        }
+        for _ in 0..200 {
+            h.scroll_at(vec2(50.0, 100.0), vec2(0.0, -400.0));
+            h.step();
+        }
+        assert!(h.query(Role::CheckBox, "First").is_none(), "it's far out of sight");
+        let at = h.query(Role::CheckBox, "Last").unwrap().rect.center();
+        h.click_at(at);
+        h.step();
+        assert_eq!(*h.state(), vec![1]);
+    }
+
+    /// Two documents drawn one after the other each keep their own ids, so both are heard and a
+    /// click goes to the box it's on (2026-12-22: the second's took the place of the first's).
+    #[test]
+    fn documents_side_by_side_have_ids_of_their_own() {
+        let docs = [read("- [ ] First\n"), read("- [ ] Second\n")];
+        let style = MarkdownStyle { clickable_tasks: true, ..MarkdownStyle::default() };
+        let mut h = Harness::new_state(
+            move |ui, seen: &mut Vec<usize>| {
+                for (at, blocks) in docs.iter().enumerate() {
+                    if ui.markdown_view_response(blocks, &style, &mut ()).toggled.is_some() {
+                        seen.push(at);
+                    }
+                }
+            },
+            Vec::new(),
+        );
+        h.step();
+        h.click(Role::CheckBox, "First").step();
+        h.click(Role::CheckBox, "Second").step();
+        assert_eq!(*h.state(), vec![0, 1]);
     }
 
     /// A table wider than the room narrows only its columns wider than their share: a short

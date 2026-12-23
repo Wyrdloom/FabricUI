@@ -295,6 +295,70 @@ impl MarkdownBlock {
     }
 }
 
+/// Whether each of `blocks`' tasks (`- [x]`) is done, in the order they're read: an item before
+/// those in it, tasks in quotes and alerts too.
+pub fn task_states(blocks: &[MarkdownBlock]) -> Vec<bool> {
+    fn add(blocks: &[MarkdownBlock], out: &mut Vec<bool>) {
+        for block in blocks {
+            match block {
+                MarkdownBlock::Quote(inner) | MarkdownBlock::Alert { blocks: inner, .. } => add(inner, out),
+                MarkdownBlock::List { items, .. } => {
+                    for item in items {
+                        out.extend(item.task);
+                        add(&item.blocks, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    add(blocks, &mut out);
+    out
+}
+
+/// `text`, markdown read as `options` say, with its task number `task` (from 0, as
+/// `MarkdownResponse::toggled` says it) ticked, or unticked: only that box's mark changes. None
+/// when it has no such task.
+pub fn toggle_task(text: &str, options: &MarkdownOptions, task: usize) -> Option<String> {
+    toggle_task_read(text, task, |text| task_states(&markdown_blocks(text, options)))
+}
+
+/// `toggle_task` for text an app reads its own way (markdown within a format of its own):
+/// `read` gives the state of each task in a text, in the order they're numbered. The mark is
+/// found by reading the text with marks changed, so what only looks like a task (in code, say)
+/// is never changed; a text is read in step with the logarithm of how many marks it holds.
+pub fn toggle_task_read(text: &str, task: usize, read: impl Fn(&str) -> Vec<bool>) -> Option<String> {
+    let states = read(text);
+    let was = *states.get(task)?;
+    // Each `[ ]` and `[x]` that could be a task's: the byte in its brackets
+    let bytes = text.as_bytes();
+    let marks: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w[0] == b'[' && matches!(w[1], b' ' | b'x' | b'X') && w[2] == b']' && w[3] == b' ').map(|(at, _)| at + 1).collect();
+    let flipped = |marks: &[usize]| {
+        let mut out = bytes.to_vec();
+        for at in marks {
+            out[*at] = if out[*at] == b' ' { b'x' } else { b' ' };
+        }
+        // (One ASCII byte for another: still UTF-8)
+        String::from_utf8(out).unwrap_or_default()
+    };
+    // The first mark that, changed with all before it, changes the task
+    let (mut low, mut high) = (0, marks.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        if read(&flipped(&marks[..=middle])).get(task) == Some(&!was) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    // Changed alone, it changes that task and no other
+    let changed = flipped(&[*marks.get(low)?]);
+    let mut wanted = states;
+    wanted[task] = !was;
+    (read(&changed) == wanted).then_some(changed)
+}
+
 /// How a table's column is aligned, from the line under its header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColumnAlign {
@@ -1502,6 +1566,30 @@ fn inline_at(text: &str, style: Style, depth: usize, links_here: bool) -> Vec<Ri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task is ticked and unticked where it's written, whatever is around it: marks in code, in
+    /// a code span and in a paragraph are left alone, and nothing else in the text changes.
+    #[test]
+    fn a_task_is_ticked_where_it_is_written() {
+        let text = "---\ntitle: [ ] no\n---\n[ ] not a task\r\n\n```\n- [ ] code\n```\n- [ ] One `- [ ] span`\r\n  * [X] Two \u{e9}\n\n> 1. [ ] Three\n\n- plain\n- [ ] Four";
+        let options = MarkdownOptions { front_matter: true, ..MarkdownOptions::default() };
+        assert_eq!(task_states(&markdown_blocks(text, &options)), vec![false, true, false, false]);
+        for (task, from, to) in [(0, "- [ ] One", "- [x] One"), (1, "[X] Two", "[ ] Two"), (2, "[ ] Three", "[x] Three"), (3, "[ ] Four", "[x] Four")] {
+            assert_eq!(toggle_task(text, &options, task).as_deref(), Some(text.replace(from, to).as_str()));
+        }
+        assert_eq!(toggle_task(text, &options, 4), None);
+        // What the text doesn't hold itself can't be changed in it
+        assert_eq!(toggle_task_read("{LIST}", 0, |t| task_states(&markdown_blocks(&t.replace("{LIST}", "- [ ] a"), &options))), None);
+        // A long list takes few readings
+        let long = "- [ ] a\n".repeat(1000);
+        let reads = std::cell::Cell::new(0);
+        let last = toggle_task_read(&long, 999, |t| {
+            reads.set(reads.get() + 1);
+            task_states(&markdown_blocks(t, &options))
+        });
+        assert!(last.is_some_and(|t| t.ends_with("- [ ] a\n- [x] a\n")));
+        assert!(reads.get() < 20, "{}", reads.get());
+    }
 
     fn spans(text: &str) -> Vec<RichSpan> {
         markdown(text).spans
