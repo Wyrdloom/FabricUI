@@ -11,7 +11,8 @@
 //! `feComposite`, `feBlend`, `feColorMatrix` and `feDropShadow`. Styles come from attributes,
 //! `style` attributes, and `<style>` rules of single tags, classes and ids. Text is drawn in
 //! Noto Sans (Fabric UI's own font) at its `font-size`, placed by `x`, `y`, `dx`, `dy` and
-//! `text-anchor`, whatever font it names.
+//! `text-anchor`, whatever font it names; bold (a `font-weight` of 600 or more) is that thickened
+//! (unless it's stroked: its outline would show twice), and italic that slanted.
 //!
 //! Not read: dashes, markers, patterns (their fallback colour is used), `<image>`, text on a path,
 //! and filters' work in linear RGB (they work in sRGB, as `color-interpolation-filters="sRGB"`).
@@ -728,6 +729,9 @@ struct Style {
     visible: bool,
     color: [f32; 4],
     font_size: f32,
+    /// `font-weight`, 1 to 1000, and whether `font-style` is italic or oblique.
+    weight: f32,
+    italic: bool,
     /// `text-anchor`: how much of a line of text is left of where it's placed.
     anchor: f32,
     /// `paint-order` puts the stroke under the fill.
@@ -750,6 +754,8 @@ impl Default for Style {
             visible: true,
             color: [0.0, 0.0, 0.0, 1.0],
             font_size: 16.0,
+            weight: 400.0,
+            italic: false,
             anchor: 0.0,
             stroke_first: false,
         }
@@ -778,6 +784,20 @@ impl Style {
         }
         if let Some(f) = p("font-size").and_then(|v| length(v, self.font_size, self.font_size)).filter(|f| *f >= 0.0) {
             s.font_size = f;
+        }
+        match p("font-weight").map(str::trim) {
+            Some("normal") => s.weight = 400.0,
+            Some("bold") => s.weight = 700.0,
+            // (As CSS steps them)
+            Some("bolder") => s.weight = if self.weight < 350.0 { 400.0 } else { self.weight.max(if self.weight < 550.0 { 700.0 } else { 900.0 }) },
+            Some("lighter") => s.weight = if self.weight < 550.0 { self.weight.min(100.0) } else if self.weight < 750.0 { 400.0 } else { 700.0 },
+            Some(v) => s.weight = v.parse().ok().filter(|w| (1.0..=1000.0).contains(w)).unwrap_or(s.weight),
+            None => {}
+        }
+        match p("font-style").map(str::trim) {
+            Some("normal") => s.italic = false,
+            Some(v) if v == "italic" || v.starts_with("oblique") => s.italic = true,
+            _ => {}
         }
         if let Some(w) = p("stroke-width").and_then(|v| length(v, diag, s.font_size)).filter(|w| *w >= 0.0) {
             s.stroke_width = w;
@@ -1485,8 +1505,10 @@ impl Renderer<'_> {
         }
         let diag = self.diag();
         let Some(Some(font)) = self.font.as_ref() else { return Vec::new() };
-        let mut t = TextLayout { font, runs: Vec::new(), pen: Vec2::ZERO, chunk_start: 0, chunk_x: 0.0, anchor: style.anchor, space_before: true, work: self.work, points: self.points };
+        let mut t = TextLayout { font, runs: Vec::new(), pen: Vec2::ZERO, chunk_start: 0, chunk_x: 0.0, anchor: style.anchor, space_before: true, last_space: 0.0, work: self.work, points: self.points };
         t.walk(self.doc, node, style, diag, 0);
+        // (A space at the very end isn't there: it would move text placed by its middle or end)
+        t.pen.x -= t.last_space;
         t.end_chunk();
         let (work, points, runs) = (t.work, t.points, t.runs);
         // (Each piece of outline made is a point taken, here as when it's flattened)
@@ -1870,6 +1892,12 @@ fn stroke_outline(lines: &[Polyline], width: f32, cap: Cap, join: Join, miter: f
     Some(out)
 }
 
+/// The `font-weight` drawn bold from, how much of the size that thickens each glyph by, and how
+/// far italic leans across for each unit up: as Fabric Text draws them from a face with neither.
+const BOLD_FROM: f32 = 600.0;
+const THICKEN: f32 = 0.04;
+const SLANT: f32 = 0.2;
+
 /// Lays text out as outlines.
 struct TextLayout<'f> {
     font: &'f Font,
@@ -1879,7 +1907,10 @@ struct TextLayout<'f> {
     chunk_start: usize,
     chunk_x: f32,
     anchor: f32,
+    /// Whether what's before is a space (or the text's start), so another one isn't kept, and how
+    /// wide that space is.
     space_before: bool,
+    last_space: f32,
     /// The renderer's work and points left (`Renderer::work`, `Renderer::points`), taken from as
     /// tspans are read and outlines made: past them, the text left isn't laid out.
     work: usize,
@@ -1913,6 +1944,7 @@ impl TextLayout<'_> {
         let (x, y) = (first("x"), first("y"));
         if x.is_some() || y.is_some() {
             self.end_chunk();
+            self.last_space = 0.0;
             self.pen = vec2(x.unwrap_or(self.pen.x), y.unwrap_or(self.pen.y));
             self.chunk_x = self.pen.x;
             self.anchor = style.anchor;
@@ -1924,7 +1956,7 @@ impl TextLayout<'_> {
                     let mut s = String::new();
                     for ch in t.chars() {
                         let ch = if ch.is_whitespace() { ' ' } else { ch };
-                        if ch == ' ' && (self.space_before || s.ends_with(' ')) {
+                        if ch == ' ' && if s.is_empty() { self.space_before } else { s.ends_with(' ') } {
                             continue;
                         }
                         s.push(ch);
@@ -1934,6 +1966,11 @@ impl TextLayout<'_> {
                     }
                     self.space_before = s.ends_with(' ');
                     let k = style.font_size / f32::from(self.font.units_per_em().max(1));
+                    let em = f32::from(self.font.units_per_em());
+                    let slant = if style.italic { SLANT } else { 0.0 };
+                    let bold = if style.weight >= BOLD_FROM { em * THICKEN } else { 0.0 };
+                    // (Drawn again a little to the right, as Fabric Text thickens a face with no bold)
+                    let shifts: &[f32] = if bold > 0.0 && style.stroke == Paint::None { &[0.0, bold] } else { &[0.0] };
                     let mut segs = Vec::new();
                     for ch in s.chars() {
                         if self.points == 0 {
@@ -1942,9 +1979,9 @@ impl TextLayout<'_> {
                         let g = self.font.glyph_index(ch);
                         self.points -= 1;
                         if let Some(o) = self.font.outline(g) {
-                            self.points = self.points.saturating_sub(o.segments.len());
-                            let at = |x: f32, y: f32| vec2(self.pen.x + x * k, self.pen.y - y * k);
-                            for seg in &o.segments {
+                            self.points = self.points.saturating_sub(o.segments.len() * shifts.len());
+                            for (shift, seg) in shifts.iter().flat_map(|shift| o.segments.iter().map(move |seg| (shift, seg))) {
+                                let at = |x: f32, y: f32| vec2(self.pen.x + (x + y * slant + shift) * k, self.pen.y - y * k);
                                 segs.push(match *seg {
                                     Segment::MoveTo(x, y) => Seg::Move(at(x, y)),
                                     Segment::LineTo(x, y) => Seg::Line(at(x, y)),
@@ -1954,10 +1991,13 @@ impl TextLayout<'_> {
                                 });
                             }
                         }
-                        self.pen.x += self.font.advance(g) * k;
+                        let advance = (self.font.advance(g) + bold) * k;
+                        self.last_space = if ch == ' ' { advance } else { 0.0 };
+                        self.pen.x += advance;
                     }
                     let chunk = self.chunk_start;
-                    self.runs.push((segs, style.clone(), chunk));
+                    // (`fill-rule` isn't text's: its outlines overlap)
+                    self.runs.push((segs, Style { even_odd: false, ..style.clone() }, chunk));
                 }
                 Child::El(c) => {
                     let cn = &doc.nodes[*c];
@@ -2365,6 +2405,47 @@ mod tests {
         assert_eq!(parse_paint("url(#a) red"), Some(Paint::Url("a".into(), Box::new(Paint::Color([1.0, 0.0, 0.0, 1.0])))));
         assert_eq!(parse_paint("url('#a') currentColor"), Some(Paint::Url("a".into(), Box::new(Paint::Current))));
         assert_eq!(parse_paint("url(#a)"), Some(Paint::Url("a".into(), Box::new(Paint::None))));
+    }
+
+    /// The spaces between words are kept, one for any run of them (2026-12-22: every space in a
+    /// `<text>` was dropped, "Blue Cherub" drawn "BlueCherub").
+    #[test]
+    fn svg_words_keep_the_spaces_between_them() {
+        // Where the ink of `text` starts and ends across, 400 pixels wide
+        let ink = |attrs: &str, text: &str| {
+            let rgba = draw(&format!(r##"<svg viewBox="0 0 400 400"><text x="200" y="200" font-size="40" fill="#f00" {attrs}>{text}</text></svg>"##), 400);
+            let xs: Vec<u32> = (0..400).filter(|x| (0..400).any(|y| pixel(&rgba, 400, *x, y)[3] > 0)).collect();
+            (xs[0], xs[xs.len() - 1])
+        };
+        let (from, to) = ink("", "ab");
+        let spaced = ink("", "a b");
+        assert!(spaced.0 == from && spaced.1 >= to + 8, "a space between: {spaced:?} against {:?}", (from, to));
+        // One however many are written and wherever they are, none at the start or the end
+        for same in ["  a \n  b  ", "a<tspan> b</tspan>", "a <tspan>b</tspan>", "a <tspan> b </tspan> "] {
+            for anchor in ["start", "middle", "end"] {
+                let attrs = format!(r#"text-anchor="{anchor}""#);
+                assert_eq!(ink(&attrs, same), ink(&attrs, "a b"), "{same:?} {anchor}");
+            }
+        }
+    }
+
+    /// Text at `font-weight` bold is thicker, and italic leans, however either is given; a
+    /// `tspan` can put it back (2026-12-22: every weight was drawn regular).
+    #[test]
+    fn svg_text_is_bold_and_italic_as_it_says() {
+        let drawn = |attrs: &str, text: &str| draw(&format!(r#"<svg viewBox="0 0 200 200"><text x="20" y="150" font-size="100" {attrs}>{text}</text></svg>"#), 200);
+        let ink = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum::<u64>();
+        let plain = drawn("", "Hl");
+        for bold in [r#"font-weight="700""#, r#"font-weight="bold""#, r#"style="font-weight: 600""#] {
+            assert!(ink(&drawn(bold, "Hl")) > ink(&plain) * 11 / 10, "{bold}");
+        }
+        assert_eq!(drawn(r#"font-weight="500""#, "Hl"), plain);
+        assert_eq!(drawn(r#"font-weight="bold""#, r#"<tspan font-weight="normal">Hl</tspan>"#), plain);
+        // (An l's top is right of its foot)
+        let across = |rgba: &[u8], y: u32| (0..200).find(|x| pixel(rgba, 200, *x, y)[3] > 128).unwrap();
+        let (upright, leaning) = (drawn("", "l"), drawn(r#"font-style="italic""#, "l"));
+        assert_eq!(across(&upright, 80), across(&upright, 145));
+        assert!(across(&leaning, 80) > across(&leaning, 145) + 5);
     }
 
     #[test]

@@ -455,6 +455,13 @@ impl WinitInput {
         }
     }
 
+    /// The buttons held are let go, at no place (so nothing is clicked): their release won't come
+    /// here, as when the system took over the drag (`winit_drag::drag_files`).
+    pub fn let_go(&mut self) {
+        self.touched = true;
+        self.focus_lost(true);
+    }
+
     /// Adds a screen reader's request (from AccessKit's adapter, with the `accesskit` feature).
     pub fn access_request(&mut self, r: crate::access::AccessRequest) {
         self.queue.access(r);

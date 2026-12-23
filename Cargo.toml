@@ -1,6 +1,6 @@
 [package]
 name = "fabric_ui"
-version = "0.1.106"
+version = "0.1.107"
 # Its tests' font, in the package, is under the SIL Open Font License 1.1 (tests/fonts/OFL-1.1.txt)
 license = "(MIT OR Apache-2.0) AND OFL-1.1"
 edition = "2024"
@@ -33,7 +33,7 @@ fabric_jpeg = { path = "FabricJpeg", version = "0.1.56" }
 fabric_png = { path = "FabricPng", version = "0.1.57" }
 fabric_shape = { path = "FabricShape", version = "0.1.59" }
 fabric_text = { path = "FabricText", version = "0.1.63" }
-fabric_ui = { path = ".", version = "0.1.106", default-features = false }
+fabric_ui = { path = ".", version = "0.1.107", default-features = false }
 fabric_unicode = { path = "FabricUnicode", version = "0.1.58" }
 fabric_webp = { path = "FabricWebp", version = "0.1.57" }
 
@@ -44,7 +44,7 @@ path = "src/lib.rs"
 [features]
 default = ["winit"]
 # Fills `UiInput` from winit window events.
-winit = ["dep:winit", "dep:objc2"]
+winit = ["dep:winit", "dep:objc2", "dep:windows-sys"]
 # Right-to-left and mixed text (Hebrew, Arabic), in visual order.
 bidi = ["fabric_text/bidi"]
 # Arabic letters in their joined forms.
@@ -86,10 +86,14 @@ fabric_text.workspace = true
 wgpu = "31.0.1"
 winit = { version = "0.30", optional = true }
 
-# On macOS, to tell AppKit's input method to drop what it's composing when focus moves between
+# On macOS, to drag files out of the window into other apps, and to tell AppKit's input method to drop what it's composing when focus moves between
 # text fields (winit has no call for it). winit 0.30 already depends on it there.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.5", optional = true }
+
+# On Windows, to drag files out of the window into other apps (winit has no call for it).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_Shell_Common"], optional = true }
 
 [dev-dependencies]
 pollster = "1.0.3"

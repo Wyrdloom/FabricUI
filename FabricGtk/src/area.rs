@@ -220,6 +220,10 @@ struct Shared {
     popups: RefCell<Option<Popups>>,
     /// The cursor the UI last asked for, for popups' widgets shown after.
     cursor: Cell<Option<CursorIcon>>,
+    /// The last press of the first button, which a drag of files out of the window starts from, and
+    /// the files being dragged out (`begin_file_drag`).
+    pressed: RefCell<Option<gdk::Event>>,
+    dragged_out: RefCell<Vec<std::path::PathBuf>>,
     /// The widget, for what's done without one at hand (a frame callback's `done`).
     widget: glib::WeakRef<gtk::DrawingArea>,
     /// The GPU the area draws with, when it can present on a surface with it (not `with_device`'s).
@@ -417,6 +421,8 @@ impl FabricArea {
             placed: Cell::new(None),
             popups: RefCell::new(None),
             cursor: Cell::new(None),
+            pressed: RefCell::new(None),
+            dragged_out: RefCell::new(Vec::new()),
             widget: area.downgrade(),
             mode: Cell::new(if tries_surface(gpu.is_some(), std::env::var("FABRIC_GTK_PRESENT").ok().as_deref()) { Mode::Untried } else { Mode::Cairo }),
             gpu,
@@ -444,6 +450,7 @@ impl FabricArea {
         connect_input_method(&area, &shared);
         connect_popups(&area, &shared);
         connect_drops(&area, &shared);
+        connect_file_drags(&area, &shared);
         FabricArea { area, shared }
     }
 
@@ -1796,6 +1803,41 @@ fn connect_drops(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
     });
 }
 
+/// Goes on with a drag of `files` past the window's edge (`FrameOutput::files_dragged_out`) as
+/// GTK's own, for other apps to copy where they're let go. Once the main loop is back, as GTK's
+/// grab for it breaks the widget's own, whose signals come back into the state; the button's
+/// release goes to GTK.
+fn begin_file_drag(area: &gtk::DrawingArea, shared: &Rc<Shared>, files: Vec<std::path::PathBuf>) {
+    let (area, shared) = (area.downgrade(), Rc::downgrade(shared));
+    glib::idle_add_local_once(move || {
+        let (Some(area), Some(shared)) = (area.upgrade(), shared.upgrade()) else { return };
+        *shared.dragged_out.borrow_mut() = files;
+        let targets = gtk::TargetList::new(&[]);
+        // (Portals' own kind too, for apps in a sandbox)
+        targets.add_uri_targets(0);
+        let press = shared.pressed.borrow().clone();
+        // (No place given: where the pointer is)
+        area.drag_begin_with_coordinates(&targets, gdk::DragAction::COPY, 1, press.as_ref(), -1, -1);
+        input_event(&area, &shared, Pending::LetGo, Held::Other);
+    });
+}
+
+/// Gives the files dragged out (`begin_file_drag`) to the app they're over.
+fn connect_file_drags(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
+    area.connect_drag_data_get({
+        let shared = shared.clone();
+        move |_, _, data, _, _| {
+            let uris = file_uris(&shared.dragged_out.borrow());
+            data.set_uris(&uris.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+    });
+}
+
+/// The addresses of `files`, those with none (not a full path) left out.
+fn file_uris(files: &[std::path::PathBuf]) -> Vec<String> {
+    files.iter().filter_map(|f| glib::filename_to_uri(f, None).ok()).map(String::from).collect()
+}
+
 fn connect_pointer(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
     // Placed elsewhere in its window (a drawer sized by its own edge grows from the side it's
     // dragged by): the pointer, which stayed, is elsewhere in the widget's points
@@ -1838,6 +1880,9 @@ fn connect_pointer(area: &gtk::DrawingArea, shared: &Rc<Shared>) {
             // triple's third): Fabric UI counts clicks from the ordinary presses
             if e.event_type() != gdk::EventType::ButtonPress {
                 return glib::Propagation::Stop;
+            }
+            if e.button() == 1 {
+                *shared.pressed.borrow_mut() = Some((**e).clone());
             }
             if !area.has_focus() {
                 area.grab_focus();
@@ -2106,6 +2151,9 @@ fn apply(area: &gtk::DrawingArea, shared: &Rc<Shared>, asks: Asks) -> FrameOutpu
     }
     if let Some([x, y, w, h]) = asks.ime_area {
         shared.im.set_cursor_location(&gdk::Rectangle::new(x, y, w, h));
+    }
+    if !asks.output.files_dragged_out.is_empty() {
+        begin_file_drag(area, shared, asks.output.files_dragged_out.clone());
     }
     if let Some(text) = &asks.copied {
         gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(text);

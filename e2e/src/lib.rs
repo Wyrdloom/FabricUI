@@ -129,6 +129,14 @@ mod pointer {
             self.connection.flush().expect("the display takes it");
             self.queue.roundtrip(&mut self.globals).expect("the display answers");
         }
+
+        /// The first button pressed (`down`) or let go where the pointer is.
+        pub fn button(&mut self, down: bool) {
+            // (`BTN_LEFT`)
+            self.input.button(0x110, u32::from(down));
+            self.connection.flush().expect("the display takes it");
+            self.queue.roundtrip(&mut self.globals).expect("the display answers");
+        }
     }
 
     impl Default for Pointer {

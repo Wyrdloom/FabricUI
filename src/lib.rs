@@ -56,6 +56,8 @@ pub mod themes;
 mod ui;
 pub mod widgets;
 #[cfg(feature = "winit")]
+pub mod winit_drag;
+#[cfg(feature = "winit")]
 pub mod winit_input;
 
 pub use access::{AccessAction, AccessNode, AccessRequest, AccessTree, Role, SortDirection, Toggled};

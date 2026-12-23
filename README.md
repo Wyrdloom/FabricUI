@@ -50,7 +50,7 @@ adds itself.
 
 | Feature | Adds |
 |---|---|
-| `winit` (default) | `UiInput` from winit window events |
+| `winit` (default) | `UiInput` from winit window events, and files dragged out of the window into other apps (`winit_drag`, on Windows and macOS; `fabric_gtk` does it on Linux) |
 | `bidi` | Right-to-left and mixed text (Hebrew, Arabic), in visual order |
 | `arabic` | Arabic letters in their joined forms |
 | `color-emoji` | Emoji in colour (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji) |

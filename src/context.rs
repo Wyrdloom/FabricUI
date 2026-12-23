@@ -74,6 +74,10 @@ pub struct FrameOutput {
     /// browser, say). Each rich label also says so in its `RichResponse`. Markdown's links are
     /// checked before they're links (`MarkdownLinks`); links the app makes itself aren't.
     pub open_url: Option<String>,
+    /// Files dragged past the window's edge this frame (`Ui::drag_files_out`), the button still
+    /// held, for the app to go on dragging with the system's drag and drop, so another app can
+    /// take them: Fabric GTK's area does; with winit, `winit_drag::drag_files`.
+    pub files_dragged_out: Vec<std::path::PathBuf>,
     /// A widget is over the pointer or being dragged: the app shouldn't use the mouse itself.
     pub wants_pointer: bool,
     /// A text field has focus: the app shouldn't use keys itself.

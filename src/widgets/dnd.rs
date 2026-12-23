@@ -46,6 +46,8 @@ pub(crate) struct DragState {
     /// How big what the app drew following the pointer (`Ui::drag_ghost`) was last frame, whole (what in it was
     /// narrowed to fit the room counted): it's placed where that fits in the window.
     ghost_size: crate::geom::Vec2,
+    /// The files it is to other apps, once dragged past the window's edge (`Ui::drag_files_out`).
+    files: Vec<std::path::PathBuf>,
 }
 
 /// Where what follows the pointer at `p`, `size` big, goes: below it and to its right, moved left and up as far as
@@ -173,6 +175,17 @@ pub(crate) fn end_frame(ctx: &mut Context) {
         *drag(ctx) = DragState::default();
         return;
     }
+    // Past the window's edge (or at it: a window as big as the screen has nothing past it), the
+    // system goes on with files
+    if !drag(ctx).files.is_empty()
+        && let (Some(p), Some(window)) = (ctx.input.pointer, ctx.window_rect())
+        && !window.expand(-1.0).contains(p)
+    {
+        let st = std::mem::replace(drag(ctx), DragState { cancelled: true, ..Default::default() });
+        ctx.output.files_dragged_out = st.files;
+        ctx.output.needs_repaint = true;
+        return;
+    }
     ctx.output.cursor = CursorIcon::Grabbing;
     ctx.output.needs_repaint = true;
     ctx.output.wants_pointer = true;
@@ -236,6 +249,17 @@ impl Ui<'_> {
         self.ctx.memory.active_dragged = true;
         *drag(self.ctx) = DragState { source: Some(id), payload: Some(Box::new(payload)), label, ..Default::default() };
         true
+    }
+
+    /// Lets the drag in progress go on out of the window, as `files` (full paths) for other apps
+    /// to take: once the pointer is past the window's edge, the drag here ends, and the system's
+    /// takes over (`FrameOutput::files_dragged_out`). Called each frame of the drag, or once;
+    /// does nothing when nothing is dragged, or from the keyboard.
+    pub fn drag_files_out(&mut self, files: Vec<std::path::PathBuf>) {
+        let st = drag(self.ctx);
+        if st.source.is_some() && !st.keyboard {
+            st.files = files;
+        }
     }
 
     /// Draws what follows the pointer during the drag in progress with `add` (laid out in a
@@ -504,6 +528,43 @@ mod tests {
         assert_eq!(h.state().dragging, None);
         assert!(h.output().popups.is_empty());
         assert_eq!(h.state().left, vec!["Apples", "Pears"]);
+    }
+
+    /// A file dragged past the window's edge is handed to the system once, and the drag here is
+    /// over; let go of within the window, it's a drag as any other, and a thing with no files
+    /// never leaves.
+    #[test]
+    fn files_dragged_past_the_windows_edge_go_out_of_it() {
+        let mut h = Harness::new(|ui: &mut Ui| {
+            let file = ui.button("a.txt");
+            if ui.drag_source(&file, 1u32) {
+                ui.drag_files_out(vec!["/files/a.txt".into()]);
+            }
+            let plain = ui.button("plain");
+            ui.drag_source(&plain, 2u32);
+        });
+        h.set_size(vec2(400.0, 300.0));
+        h.step();
+        let from = h.get(Role::Button, "a.txt").rect.center();
+        h.drag_hold(from, vec2(200.0, 200.0));
+        assert!(h.output().files_dragged_out.is_empty(), "still inside");
+        h.release_at(vec2(200.0, 200.0));
+        assert!(h.output().files_dragged_out.is_empty());
+        // (`drag_hold` runs frames past the first outside: gathered as they go)
+        for outside in [vec2(420.0, 200.0), vec2(399.5, 200.0)] {
+            let gone = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let down = crate::input::ButtonState { down: true, pressed: false, released: false };
+            for (at, pressed) in [(from, true), (vec2(200.0, 200.0), false), (outside, false), (outside, false)] {
+                h.run(crate::input::UiInput { pointer: Some(at), primary: crate::input::ButtonState { pressed, ..down }, ..Default::default() });
+                gone.borrow_mut().extend(h.output().files_dragged_out.clone());
+            }
+            assert_eq!(*gone.borrow(), vec![std::path::PathBuf::from("/files/a.txt")], "once, at {outside:?}");
+            h.release_at(outside);
+        }
+        let plain = h.get(Role::Button, "plain").rect.center();
+        h.drag_hold(plain, vec2(420.0, 200.0));
+        assert!(h.output().files_dragged_out.is_empty());
+        h.release_at(vec2(420.0, 200.0));
     }
 
     #[test]
