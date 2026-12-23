@@ -44,6 +44,7 @@ mod dialog;
 pub(crate) mod dnd;
 mod icon;
 mod icon_style;
+mod near_view;
 mod menu;
 pub mod motion;
 mod note;

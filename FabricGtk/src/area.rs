@@ -121,6 +121,10 @@ struct State {
     /// The image cairo paints, kept while the size stays the same.
     surface: Option<cairo::ImageSurface>,
     start: Instant,
+    /// The time every frame is given, in place of the time since `start`: the end-to-end checks
+    /// step what's timed (a fade) with it, however slowly their frames are drawn.
+    #[cfg(feature = "e2e")]
+    held_at: Option<f64>,
     /// The cursor last set on the widget's window.
     cursor: Option<CursorIcon>,
     /// Whether a text field has focus, so keys go through the input method, and which.
@@ -383,6 +387,8 @@ impl FabricArea {
             clear: None,
             surface: None,
             start,
+            #[cfg(feature = "e2e")]
+            held_at: None,
             cursor: None,
             ime: ImeFocus::default(),
             last_ms: 0.0,
@@ -2199,6 +2205,15 @@ fn present(shared: &Rc<Shared>, out: &FrameOutput, pixels: [u32; 2], scale: i32,
 }
 
 impl State {
+    /// The time a frame is given: the seconds since the area was made.
+    fn now(&self) -> f64 {
+        #[cfg(feature = "e2e")]
+        if let Some(at) = self.held_at {
+            return at;
+        }
+        self.start.elapsed().as_secs_f64()
+    }
+
     /// Runs a frame at the widget's size and scale, and paints or presents it (`paint`).
     /// `window` is where popups shown outside the area may go (`FabricArea::show_popups_over`),
     /// in its points.
@@ -2208,7 +2223,7 @@ impl State {
         let size = vec2(area.allocated_width().max(1) as f32, area.allocated_height().max(1) as f32);
         let pixels = [(size.x as i32 * scale) as u32, (size.y as i32 * scale) as u32];
         self.ctx.set_pixels_per_point(scale as f32);
-        let input = self.input.take(self.start.elapsed().as_secs_f64());
+        let input = self.input.take(self.now());
         self.had_input = had_input(&input);
         if self.ctx.separate_popups() {
             self.ctx.set_window_rect(window);
@@ -2608,8 +2623,9 @@ pub mod e2e {
     }
 
     /// A popup closed fades out, drawn in its widget but taking no input there (presses go
-    /// through it to what's under it), and its widget goes once the fade has ended (stepped
-    /// there through the frames' clock).
+    /// through it to what's under it), and its widget goes once the fade has ended. The frames'
+    /// clock is held and stepped: on the computer's own, frames drawn slowly while it was busy
+    /// outlasted the fade, and the widget had gone before it was looked at (2026-12-22).
     pub fn a_closed_popup_fades_out_taking_no_input_then_its_widget_goes() {
         let open = Rc::new(Cell::new(true));
         let area = FabricArea::with_gpu(&Gpu::shared().expect("a GPU"), {
@@ -2641,14 +2657,20 @@ pub mod e2e {
             let shared = area.shared.clone();
             move || shared.popups.borrow().as_ref().map(|p| p.shown.iter().map(|s| s.input.get()).collect()).unwrap_or_default()
         });
+        let at = |seconds: f64| area.shared.state.borrow_mut().held_at = Some(seconds);
+        at(0.0);
+        draw();
+        // Grown in to its end, so it has all its fade to go
+        at(2.0);
+        area.redraw();
         draw();
         assert_eq!(taking(), vec![true], "open, it takes input");
         open.set(false);
         area.redraw();
         draw();
         assert_eq!(taking(), vec![false], "closed, it's drawn fading, taking none");
-        // The fade's time passed, on the frames' clock
-        area.shared.state.borrow_mut().start -= std::time::Duration::from_secs(2);
+        // The fade's time passed
+        at(4.0);
         area.redraw();
         draw();
         assert!(area.shared.popups.borrow().as_ref().is_some_and(|p| p.shown.is_empty()), "faded: its widget is gone");

@@ -123,6 +123,11 @@ impl TextSelect {
         matches!((self.anchor, self.cursor), (Some(a), Some(c)) if a != c)
     }
 
+    /// Whether text is being selected or is selected: each text widget it runs over is needed, in view or not.
+    pub(crate) fn in_use(&self) -> bool {
+        self.held || self.has_selection()
+    }
+
     fn clear(&mut self) {
         self.anchor = None;
         self.cursor = None;
